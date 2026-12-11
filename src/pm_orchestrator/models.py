@@ -1,0 +1,392 @@
+"""Core Pydantic v2 data contracts and state enums for PM Orchestrator."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from enum import StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+class StrictModel(BaseModel):
+    """Base contract model forbidding unknown fields."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class Phase(StrEnum):
+    INTAKE = "intake"
+    PLANNING = "planning"
+    EXECUTION = "execution"
+    VERIFICATION = "verification"
+    REVIEW = "review"
+    RELEASE = "release"
+
+
+class SpecStatus(StrEnum):
+    DRAFTING = "drafting"
+    REVIEWING = "reviewing"
+    LOCKED = "locked"
+    BLOCKED = "blocked"
+
+
+class WorkOrderStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    AWAITING_REVIEW = "awaiting_review"
+    REWORK = "rework"
+    BLOCKED = "blocked"
+    ACCEPTED = "accepted"
+
+
+class ReviewDecision(StrEnum):
+    APPROVE = "approve"
+    OBJECT = "object"
+
+
+class AuditVerdict(StrEnum):
+    ACCEPTED = "accepted"
+    CHANGES_REQUESTED = "changes_requested"
+    BLOCKED = "blocked"
+
+
+class ApprovalStatus(StrEnum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXPIRED = "expired"
+
+
+class RiskCategory(StrEnum):
+    UI_CHANGE = "ui_change"
+    SHARED_CONTRACT = "shared_contract"
+    DEPLOYMENT_ENV = "deployment_env"
+    SECURITY_AUTH = "security_auth"
+    DATA_MIGRATION = "data_migration"
+    PRODUCTION_RELEASE = "production_release"
+    CORE_FLOW = "core_flow"
+
+
+class ExternalOpStatus(StrEnum):
+    PENDING_DISPATCH = "pending_dispatch"
+    DISPATCHED_UNKNOWN = "dispatched_unknown"
+    CONFIRMED_SUCCEEDED = "confirmed_succeeded"
+    CONFIRMED_FAILED = "confirmed_failed"
+    ROLLED_BACK = "rolled_back"
+
+
+class RoleManifest(StrictModel):
+    """Plugin manifest declaring a team member role's capabilities and requested tools."""
+
+    schema_version: str = Field(default="1.0")
+    id: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    entrypoint: str = Field(min_length=1)
+    responsibilities: list[str] = Field(min_length=1)
+    capabilities: list[str] = Field(min_length=1)
+    activate_when: list[str] = Field(min_length=1)
+    phases: list[Phase] = Field(min_length=1)
+    requested_tools_by_phase: dict[Phase, list[str]]
+    default_write_scope: list[str] = Field(default_factory=list)
+    outputs: list[str] = Field(min_length=1)
+    recommended_model: str | None = None
+    cost_preference: str | None = None
+
+
+class AcceptanceCriterion(StrictModel):
+    id: str = Field(min_length=1)
+    description: str = Field(min_length=1)
+    verifiable_by: str = Field(min_length=1)
+    mandatory: bool = True
+
+
+class RoleAssignment(StrictModel):
+    instance_id: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    deliverable_owner_for: list[str] = Field(default_factory=list)
+    review_focus: list[str] = Field(default_factory=list)
+    write_scope: list[str] = Field(default_factory=list)
+    rationale: str = Field(min_length=1)
+
+
+class RequirementBrief(StrictModel):
+    project_id: str = Field(min_length=1)
+    user_request: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(min_length=1)
+    assumptions: list[str] = Field(default_factory=list)
+    open_questions: list[str] = Field(default_factory=list)
+    risk_signals: list[RiskCategory] = Field(default_factory=list)
+    selected_members: list[RoleAssignment] = Field(min_length=1)
+
+
+class ContractExample(StrictModel):
+    name: str = Field(min_length=1)
+    kind: Literal["normal", "error"]
+    request_or_input: dict[str, Any]
+    expected_output: dict[str, Any]
+    notes: str = ""
+
+
+class InterfaceContract(StrictModel):
+    """Cross-role interface contract requiring at least one normal and one error example."""
+
+    contract_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    provider_instance_id: str = Field(min_length=1)
+    consumer_instance_ids: list[str] = Field(min_length=1)
+    spec_summary: str = Field(min_length=1)
+    examples: list[ContractExample] = Field(min_length=2)
+
+    @model_validator(mode="after")
+    def _require_normal_and_error_examples(self) -> "InterfaceContract":
+        kinds = {ex.kind for ex in self.examples}
+        if "normal" not in kinds or "error" not in kinds:
+            raise ValueError(
+                "InterfaceContract must include at least one 'normal' and one 'error' example."
+            )
+        return self
+
+
+class SpecClause(StrictModel):
+    clause_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    owner_instance_id: str = Field(min_length=1)
+    required_reviewers: list[str] = Field(default_factory=list)
+    details: str = Field(min_length=1)
+    related_criteria_ids: list[str] = Field(default_factory=list)
+
+
+class Proposal(StrictModel):
+    instance_id: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    round_number: int = Field(ge=1)
+    design_summary: str = Field(min_length=1)
+    proposed_contracts: list[InterfaceContract] = Field(default_factory=list)
+    dependencies_needed: list[str] = Field(default_factory=list)
+    risks_and_questions: list[str] = Field(default_factory=list)
+    suggested_write_scope: list[str] = Field(default_factory=list)
+
+
+class ClauseFeedback(StrictModel):
+    clause_id: str = Field(min_length=1)
+    decision: ReviewDecision
+    basis_or_conflict: str = Field(min_length=1)
+    consequence: str = ""
+    resolution_condition: str = ""
+
+    @model_validator(mode="after")
+    def _validate_objection_fields(self) -> "ClauseFeedback":
+        if self.decision == ReviewDecision.OBJECT:
+            if not self.consequence.strip() or not self.resolution_condition.strip():
+                raise ValueError(
+                    "OBJECT feedback must specify both 'consequence' and 'resolution_condition'."
+                )
+        return self
+
+
+class SpecReview(StrictModel):
+    reviewer_instance_id: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    spec_version: int = Field(ge=1)
+    round_number: int = Field(ge=1)
+    clause_feedbacks: list[ClauseFeedback] = Field(min_length=1)
+
+
+class UnifiedSpec(StrictModel):
+    project_id: str = Field(min_length=1)
+    version: int = Field(ge=1)
+    status: SpecStatus
+    summary: str = Field(min_length=1)
+    clauses: list[SpecClause] = Field(min_length=1)
+    contracts: list[InterfaceContract] = Field(default_factory=list)
+    shared_file_owners: dict[str, str] = Field(default_factory=dict)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(min_length=1)
+    revision_reason: str = ""
+    blocked_reason: str = ""
+    user_decisions_needed: list[str] = Field(default_factory=list)
+
+
+class WorkOrder(StrictModel):
+    order_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    instance_id: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    goal: str = Field(min_length=1)
+    spec_version: int = Field(ge=1)
+    base_snapshot: str = Field(min_length=1)
+    write_scope: list[str] = Field(default_factory=list)
+    allowed_tools: list[str] = Field(default_factory=list)
+    contract_ids: list[str] = Field(default_factory=list)
+    criteria_ids: list[str] = Field(default_factory=list)
+    dependencies: list[str] = Field(default_factory=list)
+    status: WorkOrderStatus = WorkOrderStatus.PENDING
+    rework_count: int = Field(default=0, ge=0)
+    max_reworks: int = Field(default=2, ge=0)
+    rework_feedback: list[str] = Field(default_factory=list)
+    blocked_reason: str = ""
+
+
+class HelpRequest(StrictModel):
+    request_id: str = Field(min_length=1)
+    from_instance_id: str = Field(min_length=1)
+    work_order_id: str = Field(min_length=1)
+    discovered_dependency: str = Field(min_length=1)
+    needed_capability: str = Field(min_length=1)
+    suggested_role_id: str | None = None
+    blocks_current_order: bool = True
+
+
+class ApprovalRequest(StrictModel):
+    approval_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    work_order_id: str = Field(min_length=1)
+    requested_by: str = Field(min_length=1)
+    operation: str = Field(min_length=1)
+    target_environment: str = Field(min_length=1)
+    artifact_version: str = Field(min_length=1)
+    diff_summary: str = Field(min_length=1)
+    impact: str = Field(min_length=1)
+    rollback_plan: str = Field(min_length=1)
+    status: ApprovalStatus = ApprovalStatus.PENDING
+    created_at: str = Field(default_factory=utc_now_iso)
+    expires_at: str = Field(min_length=1)
+
+
+class ApprovalDecision(StrictModel):
+    approval_id: str = Field(min_length=1)
+    approved: bool
+    approver: str = Field(min_length=1)
+    operation: str = Field(min_length=1)
+    artifact_version: str = Field(min_length=1)
+    reason: str = ""
+    decided_at: str = Field(default_factory=utc_now_iso)
+
+
+class CommandExecutionRecord(StrictModel):
+    command: str = Field(min_length=1)
+    exit_code: int
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    environment: str = "isolated"
+
+
+class VerificationEvidence(StrictModel):
+    evidence_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    produced_by: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    snapshot_hash: str = Field(min_length=1)
+    artifact_version: str = Field(min_length=1)
+    criteria_ids: list[str] = Field(min_length=1)
+    passed: bool
+    summary: str = Field(min_length=1)
+    test_cases: list[str] = Field(default_factory=list)
+    commands: list[CommandExecutionRecord] = Field(default_factory=list)
+    expected_vs_actual: str = ""
+    stale: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class Deliverable(StrictModel):
+    order_id: str = Field(min_length=1)
+    instance_id: str = Field(min_length=1)
+    role_id: str = Field(min_length=1)
+    spec_version: int = Field(ge=1)
+    base_snapshot: str = Field(min_length=1)
+    result_snapshot: str = Field(min_length=1)
+    changed_files: list[str] = Field(default_factory=list)
+    summary: str = Field(min_length=1)
+    criteria_claimed: list[str] = Field(default_factory=list)
+    self_check_commands: list[CommandExecutionRecord] = Field(default_factory=list)
+    help_requests: list[HelpRequest] = Field(default_factory=list)
+    unresolved_issues: list[str] = Field(default_factory=list)
+
+
+class DiffRoutingFinding(StrictModel):
+    triggered_roles: list[str] = Field(default_factory=list)
+    reasons: list[str] = Field(default_factory=list)
+    touched_shared_files: list[str] = Field(default_factory=list)
+    touched_contract_files: list[str] = Field(default_factory=list)
+    out_of_scope_files: list[str] = Field(default_factory=list)
+
+
+class CriterionStatus(StrictModel):
+    criterion_id: str = Field(min_length=1)
+    status: Literal["verified", "failed", "unverified"]
+    evidence_ids: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class ReworkInstruction(StrictModel):
+    order_id: str = Field(min_length=1)
+    instance_id: str = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    required_changes: list[str] = Field(min_length=1)
+    evidence_ids: list[str] = Field(default_factory=list)
+
+
+class ReviewReport(StrictModel):
+    review_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    spec_version: int = Field(ge=1)
+    snapshot_hash: str = Field(min_length=1)
+    verdict: AuditVerdict
+    summary: str = Field(min_length=1)
+    criteria_statuses: list[CriterionStatus] = Field(min_length=1)
+    rework_instructions: list[ReworkInstruction] = Field(default_factory=list)
+    blocking_reasons: list[str] = Field(default_factory=list)
+    code_accepted: bool = False
+    deployed_to_production: bool = False
+
+
+class ExternalOperationRecord(StrictModel):
+    op_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    work_order_id: str = Field(min_length=1)
+    approval_id: str = Field(min_length=1)
+    operation: str = Field(min_length=1)
+    target_environment: str = Field(min_length=1)
+    artifact_version: str = Field(min_length=1)
+    status: ExternalOpStatus
+    external_ref: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class IncrementalPlan(StrictModel):
+    feedback: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    affected_criteria_ids: list[str] = Field(default_factory=list)
+    affected_roles: list[RoleAssignment] = Field(min_length=1)
+    needs_spec_revision: bool = False
+    spec_revision_reason: str = ""
+    regression_criteria_ids: list[str] = Field(default_factory=list)
+
+
+class ProjectEvent(StrictModel):
+    seq: int = 0
+    project_id: str = Field(min_length=1)
+    event_type: str = Field(min_length=1)
+    actor: str = Field(min_length=1)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectSnapshotView(StrictModel):
+    project_id: str = Field(min_length=1)
+    user_request: str = Field(min_length=1)
+    status: str = Field(min_length=1)
+    current_spec_version: int = 0
+    current_snapshot: str = ""
+    code_accepted: bool = False
+    deployed_to_production: bool = False
+    pending_approvals: list[ApprovalRequest] = Field(default_factory=list)
+    work_orders: list[WorkOrder] = Field(default_factory=list)
+    latest_review: ReviewReport | None = None

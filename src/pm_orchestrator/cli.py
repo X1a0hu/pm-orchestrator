@@ -1,0 +1,216 @@
+"""Command-line entry point and deterministic, local-only demonstration runner."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+
+from pm_orchestrator import models as m
+from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, WorkspaceManagerProtocol
+from pm_orchestrator.orchestrator import PMOrchestrator, create_orchestrator
+from pm_orchestrator.registry import RoleRegistry
+
+
+DEMO_REQUESTS = {
+    "button": "把普通按钮文案从“提交”改成“保存”。",
+    "contract": "统一前后端列表接口，约定空列表与错误的返回值。",
+    "devops": "完成前后端功能，验证候选版本并受控发布。",
+}
+
+
+class DemoRunner:
+    """Scripted member and PM responses used exclusively by the offline scenarios."""
+
+    def __init__(self, scenario: str, workspace: WorkspaceManagerProtocol, policy: PolicyEngineProtocol):
+        self.scenario, self.workspace, self.policy = scenario, workspace, policy
+
+    def run_pm_intake(self, *, project_id, user_request, available_roles, workspace_files) -> m.RequirementBrief:
+        simple = self.scenario == "button"
+        ids = ["frontend"] if simple else ["backend", "frontend", "qa"]
+        members = [m.RoleAssignment(instance_id=name, role_id="qa" if name == "qa" else "implementer",
+            deliverable_owner_for=[] if name == "qa" else ["AC1"], write_scope=[f"{name}/**"],
+            review_focus=["AC1"] if name == "qa" else [], rationale=f"{name} 负责对应模块交付或验证") for name in ids]
+        return m.RequirementBrief(project_id=project_id, user_request=user_request, summary=user_request,
+            acceptance_criteria=[m.AcceptanceCriterion(id="AC1", description=user_request,
+                verifiable_by="implementer" if simple else "qa")], selected_members=members,
+            risk_signals=[{"button": m.RiskCategory.UI_CHANGE, "contract": m.RiskCategory.SHARED_CONTRACT,
+                           "devops": m.RiskCategory.CORE_FLOW}[self.scenario]])
+
+    def run_member_proposal(self, *, brief, assignment, role, round_number, prior_notes=None) -> m.Proposal:
+        return m.Proposal(instance_id=assignment.instance_id, role_id=role.id, round_number=round_number,
+                          design_summary="\n".join(prior_notes or [assignment.rationale]))
+
+    def run_pm_synthesize_spec(self, *, brief, proposals, prior_spec=None, prior_reviews=None, version=1) -> m.UnifiedSpec:
+        contract = self.scenario == "contract"
+        owner = "frontend" if self.scenario == "button" else "backend"
+        contracts = []
+        if contract:
+            examples = [m.ContractExample(name="有数据", kind="normal", request_or_input={"query": "known"},
+                            expected_output={"status": 200, "items": [1]}),
+                        m.ContractExample(name="无结果", kind="error", request_or_input={"query": "absent"},
+                            expected_output={"status": 404} if version == 1 else {"status": 200, "items": []})]
+            contracts = [m.InterfaceContract(contract_id="items", title="列表查询", provider_instance_id="backend",
+                consumer_instance_ids=["frontend"], spec_summary="客户端与服务端共用的查询结果", examples=examples)]
+        return m.UnifiedSpec(project_id=brief.project_id, version=version, status=m.SpecStatus.REVIEWING,
+            summary=brief.summary, contracts=contracts, acceptance_criteria=brief.acceptance_criteria,
+            clauses=[m.SpecClause(clause_id="S1", title="交付约定", owner_instance_id=owner,
+                details="按样例实现与验证" if contract else brief.summary, related_criteria_ids=["AC1"])],
+            revision_reason="按反馈修订" if prior_spec else "")
+
+    def run_member_spec_review(self, *, spec, assignment, role, round_number) -> m.SpecReview:
+        objecting = self.scenario == "contract" and spec.version == 1 and assignment.instance_id == "frontend"
+        feedback = m.ClauseFeedback(clause_id="S1", decision="object" if objecting else "approve",
+            basis_or_conflict="前端将无结果视为空列表，草案返回 404" if objecting else "验收输入和预期一致",
+            consequence="空列表显示为错误" if objecting else "",
+            resolution_condition="正常返回 200 和空 items" if objecting else "")
+        return m.SpecReview(reviewer_instance_id=assignment.instance_id, role_id=role.id,
+                            spec_version=spec.version, round_number=round_number, clause_feedbacks=[feedback])
+
+    def run_member_execution(self, *, spec, work_order, role, approvals=None, approval_requests=None):
+        order = work_order
+        base_files = self.workspace.capture_file_hashes()
+        commands, help_requests, evidence = [], [], []
+        if role.id == "implementer":
+            path = f"{order.instance_id}/result.txt"
+            text = "保存" if self.scenario == "button" else '200 {"items": []}'
+            if "另存为" in order.goal:
+                text = "另存为"
+            self.workspace.write_file(path, text, write_scope=order.write_scope,
+                                      shared_file_owners=spec.shared_file_owners, instance_id=order.instance_id)
+            commands.append(m.CommandExecutionRecord(command=f"compare {path}",
+                exit_code=int(self.workspace.read_file(path) != text), stdout_excerpt=text))
+            if self.scenario == "devops" and order.instance_id == "backend":
+                help_requests.append(m.HelpRequest(request_id=f"help-{order.order_id}",
+                    from_instance_id=order.instance_id, work_order_id=order.order_id,
+                    discovered_dependency="候选制品需独立执行生产发布", needed_capability="controlled_release",
+                    suggested_role_id="devops", blocks_current_order=False))
+        elif role.id == "devops":
+            operation = "deploy demo service"
+            self.policy.check_operation(project_id=spec.project_id, work_order=order, role=role,
+                tool_name="deploy_release", operation=operation, target_environment="production",
+                artifact_version=self.workspace.compute_snapshot(), diff_summary="演示制品", impact="仅模拟发布",
+                rollback_plan="恢复上个演示版本", approvals=approvals, approval_requests=approval_requests)
+            commands.append(m.CommandExecutionRecord(command=operation, environment="production", exit_code=0,
+                                                      stdout_excerpt="demo://simulated-release/1"))
+        else:
+            passed = all(self.workspace.read_file(f"{name}/result.txt") == '200 {"items": []}'
+                         for name in ("frontend", "backend"))
+            commands.append(m.CommandExecutionRecord(command="compare fixture responses", exit_code=int(not passed)))
+        snapshot = self.workspace.compute_snapshot()
+        passed = all(c.exit_code == 0 for c in commands)
+        deliverable = m.Deliverable(order_id=order.order_id, instance_id=order.instance_id, role_id=role.id,
+            spec_version=spec.version, base_snapshot=order.base_snapshot, result_snapshot=snapshot,
+            summary="演示工单完成", changed_files=self.workspace.diff_since_snapshot(base_files),
+            criteria_claimed=order.criteria_ids, self_check_commands=commands, help_requests=help_requests)
+        if role.id == "qa" or self.scenario == "button":
+            evidence.append(m.VerificationEvidence(evidence_id=f"check-{uuid4().hex}", project_id=spec.project_id,
+                produced_by=order.instance_id, role_id=role.id, snapshot_hash=snapshot, artifact_version=snapshot,
+                criteria_ids=order.criteria_ids, passed=passed, summary="核对演示输入输出", commands=commands))
+        return deliverable, evidence
+
+    def run_pm_review(self, *, brief, spec, work_orders, deliverables, evidence, diff_findings, current_snapshot):
+        statuses = []
+        for criterion in spec.acceptance_criteria:
+            ids = [e.evidence_id for e in evidence if e.passed and criterion.id in e.criteria_ids]
+            statuses.append(m.CriterionStatus(criterion_id=criterion.id,
+                            status="verified" if ids else "unverified", evidence_ids=ids))
+        return m.ReviewReport(review_id=f"review-{uuid4().hex}", project_id=spec.project_id, spec_version=spec.version,
+            snapshot_hash=current_snapshot, verdict="accepted" if all(s.status == "verified" for s in statuses) else "blocked",
+            summary="核对演示证据", criteria_statuses=statuses)
+
+    def run_pm_incremental_analysis(self, *, brief, spec, feedback, available_roles, workspace_files):
+        members = [a for a in brief.selected_members if a.instance_id in {"frontend", "qa"}]
+        return m.IncrementalPlan(feedback=feedback, summary="更新前端并复查受影响行为", affected_roles=members,
+                                 affected_criteria_ids=["AC1"], regression_criteria_ids=["AC1"],
+                                 needs_spec_revision=True, spec_revision_reason=feedback)
+
+
+def _demo(scenario: str) -> int:
+    from pm_orchestrator.policy import PolicyEngine
+    from pm_orchestrator.state import StateStore
+    from pm_orchestrator.workspace import WorkspaceManager
+
+    for name in DEMO_REQUESTS if scenario == "all" else [scenario]:
+        print(f"\n{name} · 离线演示（临时文件与模拟发布）")
+        with TemporaryDirectory(prefix="pm-demo-") as directory, StateStore(":memory:") as store:
+            workspace, policy = WorkspaceManager(directory), PolicyEngine()
+            pm = PMOrchestrator(RoleRegistry.load_default(), store, policy, workspace, DemoRunner(name, workspace, policy))
+            view = pm.start_project(DEMO_REQUESTS[name], project_id=name)
+            if view.pending_approvals:
+                print(f"模拟人工审批前　{view.status}  code_accepted={view.code_accepted}  "
+                      f"deployed_to_production={view.deployed_to_production}")
+                view = pm.approve_and_resume(name, view.pending_approvals[0].approval_id, approved=True, approver="demo")
+            steps = {"project": 1, "team": 2, "spec": 3, "batch": 4, "work": 4, "diff": 4, "help": 4, "approval": 4}
+            for event in store.list_events(name):
+                step = 5 if event.event_type in {"project.reviewed", "project.completed"} else steps[event.event_type.split('.')[0]]
+                print(f"[{step}/5] {event.event_type} ({event.actor}) {json.dumps(event.payload, ensure_ascii=False)}")
+            print(f"{view.status}  code_accepted={view.code_accepted}  deployed_to_production={view.deployed_to_production}")
+            if view.status != "completed":
+                return 1
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="pm-orchestrator", description="项目经理 Agent · 五步研发协作")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (("roles", "列出角色插件"), ("start", "从需求开始项目"), ("status", "查看状态与待审批事项"),
+                            ("spec", "查看最新方案"), ("approve", "审批受控操作并恢复"), ("iterate", "发起增量迭代")):
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--workspace", type=Path, default=Path.cwd(), help="项目工作区目录")
+        if name in {"start", "approve", "iterate"}:
+            sub.add_argument("--env-file", type=Path, help="OpenAI 或第三方兼容 API 的环境配置文件")
+        if name == "start":
+            sub.add_argument("request", help="需求描述")
+            sub.add_argument("--project-id")
+        elif name != "roles":
+            sub.add_argument("project_id")
+        if name == "approve":
+            sub.add_argument("approval_id")
+            sub.add_argument("--approver", required=True)
+            sub.add_argument("--reject", action="store_true")
+            sub.add_argument("--reason", default="")
+        if name == "iterate":
+            sub.add_argument("feedback")
+    demo = commands.add_parser("demo", help="离线运行三条黄金场景，无需 API Key")
+    demo.add_argument("--scenario", choices=["all", *DEMO_REQUESTS], default="all")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "demo":
+            return _demo(args.scenario)
+        root = args.workspace.resolve()
+        if args.command == "roles":
+            for role in RoleRegistry.load_default([root / ".pm-agent" / "roles"]).list_roles():
+                print(f"{role.id}\t{role.name}\t{', '.join(role.capabilities)}")
+            return 0
+        if args.command in {"status", "spec"}:
+            from pm_orchestrator.state import StateStore
+            path = root / ".pm-agent" / "state.db"
+            if not path.is_file():
+                raise OrchestratorError(f"工作区没有项目记录 {path}")
+            with StateStore(path) as store:
+                result = store.get_project_view(args.project_id) if args.command == "status" else store.get_latest_spec(args.project_id)
+                if result is None:
+                    raise OrchestratorError(f"项目 {args.project_id} 尚无方案")
+        else:
+            pm = create_orchestrator(root, env_file=args.env_file)
+            try:
+                if args.command == "start":
+                    result = pm.start_project(args.request, project_id=args.project_id)
+                elif args.command == "approve":
+                    result = pm.approve_and_resume(args.project_id, args.approval_id, approved=not args.reject,
+                                                   approver=args.approver, reason=args.reason)
+                else:
+                    result = pm.iterate(args.project_id, args.feedback)
+            finally:
+                pm.store.close()  # Factory-owned SQLite connection.
+        print(result.model_dump_json(indent=2))
+    except (OrchestratorError, OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
