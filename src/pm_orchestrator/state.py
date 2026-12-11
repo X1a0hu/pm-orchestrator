@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Self
+from typing import Any, Self
 
-from pm_orchestrator.interfaces import OrchestratorError
+from pm_orchestrator.interfaces import OrchestratorError, ProjectNotFoundError
 from pm_orchestrator.models import (
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, Deliverable, ExternalOperationRecord,
-    ExternalOpStatus, ProjectEvent, ProjectSnapshotView, Proposal, RequirementBrief, ReviewReport,
-    SpecReview, StrictModel, UnifiedSpec, VerificationEvidence, WorkOrder, utc_now_iso,
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, ConversationMessage, Deliverable, ExternalOperationRecord,
+    ExternalOpStatus, ProjectDetailResponse, ProjectEvent, ProjectSnapshotView, ProjectSummary, Proposal,
+    RequirementBrief, ReviewReport, SpecReview, SpecStatus, StrictModel, UnifiedSpec, VerificationEvidence,
+    WorkOrder, utc_now_iso,
 )
 
 
@@ -78,7 +80,34 @@ CREATE TABLE IF NOT EXISTS external_operations (
 CREATE TABLE IF NOT EXISTS events (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
 );
+CREATE TABLE IF NOT EXISTS project_meta (
+    project_id TEXT PRIMARY KEY REFERENCES projects, mode TEXT NOT NULL DEFAULT 'live', demo_scenario TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS messages (
+    project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
+);
 """
+
+
+def project_step(view: ProjectSnapshotView, specs: list[UnifiedSpec]) -> int:
+    if view.status == 'blocked':
+        if not any(spec.status == SpecStatus.LOCKED for spec in specs):
+            return 3
+        return 5 if view.latest_review else 4
+    return {'created': 1, 'clarifying': 2, 'planning': 3, 'waiting_user': 3, 'execution': 4,
+            'waiting_approval': 4, 'reconciling_operation': 4, 'completed': 5}.get(view.status, 1)
+
+
+def awaiting_input(view: ProjectSnapshotView, brief: RequirementBrief | None, spec: UnifiedSpec | None) -> dict | None:
+    if view.status == 'clarifying':
+        return {'type': 'clarification', 'questions': brief.open_questions if brief else []}
+    if view.status == 'waiting_user':
+        return {'type': 'spec_decision', 'questions': spec.user_decisions_needed if spec else [],
+                'blocked_reason': spec.blocked_reason if spec else ''}
+    if view.status == 'waiting_approval':
+        return {'type': 'approval', 'approval_ids': [r.approval_id for r in view.pending_approvals]}
+    return None
 
 
 class StateStore:
@@ -86,11 +115,20 @@ class StateStore:
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        self._listeners: set[Callable[[ProjectEvent], None]] = set()
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
         self._db.execute('PRAGMA journal_mode=WAL')
         self._db.execute('PRAGMA foreign_keys=ON')
         self._db.executescript(_SCHEMA)
+        # Older projects have no metadata. Recover their timeline from the durable event log.
+        now = utc_now_iso()
+        self._db.execute('''INSERT INTO project_meta(project_id,created_at,updated_at)
+            SELECT p.project_id, COALESCE(MIN(json_extract(e.data,'$.created_at')),?),
+                   COALESCE(MAX(json_extract(e.data,'$.created_at')),?) FROM projects p
+            LEFT JOIN events e USING(project_id) WHERE NOT EXISTS
+            (SELECT 1 FROM project_meta m WHERE m.project_id=p.project_id) GROUP BY p.project_id''',
+            (now, now))
 
     def __enter__(self) -> Self:
         return self
@@ -135,10 +173,32 @@ class StateStore:
         with self._transaction():
             self._upsert(table, project_id, model)
 
-    def create_project(self, project_id: str, user_request: str, initial_snapshot: str) -> None:
+    def create_project(self, project_id: str, user_request: str, initial_snapshot: str, *,
+                       mode: str = 'live', demo_scenario: str | None = None) -> None:
         with self._transaction() as db:
             db.execute('INSERT INTO projects(project_id,user_request,current_snapshot) VALUES(?,?,?)',
                        (project_id, user_request, initial_snapshot))
+            now = utc_now_iso()
+            db.execute('INSERT INTO project_meta VALUES(?,?,?,?,?)', (project_id, mode, demo_scenario, now, now))
+
+    def set_project_meta(self, project_id: str, *, mode: str | None = None, demo_scenario: str | None = None) -> None:
+        with self._transaction() as db:
+            if mode is not None and mode not in ('demo', 'live'):
+                raise OrchestratorError('未知项目模式')
+            result = db.execute('''UPDATE project_meta SET mode=COALESCE(?,mode),
+                demo_scenario=CASE WHEN ?='live' THEN NULL ELSE COALESCE(?,demo_scenario) END, updated_at=?
+                WHERE project_id=?''', (mode, mode, demo_scenario, utc_now_iso(), project_id))
+            if not result.rowcount:
+                raise ProjectNotFoundError(f'Unknown project: {project_id}')
+
+    def get_project_meta(self, project_id: str) -> dict[str, Any]:
+        rows = self._rows('SELECT * FROM project_meta WHERE project_id=?', project_id)
+        if not rows:
+            raise ProjectNotFoundError(f'Unknown project: {project_id}')
+        return dict(rows[0])
+
+    def _touch(self, project_id: str) -> None:
+        self._db.execute('UPDATE project_meta SET updated_at=? WHERE project_id=?', (utc_now_iso(), project_id))
 
     def update_project_status(self, project_id: str, *, status: str | None = None, current_snapshot: str | None = None,
                               code_accepted: bool | None = None, deployed_to_production: bool | None = None) -> None:
@@ -147,18 +207,52 @@ class StateStore:
                 code_accepted=COALESCE(?,code_accepted), deployed_to_production=COALESCE(?,deployed_to_production)
                 WHERE project_id=?''', (status, current_snapshot, code_accepted, deployed_to_production, project_id))
             if not result.rowcount:
-                raise OrchestratorError(f'Unknown project: {project_id}')
+                raise ProjectNotFoundError(f'Unknown project: {project_id}')
+            self._touch(project_id)
 
     def get_project_view(self, project_id: str) -> ProjectSnapshotView:
-        with self._transaction(read_only=True) as db:
-            row = db.execute('SELECT * FROM projects WHERE project_id=?', (project_id,)).fetchone()
-            if row is None:
-                raise OrchestratorError(f'Unknown project: {project_id}')
-            version = db.execute('SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=?', (project_id,)).fetchone()[0]
-            return ProjectSnapshotView(**dict(row), current_spec_version=version, work_orders=self.list_work_orders(project_id),
-                                       pending_approvals=[r for r in self.list_approval_requests(project_id)
-                                                          if r.status == ApprovalStatus.PENDING],
-                                       latest_review=self.get_latest_review(project_id))
+        with self._transaction(read_only=True):
+            return self._view(project_id)
+
+    def _view(self, project_id: str) -> ProjectSnapshotView:
+        rows = self._rows('SELECT * FROM projects WHERE project_id=?', project_id)
+        if not rows:
+            raise ProjectNotFoundError(f'Unknown project: {project_id}')
+        version = self._rows('SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=?', project_id)[0][0]
+        return ProjectSnapshotView(**dict(rows[0]), current_spec_version=version, work_orders=self.list_work_orders(project_id),
+                                   pending_approvals=[r for r in self.list_approval_requests(project_id)
+                                                      if r.status == ApprovalStatus.PENDING],
+                                   latest_review=self.get_latest_review(project_id))
+
+    def list_projects(self) -> list[ProjectSummary]:
+        with self._transaction(read_only=True):
+            summaries = []
+            for meta in self._rows('SELECT m.* FROM project_meta m JOIN projects p USING(project_id) '
+                                   'ORDER BY m.updated_at DESC,p.rowid DESC'):
+                pid = meta['project_id']
+                view, brief = self._view(pid), self.get_brief(pid)
+                roles = [a.role_id for a in brief.selected_members] if brief else []
+                roles.extend(o.role_id for o in view.work_orders)
+                summaries.append(ProjectSummary(**dict(meta), **view.model_dump(exclude={
+                    'project_id', 'work_orders', 'pending_approvals', 'latest_review'}),
+                    pending_approval_count=len(view.pending_approvals), active_roles=list(dict.fromkeys(roles)),
+                    work_order_counts=dict(Counter(o.status for o in view.work_orders)),
+                    current_step=project_step(view, self.list_specs(pid))))
+            return summaries
+
+    def get_project_detail(self, project_id: str, *, running: bool = False) -> ProjectDetailResponse:
+        with self._transaction(read_only=True):
+            view = self._view(project_id)
+            brief, specs = self.get_brief(project_id), self.list_specs(project_id)
+            meta = self.get_project_meta(project_id)
+            return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
+                brief=brief, specs=specs, proposals=self.list_proposals(project_id),
+                spec_reviews={str(s.version): self.list_spec_reviews(project_id, s.version) for s in specs},
+                deliverables=self.list_deliverables(project_id), evidence=self.list_evidence(project_id),
+                approval_requests=self.list_approval_requests(project_id), approval_decisions=self.list_approval_decisions(project_id),
+                external_operations=self.list_external_operations(project_id), events=self.list_events(project_id),
+                messages=self.list_messages(project_id), running=running, current_step=project_step(view, specs),
+                awaiting_input=awaiting_input(view, brief, specs[-1] if specs else None))
 
     def save_brief(self, brief: RequirementBrief) -> None:
         self._save('briefs', brief.project_id, brief)
@@ -186,6 +280,9 @@ class StateStore:
 
     def get_latest_spec(self, project_id: str) -> UnifiedSpec | None:
         return self._one(UnifiedSpec, 'SELECT data FROM specs WHERE project_id=? ORDER BY version DESC LIMIT 1', project_id)
+
+    def list_specs(self, project_id: str) -> list[UnifiedSpec]:
+        return self._list(UnifiedSpec, 'SELECT data FROM specs WHERE project_id=? ORDER BY version', project_id)
 
     def save_spec_review(self, project_id: str, review: SpecReview) -> None:
         self._save('spec_reviews', project_id, review)
@@ -290,7 +387,42 @@ class StateStore:
             seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE project_id=?', (event.project_id,)).fetchone()[0]
             saved = event.model_copy(update={'seq': seq})
             db.execute('INSERT INTO events(project_id,seq,data) VALUES(?,?,?)', (event.project_id, seq, saved.model_dump_json()))
-            return saved
+            self._touch(event.project_id)
+            listeners = tuple(self._listeners)
+        for listener in listeners:
+            try:
+                listener(saved)
+            except Exception:
+                continue
+        return saved
+
+    def add_event_listener(self, callback: Callable[[ProjectEvent], None]) -> None:
+        with self._lock:
+            self._listeners.add(callback)
+
+    def remove_event_listener(self, callback: Callable[[ProjectEvent], None]) -> None:
+        with self._lock:
+            self._listeners.discard(callback)
 
     def list_events(self, project_id: str) -> list[ProjectEvent]:
-        return self._list(ProjectEvent, 'SELECT data FROM events WHERE project_id=? ORDER BY seq', project_id)
+        return self.list_events_after(project_id)
+
+    def list_events_after(self, project_id: str, after_seq: int = 0) -> list[ProjectEvent]:
+        return self._list(ProjectEvent, 'SELECT data FROM events WHERE project_id=? AND seq>? ORDER BY seq', project_id, after_seq)
+
+    def read_event_batch(self, project_id: str, after_seq: int) -> tuple[list[ProjectEvent], str, int]:
+        # An idle/completed frame must never overtake its final persisted events.
+        with self._transaction(read_only=True):
+            view = self._view(project_id)
+            specs = self.list_specs(project_id) if view.status == 'blocked' else []
+            return self.list_events_after(project_id, after_seq), view.status, project_step(view, specs)
+
+    def save_message(self, message: ConversationMessage) -> ConversationMessage:
+        with self._transaction() as db:
+            db.execute('''INSERT INTO messages(project_id,seq,data) SELECT ?,COALESCE(MAX(seq),0)+1,?
+                FROM messages WHERE project_id=?''', (message.project_id, message.model_dump_json(), message.project_id))
+            self._touch(message.project_id)
+        return message
+
+    def list_messages(self, project_id: str) -> list[ConversationMessage]:
+        return self._list(ConversationMessage, 'SELECT data FROM messages WHERE project_id=? ORDER BY seq', project_id)

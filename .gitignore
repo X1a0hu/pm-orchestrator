@@ -14,3 +14,5 @@ build/
 *.sqlite3
 .DS_Store
 Thumbs.db
+node_modules/
+.hallmark/

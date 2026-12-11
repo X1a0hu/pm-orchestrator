@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from pm_orchestrator import models as m
+from pm_orchestrator import demo_team, models as m
 from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, WorkspaceManagerProtocol
 from pm_orchestrator.orchestrator import PMOrchestrator, create_orchestrator
 from pm_orchestrator.registry import RoleRegistry
@@ -18,6 +18,7 @@ DEMO_REQUESTS = {
     "button": "把普通按钮文案从“提交”改成“保存”。",
     "contract": "统一前后端列表接口，约定空列表与错误的返回值。",
     "devops": "完成前后端功能，验证候选版本并受控发布。",
+    "full_team": "重构用户权限设置页并补齐接口契约、安全审查与使用文档。",
 }
 
 
@@ -28,6 +29,8 @@ class DemoRunner:
         self.scenario, self.workspace, self.policy = scenario, workspace, policy
 
     def run_pm_intake(self, *, project_id, user_request, available_roles, workspace_files) -> m.RequirementBrief:
+        if self.scenario == 'full_team':
+            return demo_team.intake(project_id, user_request)
         simple = self.scenario == "button"
         ids = ["frontend"] if simple else ["backend", "frontend", "qa"]
         members = [m.RoleAssignment(instance_id=name, role_id="qa" if name == "qa" else "implementer",
@@ -44,6 +47,9 @@ class DemoRunner:
                           design_summary="\n".join(prior_notes or [assignment.rationale]))
 
     def run_pm_synthesize_spec(self, *, brief, proposals, prior_spec=None, prior_reviews=None, version=1) -> m.UnifiedSpec:
+        if self.scenario == 'full_team':
+            revision = proposals[0].design_summary.splitlines()[0] if version > 2 and proposals else ''
+            return demo_team.synthesize(brief, version, revision)
         contract = self.scenario == "contract"
         owner = "frontend" if self.scenario == "button" else "backend"
         contracts = []
@@ -66,6 +72,13 @@ class DemoRunner:
             basis_or_conflict="前端将无结果视为空列表，草案返回 404" if objecting else "验收输入和预期一致",
             consequence="空列表显示为错误" if objecting else "",
             resolution_condition="正常返回 200 和空 items" if objecting else "")
+        if self.scenario == 'full_team' and spec.version == 1 and role.id in {'security', 'ui'}:
+            issue, impact, fix = {
+                'security': ('缺少越权变更样例', '普通成员的写权限边界不清', '明确最小权限边界并补充越权返回 403 的样例'),
+                'ui': ('缺少无权限态', '用户无法理解保存失败的原因', '补充禁用保存的交互和 403 错误反馈文案'),
+            }[role.id]
+            feedback = m.ClauseFeedback(clause_id='S1', decision='object', basis_or_conflict=issue,
+                                        consequence=impact, resolution_condition=fix)
         return m.SpecReview(reviewer_instance_id=assignment.instance_id, role_id=role.id,
                             spec_version=spec.version, round_number=round_number, clause_feedbacks=[feedback])
 
@@ -73,7 +86,12 @@ class DemoRunner:
         order = work_order
         base_files = self.workspace.capture_file_hashes()
         commands, help_requests, evidence = [], [], []
-        if role.id == "implementer":
+        if self.scenario == 'full_team':
+            commands.append(demo_team.execute(self.workspace, spec, order))
+        elif role.id == 'security':
+            commands.append(m.CommandExecutionRecord(command='检查非预期权限配置变更', exit_code=1,
+                                                      stderr_excerpt='演示方案未授权权限配置变更'))
+        elif role.id == "implementer":
             path = f"{order.instance_id}/result.txt"
             text = "保存" if self.scenario == "button" else '200 {"items": []}'
             if "另存为" in order.goal:
@@ -105,7 +123,7 @@ class DemoRunner:
             spec_version=spec.version, base_snapshot=order.base_snapshot, result_snapshot=snapshot,
             summary="演示工单完成", changed_files=self.workspace.diff_since_snapshot(base_files),
             criteria_claimed=order.criteria_ids, self_check_commands=commands, help_requests=help_requests)
-        if role.id == "qa" or self.scenario == "button":
+        if role.id in {'security', 'qa'} or self.scenario == "button":
             evidence.append(m.VerificationEvidence(evidence_id=f"check-{uuid4().hex}", project_id=spec.project_id,
                 produced_by=order.instance_id, role_id=role.id, snapshot_hash=snapshot, artifact_version=snapshot,
                 criteria_ids=order.criteria_ids, passed=passed, summary="核对演示输入输出", commands=commands))
@@ -122,9 +140,11 @@ class DemoRunner:
             summary="核对演示证据", criteria_statuses=statuses)
 
     def run_pm_incremental_analysis(self, *, brief, spec, feedback, available_roles, workspace_files):
-        members = [a for a in brief.selected_members if a.instance_id in {"frontend", "qa"}]
+        affected = {'ui', 'frontend', 'security', 'qa', 'docs'} if self.scenario == 'full_team' else {'frontend', 'qa'}
+        members = [a for a in brief.selected_members if a.instance_id in affected]
+        criteria = [c.id for c in spec.acceptance_criteria]
         return m.IncrementalPlan(feedback=feedback, summary="更新前端并复查受影响行为", affected_roles=members,
-                                 affected_criteria_ids=["AC1"], regression_criteria_ids=["AC1"],
+                                 affected_criteria_ids=criteria, regression_criteria_ids=criteria,
                                  needs_spec_revision=True, spec_revision_reason=feedback)
 
 
@@ -146,6 +166,8 @@ def _demo(scenario: str) -> int:
             steps = {"project": 1, "team": 2, "spec": 3, "batch": 4, "work": 4, "diff": 4, "help": 4, "approval": 4}
             for event in store.list_events(name):
                 step = 5 if event.event_type in {"project.reviewed", "project.completed"} else steps[event.event_type.split('.')[0]]
+                if event.event_type == 'project.planning':
+                    step = 3
                 print(f"[{step}/5] {event.event_type} ({event.actor}) {json.dumps(event.payload, ensure_ascii=False)}")
             print(f"{view.status}  code_accepted={view.code_accepted}  deployed_to_production={view.deployed_to_production}")
             if view.status != "completed":
@@ -174,13 +196,25 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("--reason", default="")
         if name == "iterate":
             sub.add_argument("feedback")
-    demo = commands.add_parser("demo", help="离线运行三条黄金场景，无需 API Key")
+    serve = commands.add_parser('serve', help='启动 Web API 与进度看板')
+    serve.add_argument('--workspace', type=Path, default=Path.cwd())
+    serve.add_argument('--host', default='127.0.0.1')
+    serve.add_argument('--port', type=int, default=8765)
+    serve.add_argument('--env-file', type=Path)
+    serve.add_argument('--static-dir', type=Path)
+    demo = commands.add_parser("demo", help="离线运行四条黄金场景，无需 API Key")
     demo.add_argument("--scenario", choices=["all", *DEMO_REQUESTS], default="all")
     args = parser.parse_args(argv)
     try:
         if args.command == "demo":
             return _demo(args.scenario)
         root = args.workspace.resolve()
+        if args.command == 'serve':
+            import uvicorn
+            from pm_orchestrator.server import create_app
+
+            uvicorn.run(create_app(root, env_file=args.env_file, static_dir=args.static_dir), host=args.host, port=args.port)
+            return 0
         if args.command == "roles":
             for role in RoleRegistry.load_default([root / ".pm-agent" / "roles"]).list_roles():
                 print(f"{role.id}\t{role.name}\t{', '.join(role.capabilities)}")

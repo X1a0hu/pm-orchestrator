@@ -390,3 +390,53 @@ class ProjectSnapshotView(StrictModel):
     pending_approvals: list[ApprovalRequest] = Field(default_factory=list)
     work_orders: list[WorkOrder] = Field(default_factory=list)
     latest_review: ReviewReport | None = None
+
+
+class ConversationMessage(StrictModel):
+    message_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    role: Literal["user", "pm", "member", "system"]
+    actor: str = Field(min_length=1)
+    kind: Literal["request", "question", "answer", "decision_needed", "approval_request", "approval_decision",
+                  "spec_update", "review_summary", "iteration", "status", "error"]
+    content: str = Field(min_length=1)
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ProjectSummary(StrictModel):
+    project_id: str
+    user_request: str
+    status: str
+    mode: Literal["live", "demo"] = "live"
+    demo_scenario: str | None = None
+    current_spec_version: int = 0
+    current_snapshot: str = ""
+    code_accepted: bool = False
+    deployed_to_production: bool = False
+    pending_approval_count: int = 0
+    work_order_counts: dict[str, int] = Field(default_factory=dict)
+    active_roles: list[str] = Field(default_factory=list)
+    current_step: int = 1
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class ProjectDetailResponse(StrictModel):
+    view: ProjectSnapshotView
+    mode: Literal["live", "demo"] = "live"
+    demo_scenario: str | None = None
+    brief: RequirementBrief | None = None
+    specs: list[UnifiedSpec] = Field(default_factory=list)
+    proposals: list[Proposal] = Field(default_factory=list)
+    spec_reviews: dict[str, list[SpecReview]] = Field(default_factory=dict)
+    deliverables: list[Deliverable] = Field(default_factory=list)
+    evidence: list[VerificationEvidence] = Field(default_factory=list)
+    approval_requests: list[ApprovalRequest] = Field(default_factory=list)
+    approval_decisions: list[ApprovalDecision] = Field(default_factory=list)
+    external_operations: list[ExternalOperationRecord] = Field(default_factory=list)
+    events: list[ProjectEvent] = Field(default_factory=list)
+    messages: list[ConversationMessage] = Field(default_factory=list)
+    running: bool = False
+    current_step: int = 1
+    awaiting_input: dict[str, Any] | None = None

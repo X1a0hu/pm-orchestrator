@@ -101,17 +101,17 @@ def _clauses_for(spec: UnifiedSpec, instance_id: str, role_id: str) -> list[Spec
 
 
 def _phase_for(role: RoleManifest, order: WorkOrder) -> Phase:
-    if role.id == "qa":
-        return Phase.VERIFICATION
-    if role.id == "devops" and re.search(r"release|deploy|发布|部署|上线", order.goal, re.IGNORECASE):
+    if role.id == "devops" and Phase.RELEASE in role.phases and re.search(r"release|deploy|发布|部署|上线", order.goal, re.IGNORECASE):
         return Phase.RELEASE
+    if Phase.VERIFICATION in role.phases and Phase.EXECUTION not in role.phases:
+        return Phase.VERIFICATION
     return Phase.EXECUTION
 
 
 class AgentRunner:
     def __init__(
         self, llm: LLMClientProtocol, policy: PolicyEngineProtocol, workspace: WorkspaceManagerProtocol,
-        *, max_tool_steps: int = 8,
+        *, max_tool_steps: int = 8, pm_role: RoleManifest | None = None,
         release_executor: Callable[..., CommandExecutionRecord] | None = None,
     ) -> None:
         if max_tool_steps < 0:
@@ -121,6 +121,7 @@ class AgentRunner:
         self.workspace = workspace
         self.max_tool_steps = max_tool_steps
         self.release_executor = release_executor
+        self.default_pm_role = pm_role
         self._pm_roles: dict[str, RoleManifest] = {}
 
     def _pm(self, project_id: str, available_roles: list[RoleManifest]) -> RoleManifest | None:
@@ -128,7 +129,7 @@ class AgentRunner:
             if role.id == "pm":
                 self._pm_roles[project_id] = role
                 break
-        return self._pm_roles.get(project_id)
+        return self._pm_roles.get(project_id, self.default_pm_role)
 
     def run_pm_intake(
         self, *, project_id: str, user_request: str, available_roles: list[RoleManifest],
@@ -163,7 +164,7 @@ class AgentRunner:
         self, *, brief: RequirementBrief, proposals: list[Proposal], prior_spec: UnifiedSpec | None = None,
         prior_reviews: list[SpecReview] | None = None, version: int = 1,
     ) -> UnifiedSpec:
-        pm = self._pm_roles.get(brief.project_id)
+        pm = self._pm_roles.get(brief.project_id, self.default_pm_role)
         messages = _messages(
             pm, "整合方案，保留验收项 ID，形成指定版本的统一规格。每条条款指定唯一 owner 和必要的"
             "定向评审者，在条款中注明关联 contract_id。契约含正常与异常样例，共享文件指定唯一写入人。"
@@ -255,7 +256,7 @@ class AgentRunner:
         )
         commands: list[CommandExecutionRecord] = []
         policy_issues: list[str] = []
-        verifier = role.id in {"qa", "devops"}
+        verifier = Phase.VERIFICATION in role.phases or role.id == "devops"
         observed_snapshot: str | None = None
         for _ in range(self.max_tool_steps):
             response = self.llm.chat_with_tools(messages, tools, model=role.recommended_model)
@@ -306,7 +307,7 @@ class AgentRunner:
         )
         evidence = []
         verification_reported = report.test_cases or report.expected_vs_actual or report.verification_passed
-        if verifier and work_order.criteria_ids and (role.id == "qa" or commands or verification_reported):
+        if verifier and work_order.criteria_ids and (phase == Phase.VERIFICATION or commands or verification_reported):
             passed = bool(claimed) and report.verification_passed and observed_snapshot == result_snapshot
             evidence.append(VerificationEvidence(
                 evidence_id=f"ev-{uuid4().hex}", project_id=work_order.project_id, produced_by=work_order.instance_id,
@@ -321,7 +322,7 @@ class AgentRunner:
         deliverables: list[Deliverable], evidence: list[VerificationEvidence],
         diff_findings: dict[str, DiffRoutingFinding], current_snapshot: str,
     ) -> ReviewReport:
-        pm = self._pm_roles.get(brief.project_id)
+        pm = self._pm_roles.get(brief.project_id, self.default_pm_role)
         audit_evidence = [item.model_copy(update={"stale": item.stale or item.snapshot_hash != current_snapshot})
                           for item in evidence if item.project_id == brief.project_id]
         messages = _messages(

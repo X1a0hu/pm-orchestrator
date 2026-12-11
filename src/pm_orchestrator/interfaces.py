@@ -37,6 +37,10 @@ class OrchestratorError(Exception):
     """Base error for PM Orchestrator."""
 
 
+class ProjectNotFoundError(OrchestratorError):
+    """No project with this identifier exists in the store."""
+
+
 class PolicyViolationError(OrchestratorError):
     """Raised when a role attempts an unauthorized tool, scope, or environment action."""
 

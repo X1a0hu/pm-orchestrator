@@ -10,7 +10,7 @@ from uuid import uuid4
 from pm_orchestrator import models as m
 from pm_orchestrator.interfaces import (
     AgentRunnerProtocol, ApprovalRequiredError, LLMClientProtocol, OrchestratorError,
-    PolicyEngineProtocol, StateStoreProtocol, WorkspaceManagerProtocol,
+    PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceManagerProtocol,
 )
 from pm_orchestrator.registry import RoleRegistry
 
@@ -22,6 +22,10 @@ class _ApprovalPolicy(Protocol):
 
 def _id(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex}"
+
+
+def _is_verifier(role: m.RoleManifest) -> bool:
+    return m.Phase.VERIFICATION in role.phases and m.Phase.EXECUTION not in role.phases
 
 
 def _criterion_ids(spec: m.UnifiedSpec | m.RequirementBrief) -> list[str]:
@@ -88,6 +92,11 @@ class PMOrchestrator:
     def get_status(self, project_id: str) -> m.ProjectSnapshotView:
         return self.store.get_project_view(project_id)
 
+    def _message(self, pid: str, kind: str, content: str, *, role: str = 'pm', actor: str = 'pm', **metadata) -> None:
+        if hasattr(self.store, 'save_message'):
+            self.store.save_message(m.ConversationMessage(message_id=_id('msg'), project_id=pid, role=role,
+                                    actor=actor, kind=kind, content=content, metadata=metadata))
+
     def _check_members(self, brief: m.RequirementBrief, members: list[m.RoleAssignment]) -> bool:
         missing = {a.role_id: a.deliverable_owner_for or _criterion_ids(brief)
                    for a in members if not self.registry.has(a.role_id)}
@@ -98,12 +107,25 @@ class PMOrchestrator:
         self.store.update_project_status(brief.project_id, status="blocked", code_accepted=False)
         return False
 
-    def start_project(self, user_request: str, *, project_id: str | None = None) -> m.ProjectSnapshotView:
+    def start_project(self, user_request: str, *, project_id: str | None = None, interactive: bool = False,
+                      resume_created: bool = False) -> m.ProjectSnapshotView:
         if not user_request.strip():
             raise OrchestratorError("需求不能为空")
         pid = project_id or _id("project")
         snapshot = self.workspace.compute_snapshot()
-        self.store.create_project(pid, user_request, snapshot)
+        existing = None
+        if resume_created:
+            try:
+                existing = self.get_status(pid)
+            except (KeyError, ProjectNotFoundError):
+                pass
+        if existing is None:
+            self.store.create_project(pid, user_request, snapshot)
+        elif existing.status == 'created' and existing.user_request == user_request:
+            self.store.update_project_status(pid, current_snapshot=snapshot)
+        else:
+            raise OrchestratorError('项目已启动或需求与占位记录不一致')
+        self._message(pid, 'request', user_request, role='user', actor='user')
         self._event(pid, "project.started", snapshot=snapshot, request=user_request)
         brief = self.runner.run_pm_intake(project_id=pid, user_request=user_request,
                                          available_roles=self.registry.list_roles(),
@@ -111,18 +133,50 @@ class PMOrchestrator:
         if brief.project_id != pid:
             raise OrchestratorError("立项结果的项目编号不匹配")
         self.store.save_brief(brief)
+        self._message(pid, 'status', f'立项完成：{brief.summary}')
         self._event(pid, "team.selected", members=[x.instance_id for x in brief.selected_members])
+        if interactive and brief.open_questions:
+            self.store.update_project_status(pid, status='clarifying')
+            self._message(pid, 'question', '\n'.join(brief.open_questions), questions=brief.open_questions)
+            self._event(pid, 'project.clarifying', questions=brief.open_questions)
+        else:
+            self._plan_and_execute(brief)
+        return self.get_status(pid)
+
+    def _plan_and_execute(self, brief: m.RequirementBrief, *, prior: m.UnifiedSpec | None = None, feedback: str = '') -> None:
         if self._check_members(brief, brief.selected_members):
-            spec = self._negotiate(brief, brief.selected_members)
+            spec = self._negotiate(brief, brief.selected_members, prior=prior, feedback=feedback)
             if spec.status == m.SpecStatus.LOCKED:
                 self._create_orders(brief, spec, brief.selected_members)
                 self._advance(brief, spec)
-        return self.get_status(pid)
+
+    def answer_and_resume(self, project_id: str, answer: str, *, responder: str = 'user') -> m.ProjectSnapshotView:
+        answer = answer.strip()
+        if not answer:
+            raise OrchestratorError('回答不能为空')
+        status = self.get_status(project_id).status
+        brief = self.store.get_brief(project_id)
+        prior = self.store.get_latest_spec(project_id) if status == 'waiting_user' else None
+        if (status not in {'clarifying', 'waiting_user'} or brief is None or
+                (status == 'waiting_user' and (not prior or prior.status != m.SpecStatus.BLOCKED))):
+            raise OrchestratorError('当前项目不在等待用户澄清或方案拍板状态')
+        self._message(project_id, 'answer', answer, role='user', actor=responder)
+        if status == 'clarifying':
+            brief.assumptions.append(f'用户澄清：{answer}')
+            brief.open_questions.clear()
+            self.store.save_brief(brief)
+            feedback, stage = f'用户澄清回答：{answer}', 'clarifying'
+        else:
+            feedback, stage = f'用户拍板决策：{answer}', 'planning'
+        self._event(project_id, 'user.answered', responder, stage=stage)
+        self._plan_and_execute(brief, prior=prior, feedback=feedback)
+        return self.get_status(project_id)
 
     def _negotiate(self, brief: m.RequirementBrief, members: list[m.RoleAssignment], *,
                    prior: m.UnifiedSpec | None = None, feedback: str = "") -> m.UnifiedSpec:
         pid = brief.project_id
         self.store.update_project_status(pid, status="planning")
+        self._event(pid, 'project.planning')
         proposals = []
         for member in members:
             proposal = self.runner.run_member_proposal(brief=brief, assignment=member,
@@ -209,6 +263,7 @@ class PMOrchestrator:
             if not issues:
                 spec.status = m.SpecStatus.LOCKED
                 self.store.save_spec(spec)
+                self._message(pid, 'spec_update', f'方案 v{version} 已锁定：{spec.summary}', version=version)
                 self._event(pid, "spec.locked", version=version)
                 return spec
             spec.blocked_reason = "\n".join(issues)
@@ -217,6 +272,8 @@ class PMOrchestrator:
         spec.blocked_reason = "\n".join(issues)
         self.store.save_spec(spec)
         self.store.update_project_status(pid, status="waiting_user", code_accepted=False)
+        self._message(pid, 'decision_needed', spec.blocked_reason, questions=spec.user_decisions_needed,
+                      blocked_reason=spec.blocked_reason)
         self._event(pid, "spec.blocked", version=spec.version, reasons=issues)
         return spec
 
@@ -245,8 +302,9 @@ class PMOrchestrator:
         pid = brief.project_id
         self._event(pid, "batch.started", previous_orders=[o.order_id for o in self.store.list_work_orders(pid)])
         implemented = []
-        for member in sorted(members, key=lambda a: a.role_id == "qa"):
-            verifier = member.role_id == "qa"
+        for member in sorted(members, key=lambda a: _is_verifier(self.registry.get(a.role_id))):
+            role = self.registry.get(member.role_id)
+            verifier = _is_verifier(role)
             clauses = [c for c in spec.clauses if c.owner_instance_id == member.instance_id]
             if not (verifier or member.deliverable_owner_for or clauses or feedback):
                 continue
@@ -256,10 +314,11 @@ class PMOrchestrator:
             goal = "\n".join(filter(None, [feedback, member.rationale, *member.deliverable_owner_for,
                                           *(c.details for c in clauses)]))
             phase = m.Phase.VERIFICATION if verifier else m.Phase.EXECUTION
-            if member.role_id == "devops" and (m.RiskCategory.PRODUCTION_RELEASE in brief.risk_signals
+            if member.role_id == "devops" and m.Phase.RELEASE in role.phases and (m.RiskCategory.PRODUCTION_RELEASE in brief.risk_signals
                     or any(w in goal.lower() for w in ("deploy", "release", "部署", "发布", "上线"))):
                 phase, goal = m.Phase.RELEASE, f"受控 release：{goal}"
-            order = self._order(spec, member, goal, ids, phase, implemented.copy() if verifier else [])
+            order = self._order(spec, member, goal, ids, phase, implemented.copy() if verifier else [],
+                                read_only=verifier and not role.default_write_scope)
             if not verifier and phase != m.Phase.RELEASE:
                 implemented.append(order.order_id)
 
@@ -357,6 +416,9 @@ class PMOrchestrator:
                     self._block(order, "审批申请不属于当前工单")
                     return None
                 self.store.save_approval_request(pending)
+                self._message(pid, 'approval_request', f'请审批 {pending.target_environment} 操作：{pending.operation}',
+                              **pending.model_dump(include={'approval_id', 'operation', 'target_environment',
+                                                           'artifact_version', 'impact', 'rollback_plan'}))
                 self._event(pid, "approval.requested", order.instance_id, approval_id=pending.approval_id,
                             snapshot=snapshot, operation=pending.operation)
                 self._block(order, f"等待审批 {pending.approval_id}：{pending.operation}")
@@ -379,9 +441,10 @@ class PMOrchestrator:
         self.store.save_work_order(order)
         paths = sorted(set(deliverable.changed_files) | set(self.workspace.diff_since_snapshot(base_files)))
         self._audit(spec, order, paths)
-        if snapshot != order.base_snapshot and order.role_id != "qa":
+        if snapshot != order.base_snapshot:
             for verifier in self._active_orders(pid):
-                if verifier.role_id == "qa" and verifier.status == m.WorkOrderStatus.AWAITING_REVIEW:
+                if (verifier.order_id != order.order_id and _is_verifier(self.registry.get(verifier.role_id))
+                        and verifier.status == m.WorkOrderStatus.AWAITING_REVIEW):
                     verifier.status = m.WorkOrderStatus.PENDING
                     self.store.save_work_order(verifier)
                     self._event(pid, "work.reverify", verifier.instance_id, order_id=verifier.order_id, snapshot=snapshot)
@@ -416,7 +479,7 @@ class PMOrchestrator:
             if not ready:
                 return orders
             # Run verifiers after every currently schedulable implementation.
-            self._execute(spec, min(ready, key=lambda o: o.role_id == "qa"))
+            self._execute(spec, min(ready, key=lambda o: _is_verifier(self.registry.get(o.role_id))))
 
     def _review(self, brief: m.RequirementBrief, spec: m.UnifiedSpec, orders: list[m.WorkOrder]) -> m.ReviewReport:
         pid = spec.project_id
@@ -444,13 +507,18 @@ class PMOrchestrator:
         for criterion in spec.acceptance_criteria:
             status = statuses.get(criterion.id, m.CriterionStatus(criterion_id=criterion.id, status="unverified"))
             checks = [e for e in evidence if criterion.id in e.criteria_ids]
+            # A passing QA check cannot override a failed independent safety review.
+            verifier_failures = [e.evidence_id for e in checks if not e.passed and self.registry.has(e.role_id)
+                                 and _is_verifier(self.registry.get(e.role_id))]
             verifier = criterion.verifiable_by.casefold()
-            if verifier == "qa" or any(o.role_id == "qa" and criterion.id in o.criteria_ids for o in orders):
+            if self.registry.has(verifier) and _is_verifier(self.registry.get(verifier)):
+                checks = [e for e in checks if e.role_id == verifier]
+            elif any(o.role_id == "qa" and criterion.id in o.criteria_ids for o in orders):
                 checks = [e for e in checks if e.role_id == "qa"]
             elif verifier in {r.id for r in self.registry.list_roles(False)}:
                 checks = [e for e in checks if e.role_id == verifier]
             valid = [e.evidence_id for e in checks if e.passed]
-            failed = [e.evidence_id for e in checks if not e.passed]
+            failed = list(dict.fromkeys([*verifier_failures, *(e.evidence_id for e in checks if not e.passed)]))
             self_checked = simple_copy and any(d.result_snapshot == snapshot and criterion.id in d.criteria_claimed
                 and d.self_check_commands and all(c.exit_code == 0 for c in d.self_check_commands)
                 and not d.unresolved_issues for d in deliverables[-1:])
@@ -482,6 +550,8 @@ class PMOrchestrator:
                                 and (report.verdict == m.AuditVerdict.ACCEPTED or code_only))
         report.deployed_to_production = view.deployed_to_production
         self.store.save_review_report(report)
+        self._message(pid, 'review_summary', f'终审 {report.verdict.value}：{report.summary}',
+                      verdict=report.verdict, code_accepted=report.code_accepted)
         self._event(pid, "project.reviewed", snapshot=snapshot, verdict=report.verdict,
                     code_accepted=report.code_accepted, deployed_to_production=report.deployed_to_production,
                     unverified=mandatory)
@@ -522,9 +592,9 @@ class PMOrchestrator:
                 order.status = m.WorkOrderStatus.REWORK
                 self.store.save_work_order(order)
                 self._event(pid, "work.rework", order.instance_id, order_id=order_id, changes=changes)
-                # A downstream QA run must observe the result of the named repair.
+                # Each downstream verifier must observe the result of the named repair.
                 for verifier in orders:
-                    if (verifier.role_id == "qa" and order_id in verifier.dependencies
+                    if (_is_verifier(self.registry.get(verifier.role_id)) and order_id in verifier.dependencies
                             and verifier.status == m.WorkOrderStatus.AWAITING_REVIEW):
                         verifier.status = m.WorkOrderStatus.PENDING
                         self.store.save_work_order(verifier)
@@ -568,6 +638,8 @@ class PMOrchestrator:
             decision.approved = False
             decision.reason = f"批准无效（操作、有效期或快照不符）。{reason}"
         self.store.save_approval_decision(pid, decision)
+        self._message(pid, 'approval_decision', decision.reason or ('同意执行' if decision.approved else '拒绝执行'),
+                      role='user', actor=approver, approval_id=approval_id, approved=decision.approved)
         self._event(pid, "approval.decided", approver, approval_id=approval_id, approved=decision.approved,
                     reason=decision.reason)
         if not decision.approved:
@@ -607,6 +679,7 @@ class PMOrchestrator:
         if self.get_status(pid).status != "completed" or not feedback.strip():
             raise OrchestratorError("增量迭代需要已交付项目和非空反馈")
         brief, spec = self._context(pid)
+        self._message(pid, 'iteration', feedback.strip(), role='user', actor='user')
         plan = self.runner.run_pm_incremental_analysis(brief=brief, spec=spec, feedback=feedback,
             available_roles=self.registry.list_roles(), workspace_files=self.workspace.list_files())
         self._event(pid, "iteration.planned", plan=plan.model_dump(mode="json"))

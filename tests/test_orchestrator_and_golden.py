@@ -398,6 +398,7 @@ def test_missing_release_receipt_requires_reconciliation_and_never_replays(monke
 
 def test_scope_violation_and_missing_security_plugin_block_the_changed_order(monkeypatch):
     pm = system('button')
+    pm.registry = RoleRegistry({role.id: role for role in pm.registry.list_roles() if role.id != 'security'})
     run = pm.runner.run_member_execution
 
     def unexpected_change(**kwargs):

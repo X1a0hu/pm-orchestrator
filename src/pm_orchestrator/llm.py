@@ -26,8 +26,13 @@ class OpenAIConfig(StrictModel):
 
     @classmethod
     def from_env(cls, env_file: Path | str | None = None) -> OpenAIConfig:
-        dotenv.load_dotenv(env_file if env_file is not None else Path.cwd() / ".env", override=False)
-        api_key = os.getenv("OPENAI_API_KEY", "").strip()
+        # A server can host multiple app instances with independent workspace credentials.
+        values = dotenv.dotenv_values(env_file if env_file is not None else Path.cwd() / '.env')
+
+        def setting(name: str) -> str:
+            return (os.environ.get(name, values.get(name)) or '').strip()
+
+        api_key = setting('OPENAI_API_KEY')
         if not api_key:
             raise OrchestratorError("请在环境变量或 .env 中设置 OPENAI_API_KEY。")
         settings: dict[str, Any] = {}
@@ -36,10 +41,10 @@ class OpenAIConfig(StrictModel):
             ("OPENAI_TIMEOUT_SECONDS", "timeout_seconds"),
             ("OPENAI_MAX_RETRIES", "max_retries"),
         ):
-            value = os.getenv(variable, "").strip()
+            value = setting(variable)
             if value:
                 settings[field] = value
-        return cls(api_key=api_key, base_url=os.getenv("OPENAI_BASE_URL", "").strip() or None, **settings)
+        return cls(api_key=api_key, base_url=setting('OPENAI_BASE_URL') or None, **settings)
 
 
 def _unsupported_response_format(exc: openai.APIError) -> bool:
