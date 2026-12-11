@@ -10,14 +10,13 @@ import {
   submitIterate,
   subscribeProjectEvents,
 } from "./api/client";
-import { ChatPanel } from "./components/ChatPanel";
+import { ChatStage } from "./components/ChatStage";
 import { EvidenceView } from "./components/EvidenceView";
 import { NewProjectDialog } from "./components/NewProjectDialog";
-import { PipelineBar } from "./components/PipelineBar";
+import { RightDrawer } from "./components/RightDrawer";
 import { RolesView } from "./components/RolesView";
+import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SpecView } from "./components/SpecView";
-import { TimelineView } from "./components/TimelineView";
-import { TopBar } from "./components/TopBar";
 import { WorkOrdersView } from "./components/WorkOrdersView";
 import type {
   ConfigResponse,
@@ -27,58 +26,68 @@ import type {
   RoleManifest,
 } from "./types/api";
 
-type TabId = "board" | "spec" | "evidence" | "timeline" | "roles";
-
-const VALID_TABS: readonly TabId[] = [
-  "board",
+const VALID_VIEWS: readonly ActiveView[] = [
+  "chat",
+  "tasks",
   "spec",
   "evidence",
-  "timeline",
   "roles",
 ];
 
 function readUrlState(): {
   projectId: string | null;
-  tab: TabId;
+  view: ActiveView;
+  botId: string;
   statusFilter: string;
 } {
   const params = new URLSearchParams(window.location.search);
-  const rawTab = params.get("tab") as TabId | null;
+  const rawView = params.get("view") as ActiveView | null;
   return {
     projectId: params.get("project"),
-    tab: rawTab && VALID_TABS.includes(rawTab) ? rawTab : "board",
+    view: rawView && VALID_VIEWS.includes(rawView) ? rawView : "chat",
+    botId: params.get("bot") || "pm",
     statusFilter: params.get("status") || "all",
   };
 }
 
 function writeUrlState(state: {
   projectId: string | null;
-  tab: TabId;
+  view: ActiveView;
+  botId: string;
   statusFilter: string;
 }) {
   const params = new URLSearchParams();
   if (state.projectId) params.set("project", state.projectId);
-  if (state.tab !== "board") params.set("tab", state.tab);
+  if (state.view !== "chat") params.set("view", state.view);
+  if (state.botId !== "pm") params.set("bot", state.botId);
   if (state.statusFilter !== "all") params.set("status", state.statusFilter);
   const query = params.toString();
-  const nextUrl = query ? `${window.location.pathname}?${query}` : window.location.pathname;
-  window.history.replaceState(null, "", nextUrl);
+  const next = query ? `${window.location.pathname}?${query}` : window.location.pathname;
+  window.history.replaceState(null, "", next);
 }
 
 export function App() {
   const initial = readUrlState();
+  const [skin, setSkin] = useState<"midnight" | "daylight">(() => {
+    const saved = window.localStorage.getItem("pm-orch-skin");
+    return saved === "daylight" ? "daylight" : "midnight";
+  });
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [roles, setRoles] = useState<RoleManifest[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
     initial.projectId
   );
-  const [tab, setTab] = useState<TabId>(initial.tab);
+  const [activeView, setActiveView] = useState<ActiveView>(initial.view);
+  const [activeBotId, setActiveBotId] = useState<string>(initial.botId);
   const [statusFilter, setStatusFilter] = useState<string>(initial.statusFilter);
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
 
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(
+    () => window.innerWidth >= 1220
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [bootLoading, setBootLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [streamConnected, setStreamConnected] = useState(false);
@@ -88,8 +97,18 @@ export function App() {
   const refreshTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    writeUrlState({ projectId: selectedProjectId, tab, statusFilter });
-  }, [selectedProjectId, tab, statusFilter]);
+    document.documentElement.setAttribute("data-skin", skin);
+    window.localStorage.setItem("pm-orch-skin", skin);
+  }, [skin]);
+
+  useEffect(() => {
+    writeUrlState({
+      projectId: selectedProjectId,
+      view: activeView,
+      botId: activeBotId,
+      statusFilter,
+    });
+  }, [selectedProjectId, activeView, activeBotId, statusFilter]);
 
   const loadWorkspaceMeta = useCallback(async () => {
     const [cfg, roleList, projectList] = await Promise.all([
@@ -103,35 +122,28 @@ export function App() {
     return projectList;
   }, []);
 
-  const loadProjectDetail = useCallback(
-    async (projectId: string, silent = false) => {
-      if (!silent) setDetailLoading(true);
-      try {
-        const res = await getProject(projectId);
-        setDetail(res);
-        const maxSeq = res.events.reduce(
-          (acc, item) => (item.seq > acc ? item.seq : acc),
-          0
-        );
-        lastSeqRef.current = maxSeq;
-        setErrorMessage("");
-      } catch (err) {
-        setErrorMessage(
-          err instanceof Error ? err.message : "加载项目详情失败"
-        );
-      } finally {
-        if (!silent) setDetailLoading(false);
-      }
-    },
-    []
-  );
+  const loadProjectDetail = useCallback(async (projectId: string) => {
+    try {
+      const res = await getProject(projectId);
+      setDetail(res);
+      lastSeqRef.current = res.events.reduce(
+        (acc, item) => (item.seq > acc ? item.seq : acc),
+        0
+      );
+      setErrorMessage("");
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "加载项目详情失败"
+      );
+    }
+  }, []);
 
   const refreshAll = useCallback(async () => {
     try {
       const list = await loadWorkspaceMeta();
       setErrorMessage("");
       if (selectedProjectId && list.some((p) => p.project_id === selectedProjectId)) {
-        await loadProjectDetail(selectedProjectId, true);
+        await loadProjectDetail(selectedProjectId);
       } else if (list[0]) {
         setSelectedProjectId(list[0].project_id);
       } else {
@@ -141,7 +153,7 @@ export function App() {
       setErrorMessage(
         err instanceof Error
           ? err.message
-          : "无法连接到 PM Orchestrator 后端服务，请确认服务已启动。"
+          : "无法连接到 PM Orchestrator 后端服务，请确认已启动 pm-orchestrator serve。"
       );
     }
   }, [loadWorkspaceMeta, loadProjectDetail, selectedProjectId]);
@@ -182,7 +194,7 @@ export function App() {
       setStreamConnected(false);
       return;
     }
-    loadProjectDetail(selectedProjectId, false);
+    void loadProjectDetail(selectedProjectId);
   }, [selectedProjectId, loadProjectDetail]);
 
   useEffect(() => {
@@ -192,7 +204,7 @@ export function App() {
       if (refreshTimerRef.current !== null) return;
       refreshTimerRef.current = window.setTimeout(() => {
         refreshTimerRef.current = null;
-        void loadProjectDetail(selectedProjectId, true);
+        void loadProjectDetail(selectedProjectId);
         void listProjects()
           .then(setProjects)
           .catch(() => undefined);
@@ -210,12 +222,8 @@ export function App() {
           }
           scheduleSync();
         },
-        onState: () => {
-          scheduleSync();
-        },
-        onError: () => {
-          setStreamConnected(false);
-        },
+        onState: () => scheduleSync(),
+        onError: () => setStreamConnected(false),
       }
     );
 
@@ -232,7 +240,7 @@ export function App() {
   useEffect(() => {
     if (!selectedProjectId || !detail?.running || streamConnected) return;
     const timer = window.setInterval(() => {
-      void loadProjectDetail(selectedProjectId, true);
+      void loadProjectDetail(selectedProjectId);
     }, 1500);
     return () => window.clearInterval(timer);
   }, [selectedProjectId, detail?.running, streamConnected, loadProjectDetail]);
@@ -247,7 +255,8 @@ export function App() {
         0
       );
       setSelectedProjectId(created.view.project_id);
-      setTab("board");
+      setActiveBotId("pm");
+      setActiveView("chat");
       setStatusFilter("all");
       const list = await listProjects();
       setProjects(list);
@@ -299,213 +308,127 @@ export function App() {
     }
   }
 
-  const demoScenarios = config?.demo_scenarios ?? [];
-
   return (
-    <div className="app-shell">
-      <TopBar
+    <div className="grok-shell">
+      {mobileSidebarOpen ? (
+        <div
+          className="drawer-backdrop"
+          onClick={() => setMobileSidebarOpen(false)}
+        />
+      ) : null}
+
+      <Sidebar
+        open={mobileSidebarOpen}
+        skin={skin}
         config={config}
+        roles={roles}
         projects={projects}
         selectedProjectId={selectedProjectId}
-        streamConnected={streamConnected}
+        detail={detail}
+        activeView={activeView}
+        activeBotId={activeBotId}
         onSelectProject={(pid) => {
           setSelectedProjectId(pid);
-          if (tab === "roles") setTab("board");
+          setActiveBotId("pm");
+          setActiveView("chat");
         }}
+        onSelectBot={(id) => {
+          setActiveBotId(id);
+          setActiveView("chat");
+        }}
+        onSelectView={setActiveView}
         onOpenNewDialog={() => setNewDialogOpen(true)}
-        onRefresh={() => void refreshAll()}
-        onOpenRoles={() => setTab("roles")}
+        onToggleSkin={() =>
+          setSkin((prev) => (prev === "midnight" ? "daylight" : "midnight"))
+        }
+        onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
-      <main className="workbench-main">
+      <div className="main-stage">
         {errorMessage ? (
-          <div className="status-banner status-banner--error" role="alert">
+          <div className="error-strip" role="alert">
             <span>{errorMessage}</span>
             <button
               type="button"
               className="btn"
               onClick={() => void refreshAll()}
             >
-              重新连接
+              重连
             </button>
           </div>
         ) : null}
 
         {bootLoading ? (
-          <section className="surface skeleton-stack" aria-label="正在加载工作台">
-            <div className="skeleton-line skeleton-line--short" />
-            <div className="skeleton-line skeleton-line--med" />
-            <div className="skeleton-line" />
-            <div className="skeleton-line skeleton-line--med" />
-          </section>
-        ) : !detail && tab === "roles" ? (
-          <section className="surface">
-            <RolesView roles={roles} />
-          </section>
-        ) : !detail && !detailLoading ? (
-          <section className="surface empty-state" aria-label="暂无协作项目">
-            <h1 className="empty-title">多角色 AI 研发团队进度与交互工作台</h1>
-            <p className="empty-desc">
-              当前工作区还没有运行记录。你可以立即启动一条离线演示场景（无需 API Key）体验澄清问答、契约签核、多角色协同与高危审批门控，或直接对接 OpenAI 官方与第三方兼容接口发起真实需求。
-            </p>
-            <div className="approval-actions">
-              <button
-                type="button"
-                className="btn btn--primary"
-                onClick={() => setNewDialogOpen(true)}
-              >
-                新建项目
-              </button>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setTab("roles")}
-              >
-                查看 {roles.length || 8} 个内置角色插件
-              </button>
+          <div className="welcome-stage" aria-label="正在加载工作台">
+            <div className="skeleton-stack">
+              <div className="skeleton-bar" style={{ width: "42%" }} />
+              <div className="skeleton-bar" style={{ width: "78%" }} />
+              <div className="skeleton-bar" style={{ width: "60%" }} />
             </div>
+          </div>
+        ) : activeView === "chat" ? (
+          <ChatStage
+            key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
+            config={config}
+            detail={detail}
+            roles={roles}
+            activeBotId={activeBotId}
+            drawerOpen={drawerOpen}
+            streamConnected={streamConnected}
+            busy={actionBusy}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+            onOpenNewDialog={() => setNewDialogOpen(true)}
+            onRefresh={() => void refreshAll()}
+            onSelectBot={(id) => setActiveBotId(id)}
+            onQuickCreate={handleCreateProject}
+            onAnswer={handleAnswer}
+            onIterate={handleIterate}
+            onDecideApproval={handleDecideApproval}
+          />
+        ) : activeView === "tasks" ? (
+          <WorkOrdersView
+            key={selectedProjectId ?? "empty"}
+            detail={detail}
+            statusFilter={statusFilter}
+            onStatusFilterChange={setStatusFilter}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+            onOpenNewDialog={() => setNewDialogOpen(true)}
+            onInspectBot={(id) => {
+              setActiveBotId(id);
+              setActiveView("chat");
+              setDrawerOpen(true);
+            }}
+          />
+        ) : activeView === "spec" ? (
+          <SpecView
+            key={selectedProjectId ?? "empty"}
+            detail={detail}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          />
+        ) : activeView === "evidence" ? (
+          <EvidenceView
+            detail={detail}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          />
+        ) : (
+          <RolesView
+            roles={roles}
+            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+          />
+        )}
+      </div>
 
-            {demoScenarios.length > 0 ? (
-              <div className="scenario-grid" aria-label="离线体验场景">
-                {demoScenarios.map((item) => (
-                  <article key={item.id} className="scenario-cell">
-                    <div>
-                      <h2 className="section-title">{item.title}</h2>
-                      <p className="section-subtitle">{item.description}</p>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      disabled={actionBusy}
-                      onClick={() =>
-                        void handleCreateProject({
-                          mode: "demo",
-                          demo_scenario: item.id,
-                          user_request: item.request,
-                          interactive: item.supports_interactive,
-                          sync: false,
-                        })
-                      }
-                    >
-                      启动此场景
-                    </button>
-                  </article>
-                ))}
-              </div>
-            ) : null}
-          </section>
-        ) : detailLoading && !detail ? (
-          <section className="surface skeleton-stack" aria-label="正在加载项目详情">
-            <div className="skeleton-line skeleton-line--med" />
-            <div className="skeleton-line" />
-            <div className="skeleton-line skeleton-line--short" />
-          </section>
-        ) : detail ? (
-          <>
-            <PipelineBar detail={detail} />
-
-            <div
-              className={
-                tab === "roles"
-                  ? "workbench-split workbench-split--single"
-                  : "workbench-split"
-              }
-            >
-              <section className="surface" aria-label="项目明细视图">
-                <div className="tab-bar">
-                  <div className="tab-list" role="tablist" aria-label="工作台页签">
-                    <button
-                      type="button"
-                      role="tab"
-                      className="tab-btn"
-                      aria-selected={tab === "board"}
-                      onClick={() => setTab("board")}
-                    >
-                      <span>工单看板</span>
-                      <span className="tab-count">
-                        {detail.view.work_orders.length}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="tab-btn"
-                      aria-selected={tab === "spec"}
-                      onClick={() => setTab("spec")}
-                    >
-                      <span>方案与契约</span>
-                      <span className="tab-count">{detail.specs.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="tab-btn"
-                      aria-selected={tab === "evidence"}
-                      onClick={() => setTab("evidence")}
-                    >
-                      <span>证据与审批</span>
-                      <span className="tab-count">
-                        {detail.evidence.length + detail.approval_requests.length}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="tab-btn"
-                      aria-selected={tab === "timeline"}
-                      onClick={() => setTab("timeline")}
-                    >
-                      <span>事件流</span>
-                      <span className="tab-count">{detail.events.length}</span>
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      className="tab-btn"
-                      aria-selected={tab === "roles"}
-                      onClick={() => setTab("roles")}
-                    >
-                      <span>角色插件池</span>
-                      <span className="tab-count">{roles.length}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {tab === "board" ? (
-                  <WorkOrdersView
-                    key={detail.view.project_id}
-                    detail={detail}
-                    statusFilter={statusFilter}
-                    onStatusFilterChange={setStatusFilter}
-                  />
-                ) : tab === "spec" ? (
-                  <SpecView key={detail.view.project_id} detail={detail} />
-                ) : tab === "evidence" ? (
-                  <EvidenceView key={detail.view.project_id} detail={detail} />
-                ) : tab === "timeline" ? (
-                  <TimelineView
-                    key={detail.view.project_id}
-                    events={detail.events}
-                  />
-                ) : (
-                  <RolesView roles={roles} />
-                )}
-              </section>
-
-              {tab !== "roles" ? (
-                <ChatPanel
-                  key={detail.view.project_id}
-                  detail={detail}
-                  busy={actionBusy}
-                  onAnswer={handleAnswer}
-                  onIterate={handleIterate}
-                  onDecideApproval={handleDecideApproval}
-                />
-              ) : null}
-            </div>
-          </>
-        ) : null}
-      </main>
+      {activeView === "chat" ? (
+        <RightDrawer
+          open={drawerOpen}
+          detail={detail}
+          roles={roles}
+          activeBotId={activeBotId}
+          onClose={() => setDrawerOpen(false)}
+          onSelectBot={(id) => setActiveBotId(id)}
+        />
+      ) : null}
 
       <NewProjectDialog
         open={newDialogOpen}

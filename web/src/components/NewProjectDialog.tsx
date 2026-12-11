@@ -26,31 +26,30 @@ export function NewProjectDialog({
   const scenarios = config?.demo_scenarios ?? [
     {
       id: "full_team",
-      title: "全角色交互演练",
+      title: "全角色协作",
       request: "重构用户权限设置页并补齐接口契约、安全审查与使用文档。",
-      description:
-        "包含 PM 澄清问答暂停、architect/ui/implementer/security/qa/docs 协同与证据审校。",
+      description: "澄清权限需求，协商、实现并独立复核",
       supports_interactive: true,
     },
     {
       id: "devops",
-      title: "中途补拉 DevOps 与生产审批",
+      title: "受控发布",
       request: "完成前后端功能，验证候选版本并受控发布。",
-      description: "演示施工中途求助 DevOps，并在生产发布前停住等待人工审批。",
+      description: "人工审批后模拟发布候选版本",
       supports_interactive: false,
     },
     {
       id: "contract",
-      title: "跨前后端接口契约协商",
+      title: "前后端契约",
       request: "统一前后端列表接口，约定空列表与错误的返回值。",
-      description: "演示第 3 步方案评审提前拦下 404/200 语义冲突。",
+      description: "协商正常和异常返回样例",
       supports_interactive: false,
     },
     {
       id: "button",
-      title: "极简文案修改（防过度选角）",
+      title: "按钮文案",
       request: "把普通按钮文案从“提交”改成“保存”。",
-      description: "演示只派 1 名实现成员，不拉无关角色开会。",
+      description: "单成员交付与自测",
       supports_interactive: false,
     },
   ];
@@ -71,7 +70,7 @@ export function NewProjectDialog({
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (mode === "live" && !userRequest.trim()) {
-      setError("真实模型模式必须输入项目需求描述。");
+      setError("真实模型模式必须输入需求描述。");
       return;
     }
     setError("");
@@ -90,7 +89,7 @@ export function NewProjectDialog({
       setUserRequest("");
       onClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "创建项目失败");
+      setError(err instanceof Error ? err.message : "启动项目失败");
     } finally {
       setSubmitting(false);
     }
@@ -111,14 +110,14 @@ export function NewProjectDialog({
       }}
     >
       <div className="dialog-head">
-        <h2 className="section-title">启动新的五步协作项目</h2>
+        <h2 className="ask-card-title">新建协作任务</h2>
         <button
           type="button"
-          className="btn btn--icon"
+          className="icon-btn"
           aria-label="关闭对话框"
           onClick={onClose}
         >
-          <CloseIcon />
+          <CloseIcon size={15} />
         </button>
       </div>
 
@@ -126,43 +125,43 @@ export function NewProjectDialog({
         <div className="dialog-body">
           <div className="field">
             <span className="field-label">运行模式</span>
-            <div className="mode-toggle" role="group" aria-label="运行模式">
+            <div className="segment-row" role="group" aria-label="选择运行模式">
               <button
                 type="button"
-                className="mode-option"
+                className="segment-btn"
                 aria-pressed={mode === "demo"}
                 onClick={() => {
                   setMode("demo");
                   setError("");
                 }}
               >
-                离线演示（免 Key）
+                离线演练（免 Key）
               </button>
               <button
                 type="button"
-                className="mode-option"
+                className="segment-btn"
                 aria-pressed={mode === "live"}
                 onClick={() => {
                   setMode("live");
                   setError("");
                 }}
               >
-                OpenAI / 兼容 API
+                OpenAI / 第三方兼容 API
               </button>
             </div>
             <span className="field-helper">
               {mode === "demo"
-                ? "在隔离目录与真实 SQLite 中体验澄清问答、契约冲突拦截与审批门控。"
+                ? "在隔离目录与真实 SQLite 中体验完整 5 步协作、问答卡片与审批门控。"
                 : config?.llm.configured
-                ? `已检测工作区配置：${config.llm.model}`
-                : "需在工作区 .env 配置 OPENAI_API_KEY（仅支持 OpenAI 官方与第三方兼容接口）。"}
+                ? `当前已连接：${config.llm.model}`
+                : "需先在工作区 .env 配置 OPENAI_API_KEY（仅支持 OpenAI 官方与兼容接口）。"}
             </span>
           </div>
 
           {mode === "demo" ? (
             <div className="field">
               <label htmlFor="demo-scenario-select" className="field-label">
-                选择演示场景
+                演示场景
               </label>
               <select
                 id="demo-scenario-select"
@@ -184,9 +183,7 @@ export function NewProjectDialog({
 
           <div className="field">
             <label htmlFor="new-project-request" className="field-label">
-              {mode === "demo"
-                ? "需求描述（留空使用场景默认需求）"
-                : "简短需求描述（必填）"}
+              {mode === "demo" ? "需求描述（留空采用默认）" : "简短需求描述"}
             </label>
             <textarea
               id="new-project-request"
@@ -194,7 +191,7 @@ export function NewProjectDialog({
               placeholder={
                 mode === "demo"
                   ? activeScenario?.request
-                  : "例如：给列表页增加按标签筛选的后端接口、前端界面与回归测试"
+                  : "例如：给列表页增加按标签筛选的接口、前端页面与回归测试"
               }
               value={userRequest}
               onChange={(event) => {
@@ -202,19 +199,13 @@ export function NewProjectDialog({
                 if (error) setError("");
               }}
               aria-required={mode === "live"}
-              aria-invalid={Boolean(error)}
-              aria-describedby="new-project-helper"
             />
             <span
-              id="new-project-helper"
               className={
                 error ? "field-helper field-helper--error" : "field-helper"
               }
             >
-              {error ||
-                (mode === "live" && !config?.llm.configured
-                  ? "当前未检测到 OPENAI_API_KEY，提交后会返回配置提示。"
-                  : "主 Agent 会按交付物与风险信号自动选角，不拉无关成员。")}
+              {error || "主 Agent 会按交付物与风险精准选角，不拉无关成员。"}
             </span>
           </div>
 
@@ -224,9 +215,7 @@ export function NewProjectDialog({
               checked={interactive}
               onChange={(event) => setInteractive(event.target.checked)}
             />
-            <span>
-              启用交互式澄清（当主 Agent 发现待确认问题时暂停在问答台等你回复）
-            </span>
+            <span>启用澄清提问暂停（在问答流中弹出选项卡片等待你的回复）</span>
           </label>
         </div>
 
@@ -239,7 +228,7 @@ export function NewProjectDialog({
             className="btn btn--primary"
             disabled={submitting}
           >
-            {submitting ? "正在启动" : "启动项目"}
+            {submitting ? "正在启动…" : "启动任务"}
           </button>
         </div>
       </form>

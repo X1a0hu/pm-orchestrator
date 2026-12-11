@@ -1,24 +1,118 @@
-:root {
+:root,
+[data-skin="midnight"] {
   color-scheme: dark;
-  --space-3xs: 2px; --space-2xs: 4px; --space-xs: 8px; --space-sm: 12px; --space-md: 16px; --space-lg: 24px; --space-xl: 40px; --space-2xl: 64px; --space-3xl: 96px; --space-4xl: 144px;
-  --text-xs: 0.75rem; --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.2rem; --text-xl: 1.44rem; --text-2xl: 1.728rem; --text-3xl: 2.074rem;
-  --text-display-s: 1.44rem; --text-display: 1.728rem; --text-section: 1.2rem; --text-title: 1rem; --text-lead: 1rem;
-  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); --ease-in: cubic-bezier(0.7, 0, 0.84, 0); --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
-  --dur-micro: 120ms; --dur-short: 220ms; --dur-long: 420ms;
-  --color-error: oklch(72% 0.15 27); --color-success: oklch(76% 0.13 150);
-  --container: 1440px; --gutter: 32px; --gap-columns: 24px; --section-gap-s: 120px; --section-gap: 144px; --section-gap-l: 176px;
-  --z-base: 1; --z-raised: 10; --z-dropdown: 100; --z-sticky: 200; --z-sticky-nav: 300; --z-modal: 400; --z-toast: 500; --z-tooltip: 600;
-  --color-paper: oklch(17% 0.008 250); --color-paper-2: oklch(21% 0.009 250); --color-paper-3: oklch(13.5% 0.007 250);
-  --color-ink: oklch(95% 0.005 250); --color-ink-2: oklch(83% 0.008 250); --color-muted: oklch(71% 0.01 250);
-  --color-rule: oklch(31% 0.01 250); --color-rule-2: oklch(42% 0.012 250);
-  --color-accent: oklch(82% 0.15 80); --color-accent-ink: oklch(18% 0.04 75); --color-accent-soft: oklch(29% 0.05 80); --color-focus: oklch(82% 0.15 80);
-  --color-cool: oklch(77% 0.12 245); --color-cool-soft: oklch(29% 0.05 245);
-  --color-ok: oklch(76% 0.15 150); --color-ok-soft: oklch(24.5% 0.03 150); --color-bad: oklch(70% 0.17 25); --color-bad-soft: oklch(24.5% 0.035 25);
-  --color-backdrop: oklch(10% 0.008 250 / 0.72);
-  --font-display: "Host Grotesk", "PingFang SC", "Microsoft YaHei UI", ui-sans-serif, system-ui, sans-serif;
-  --font-body: var(--font-display);
-  --font-outlier: "Atkinson Hyperlegible Mono", ui-monospace, monospace;
-  --radius-card: 10px; --radius-pill: 6px; --radius-chip: 4px; --rule-hair: 1px;
-  --shadow-card: none;
-  --tracking-display: -0.03em; --display-weight: 500;
+  --color-app: #121212;
+  --color-panel: #0e0e0e;
+  --color-raised: #202020;
+  --color-raised-hover: #2c2c2c;
+  --color-card: #1f1f1f;
+  --color-inset: #191919;
+  --color-composer: #1f1f1f;
+  --color-composer-ring: #2c2c2c;
+  --color-control: #282828;
+  --color-hairline: #383838;
+  --color-edge: rgba(245, 245, 245, 0.08);
+  --color-edge-strong: rgba(245, 245, 245, 0.14);
+
+  --color-ink: #f5f5f5;
+  --color-ink-secondary: rgba(245, 245, 245, 0.68);
+  --color-ink-tertiary: rgba(245, 245, 245, 0.52);
+
+  --color-accent: #1084fe;
+  --color-accent-hover: #2993ff;
+  --color-accent-soft: rgba(16, 132, 254, 0.15);
+  --color-accent-border: #459ffe;
+  --color-accent-ink: #ffffff;
+  --color-accent-text: #7fc0ff;
+  --color-focus: #459ffe;
+
+  --color-bubble-user: #2d2d30;
+  --color-bubble-user-ink: #f5f5f5;
+
+  --color-success: #38d591;
+  --color-success-soft: rgba(56, 213, 145, 0.14);
+  --color-danger: #ff5667;
+  --color-danger-soft: rgba(255, 86, 103, 0.14);
+  --color-warning: #ff9800;
+  --color-warning-soft: rgba(255, 152, 0, 0.15);
+  --color-backdrop: rgba(0, 0, 0, 0.68);
+
+  --bot-pm: #e54d5e;
+  --bot-implementer: #22c55e;
+  --bot-backend: #1db978;
+  --bot-frontend: #2b90ff;
+  --bot-ui: #14b8a6;
+  --bot-architect: #8b6cf6;
+  --bot-security: #f59e0b;
+  --bot-qa: #34d399;
+  --bot-devops: #38bdf8;
+  --bot-docs: #ec6294;
+
+  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  --font-mono: "Geist Mono", "SF Mono", SFMono-Regular, ui-monospace, Menlo,
+    Consolas, monospace;
+
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 36px;
+
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 9999px;
+
+  --dur-micro: 120ms;
+  --dur-short: 180ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  --shadow-float: 0 12px 32px -12px rgba(0, 0, 0, 0.55),
+    0 2px 6px rgba(0, 0, 0, 0.25);
+}
+
+[data-skin="daylight"] {
+  color-scheme: light;
+  --color-app: #ffffff;
+  --color-panel: #f5f5f7;
+  --color-raised: #eaeaee;
+  --color-raised-hover: #e1e1e7;
+  --color-card: #f3f4f6;
+  --color-inset: #ebebef;
+  --color-composer: #ffffff;
+  --color-composer-ring: #dcdce2;
+  --color-control: #e7e7ec;
+  --color-hairline: #d4d4dc;
+  --color-edge: rgba(18, 18, 22, 0.08);
+  --color-edge-strong: rgba(18, 18, 22, 0.14);
+
+  --color-ink: #141418;
+  --color-ink-secondary: rgba(20, 20, 24, 0.68);
+  --color-ink-tertiary: rgba(20, 20, 24, 0.52);
+
+  --color-accent: #1084fe;
+  --color-accent-hover: #0070e8;
+  --color-accent-soft: rgba(16, 132, 254, 0.11);
+  --color-accent-border: #1084fe;
+  --color-accent-ink: #ffffff;
+  --color-accent-text: #0066d6;
+  --color-focus: #1084fe;
+
+  --color-bubble-user: #1084fe;
+  --color-bubble-user-ink: #ffffff;
+
+  --color-success: #149e63;
+  --color-success-soft: rgba(20, 158, 99, 0.12);
+  --color-danger: #dc2f43;
+  --color-danger-soft: rgba(220, 47, 67, 0.1);
+  --color-warning: #c96f00;
+  --color-warning-soft: rgba(201, 111, 0, 0.12);
+  --color-backdrop: rgba(15, 18, 26, 0.42);
+
+  --shadow-float: 0 10px 28px -10px rgba(0, 0, 0, 0.16),
+    0 2px 6px rgba(0, 0, 0, 0.06);
 }
