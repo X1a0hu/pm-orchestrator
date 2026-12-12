@@ -123,6 +123,49 @@ export function EvidenceView({
                 ) : null}
               </div>
 
+              {detail.baseline_runs.length > 0 && <section className="panel-card panel-card-pad">
+                <h2 className="ask-card-title">改动前基线测试记录</h2>
+                {detail.baseline_runs.map(run => (
+                  <div className="audit-row" key={run.run_id}>
+                    <div className="path-row">
+                      <span className={run.passed ? "chip chip--ok" : "chip chip--bad"}>
+                        {run.passed ? "通过" : "失败"}
+                      </span>
+                      <code title={run.snapshot_hash}>{shortHash(run.snapshot_hash)}</code>
+                      <span>{formatTime(run.created_at)}</span>
+                    </div>
+                    <p>{run.summary}</p>
+                    {run.commands.map((cmd, i) => (
+                      <pre key={i} className="code-block">{[cmd.command + " (exit " + cmd.exit_code + ")",
+                        cmd.stdout_excerpt, cmd.stderr_excerpt].filter(Boolean).join("\n")}</pre>
+                    ))}
+                  </div>
+                ))}
+              </section>}
+
+              {detail.latest_changeset && detail.latest_changeset.patches.length > 0 && (
+                <section className="panel-card panel-card-pad">
+                  <h2 className="ask-card-title">实际代码变更补丁 · Unified Diff</h2>
+                  {detail.latest_changeset.patches.map(patch => (
+                    <div key={patch.path} className="audit-row">
+                      <div className="path-row">
+                        <code>{patch.path}</code>
+                        <span className={"chip chip--" + ({added: "ok", modified: "warn", deleted: "bad"})[patch.change_type]}>
+                          {patch.change_type}
+                        </span>
+                        {patch.truncated && <span>补丁已截断</span>}
+                      </div>
+                      <pre className="code-block diff-block">{patch.unified_diff.split("\n").map((line, i) => (
+                        <span key={i} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : ""}>
+                          {line}{"\n"}
+                        </span>
+                      ))}</pre>
+                    </div>
+                  ))}
+                  {detail.latest_changeset.truncated && <p className="field-helper">仅显示部分变更</p>}
+                </section>
+              )}
+
               <div className="panel-card">
                 <div className="panel-card-pad">
                   <h2 className="ask-card-title">
@@ -158,6 +201,7 @@ export function EvidenceView({
                                 <div className="mono-xs">{ev.produced_by}</div>
                                 <div className="stage-subtitle">
                                   {ev.role_id}
+                                  <span className="chip">{ev.check_kind === "command_verification" ? "命令实测" : "静态检查"}</span>
                                 </div>
                               </td>
                               <td className="mono-xs">

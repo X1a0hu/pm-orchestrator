@@ -31,9 +31,15 @@ requested_tools_by_phase:
   planning:
     - "list_files"
     - "read_file"
+    - "search_files"
   execution:
     - "list_files"
     - "read_file"
+    - "search_files"
+    - "diff_file"
+    - "edit_file"
+    - "move_file"
+    - "delete_file"
     - "write_file"
 default_write_scope:
   - "docs/architecture/**"

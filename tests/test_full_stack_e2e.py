@@ -618,3 +618,135 @@ def test_full_stack_midrun_devops_help_and_production_approval_resume(tmp_path: 
     assert len(release_calls) == 1
     ops = restarted.store.list_external_operations("proj-e2e-devops")
     assert len(ops) == 1 and ops[0].status == ExternalOpStatus.CONFIRMED_SUCCEEDED
+
+
+class _BrownfieldLLM(_ContractScenarioLLM):
+    def __init__(self, *, pause=False, drift=None):
+        super().__init__()
+        self.pause = pause
+        self.drift = drift
+        self.explored = set()
+        self.reviews = []
+
+    def complete_json(self, messages, schema, **kwargs):
+        payload = json.loads(messages[-1]["content"])
+        assert "DO_NOT_SEND" not in str(messages)
+        if schema in (RequirementBrief, Proposal) and "exploration_transcript" in payload:
+            transcript = payload["exploration_transcript"]
+            assert "query_items" in transcript[0]["content"] and "Sensitive" in transcript[1]["content"]
+            assert "Python" in payload["repository_context"]["detected_stack"]
+            self.explored.add(payload.get("assignment", {}).get("instance_id", "pm"))
+        if schema is ReviewReport:
+            self.reviews.append(payload)
+            if self.drift:
+                self.drift.write_text("drift")
+        result = super().complete_json(messages, schema, **kwargs)
+        if schema is ReviewReport:
+            result.review_id += str(len(self.reviews))
+        return result
+
+    def chat_with_tools(self, messages, tools=None, **kwargs):
+        context = json.loads(messages[1]["content"])
+        names = {t["function"]["name"] for t in tools}
+        if len(messages) > 2:
+            return LLMChatResponse(content="done")
+        if "work_order" not in context:
+            assert names <= {"list_files", "read_file", "search_files", "diff_file"}
+            calls = [ToolCallRequest(id="find", name="search_files", arguments={"query": "query_items"}),
+                     ToolCallRequest(id="deny", name="read_file", arguments={"relative_path": ".env"})]
+        elif context["work_order"]["instance_id"] == "implementer-backend":
+            command = ToolCallRequest(id="check", name="run_command",
+                arguments={"command": "echo approved", "target_environment": "production"})
+            if context["approved_operations"]:
+                calls = [command, ToolCallRequest(id="second", name="write_file",
+                         arguments={"relative_path": "backend/note.txt", "content": "after approval\n"})]
+            else:
+                assert "edit_file" in names
+                calls = [ToolCallRequest(id="fix", name="edit_file", arguments={
+                    "relative_path": "backend/api.py", "edits": [{"target": "return 404", "replacement": "return 200"}]}),
+                    ToolCallRequest(id="diff", name="diff_file", arguments={"relative_path": "backend/api.py"})]
+                if self.pause:
+                    calls.append(command)
+        elif context["work_order"]["role_id"] == "qa":
+            calls = [ToolCallRequest(id="test", name="run_command",
+                     arguments={"command": f'"{sys.executable}" -m pytest -q tests'})]
+        else:
+            calls = []
+        return LLMChatResponse(tool_calls=calls)
+
+
+def _seed_package(root):
+    (root / "backend").mkdir()
+    (root / "backend/__init__.py").write_text("from .api import query_items\n")
+    (root / "backend/api.py").write_text("def query_items():\n    return 404\n")
+    (root / ".env").write_text("TOKEN=DO_NOT_SEND")
+    (root / "tests").mkdir()
+    (root / "tests/test_api.py").write_text(
+        "from backend import query_items\n\ndef test_query():\n    assert query_items() == 200\n")
+
+
+def test_brownfield_explore_edit_real_pytest_and_patch(tmp_path):
+    _seed_package(tmp_path)
+    llm = _BrownfieldLLM()
+    orch = create_orchestrator(tmp_path, llm=llm)
+    view = orch.start_project("修复已有查询接口的空列表状态码", project_id="brown")
+    assert view.code_accepted and view.status == "completed"
+    assert llm.explored == {"pm", "implementer-backend", "implementer-frontend"}
+    review = llm.reviews[-1]
+    assert "exploration_transcript" not in review
+    assert "1 passed" in review["evidence"][0]["commands"][0]["stdout_excerpt"]
+    assert review["changeset"]["result_snapshot"] == view.current_snapshot
+    assert "-    return 404\n+    return 200" in review["changeset"]["patches"][0]["unified_diff"]
+    assert all(order.phase for order in orch.store.list_work_orders("brown"))
+
+
+def test_brownfield_restart_restores_first_attempt(tmp_path):
+    _seed_package(tmp_path)
+    llm = _BrownfieldLLM(pause=True)
+    orch = create_orchestrator(tmp_path, llm=llm)
+    initial = orch.workspace.compute_snapshot()
+    paused = orch.start_project("修复已有查询接口", project_id="resume")
+    assert paused.status == "waiting_approval"
+    restarted = create_orchestrator(tmp_path, llm=llm)
+    view = restarted.approve_and_resume("resume", paused.pending_approvals[0].approval_id,
+                                       approved=True, approver="owner")
+    assert view.status == "completed"
+    review = llm.reviews[-1]
+    assert review["changeset"]["base_snapshot"] == initial
+    changes = review["changeset"]["patches"]
+    assert "-    return 404" in changes[0]["unified_diff"] and "+after approval" in changes[1]["unified_diff"]
+    item = next(d for d in review["deliverables"] if d["instance_id"] == "implementer-backend")
+    assert item["base_snapshot"] == initial and item["changed_files"] == ["backend/api.py", "backend/note.txt"]
+
+
+def test_drift_during_final_review_blocks_acceptance(tmp_path):
+    _seed_package(tmp_path)
+    orch = create_orchestrator(tmp_path, llm=_BrownfieldLLM(drift=tmp_path / "concurrent"))
+    view = orch.start_project("修复已有查询接口", project_id="drift")
+    assert view.status == "blocked" and not view.code_accepted
+    assert view.current_snapshot == orch.workspace.compute_snapshot()
+    assert not orch.store.list_evidence("drift", only_fresh=True)
+
+
+def test_truncated_review_explores_only_with_bounded_read_tools(tmp_path):
+    class LargeReview(_BrownfieldLLM):
+        def chat_with_tools(self, messages, tools=None, **kwargs):
+            context = json.loads(messages[1]["content"])
+            if "changeset" in context:
+                assert {t["function"]["name"] for t in tools} == {
+                    "diff_file", "search_files", "list_files", "read_file"}
+                return LLMChatResponse(tool_calls=[
+                    ToolCallRequest(id=str(i), name="diff_file", arguments={"relative_path": "backend/api.py"})
+                    for i in range(12)])
+            return super().chat_with_tools(messages, tools, **kwargs)
+
+    _seed_package(tmp_path)
+    (tmp_path / "backend/api.py").write_text("#" + "a" * 14000 + "\ndef query_items():\n    return 404\n")
+    llm = LargeReview()
+    view = create_orchestrator(tmp_path, llm=llm).start_project("修复查询", project_id="large")
+    assert view.status == "completed"
+    review = llm.reviews[-1]
+    assert review["changeset"]["truncated"]
+    transcript = review["exploration_transcript"]
+    assert 0 < len(transcript) <= 6 and "-    return 404" in transcript[0]["content"]
+    assert sum(len(t["content"].encode()) for t in transcript) <= 32768

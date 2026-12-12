@@ -30,12 +30,16 @@ requested_tools_by_phase:
   intake:
     - "list_files"
     - "read_file"
+    - "search_files"
   planning:
     - "list_files"
     - "read_file"
+    - "search_files"
   review:
     - "list_files"
     - "read_file"
+    - "search_files"
+    - "diff_file"
 default_write_scope: []
 outputs:
   - "RequirementBrief"

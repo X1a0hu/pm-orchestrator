@@ -1,0 +1,129 @@
+import sys
+
+import pytest
+from pydantic import BaseModel
+
+from pm_orchestrator import harnesses as h
+from pm_orchestrator.interfaces import OrchestratorError
+from pm_orchestrator.workspace import WorkspaceManager
+
+
+class Reply(BaseModel):
+    ok: bool
+
+
+CLI = r'''
+import json, os, sys, time
+from pathlib import Path
+
+binary = Path(sys.argv[0])
+case = binary.parent.name
+codex = binary.name == "codex"
+with (binary.parent / "calls").open("a") as log:
+    print(sys.argv[1], file=log)
+if sys.argv[1] not in ("app-server", "acp"):
+    if codex:
+        Path(sys.argv[sys.argv.index("-o")+1]).write_text('{"ok":true}')
+    else:
+        print(json.dumps({"event":"result","result":{"structured_output":{"ok":True}}}))
+    sys.exit()
+assert Path.cwd().name.startswith("pm-stage-") and not Path(".env").exists()
+assert not os.getenv("PM_AUTH_TOKEN")
+assert "--stdio" in sys.argv
+def read():
+    return json.loads(input())
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+def ask(method, result):
+    req = read()
+    assert req["method"] == method
+    send(id=req["id"], result=result)
+    return req["params"]
+
+if case == "unavailable":
+    sys.exit(1)
+ask("initialize", {"protocolVersion": 1})
+if codex:
+    assert read()["method"] == "initialized"
+    if case == "auth":
+        send(id=read()["id"],error={"code":-32001,"message":"do-not-forward"})
+        sys.exit()
+    mode = "workspaceWrite" if case == "writable" else "readOnly"
+    options = ask("thread/start", {"thread":{"id":"t"}, "approvalPolicy":"never","sandbox":{"type":mode}})
+    assert options["ephemeral"] and "modelProvider" not in options and options["model"] == "chosen"
+    assert options["cwd"] == os.getcwd() and os.environ["CODEX_HOME"].endswith("profile")
+    turn = ask("turn/start", {"turn":{"id":"turn"}})
+    assert turn["outputSchema"]["title"] == "Reply" and turn["threadId"] == "t"
+    assert len(turn["input"][0]["text"]) > 65536
+else:
+    assert "--sandbox" in sys.argv
+    if case == "auth":
+        send(id=read()["id"],error={"code":-32000,"message":"do-not-forward"})
+        sys.exit()
+    params = ask("session/new", {"sessionId":"s","modes":{"availableModes":[{"id":"plan"},{"id":"accept-edits"}]}})
+    assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
+    mode = ask("session/set_mode", {})["modeId"]
+    assert mode == ("accept-edits" if case == "writable" else "plan")
+    assert ask("session/set_model", {})["modelId"] == "chosen"
+    req = read()
+    assert req["method"] == "session/prompt" and "Reply" in req["params"]["prompt"][0]["text"]
+if case == "disconnect":
+    sys.exit()
+if case == "timeout":
+    time.sleep(10)
+if codex:
+    send(method="item/commandExecution/requestApproval", id=84, params={})
+    assert read()["result"]["decision"] == "decline"
+    for item in [{"type":"commandExecution","command":"do-not-forward"},
+                 {"type":"agentMessage","text":'{"ok":true}'}]:
+        send(method="item/completed", params={"threadId":"t","item":item})
+    send(method="turn/completed", params={"threadId":"t","turn":{"status":"completed","id":"turn"}})
+else:
+    send(method="session/request_permission", id=84, params={})
+    assert read()["result"]["outcome"]["outcome"] == "cancelled"
+    for kind, value in [("agent_thought_chunk","do-not-forward"),("agent_message_chunk",'{"ok":'),
+                        ("agent_message_chunk","true}")]:
+        send(method="session/update",params={"sessionId":"s","update":{"sessionUpdate":kind,
+             "content":{"type":"text","text":value}}})
+    send(id=req["id"],result={"stopReason":"end_turn"})
+time.sleep(10)
+'''
+
+
+@pytest.mark.parametrize("backend", ["codex", "antigravity"])
+@pytest.mark.parametrize("case", ["normal", "writable", "disconnect", "timeout", "unavailable", "auth"])
+def test_rpc(tmp_path, monkeypatch, backend, case):
+    codex = backend == "codex"
+    folder = tmp_path / case
+    folder.mkdir()
+    binary = folder / ("codex" if codex else "agy")
+    binary.write_text(f"#!{sys.executable}\n" + CLI)
+    binary.chmod(0o700)
+    monkeypatch.setenv(f"PM_{backend.upper()}_BIN", str(binary))
+    monkeypatch.setenv("PM_AUTH_TOKEN", "do-not-forward")
+    monkeypatch.setenv("PM_CODEX_HOME", str(tmp_path / "profile"))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / ".env").write_text("private")
+    events = []
+    runner_cls = h.CodexHarnessRunner if codex else h.AntigravityHarnessRunner
+    runner = runner_cls(None, WorkspaceManager(workspace), model="chosen",
+                        timeout_seconds=.8 if case == "timeout" else 4,
+                        event_sink=lambda _, actor, payload: events.append(payload))
+    messages = [{"content": "a" * 70000}]
+    expected = ["app-server" if codex else "acp"]
+    if case in ("disconnect", "timeout", "auth"):
+        expected_error = ("请求失败" if codex else "需要登录") if case == "auth" else "未自动重试"
+        with pytest.raises(OrchestratorError, match=expected_error):
+            runner.complete_json(messages, Reply)
+    else:
+        with h.StagingWorkspace(runner.workspace) as stage:
+            assert runner._invoke(stage.root, messages, Reply, case == "writable").ok
+        if case == "unavailable":
+            expected.append("exec" if codex else "--input-format")
+            assert events[0]["summary"] == "transport.fallback"
+        else:
+            assert events[0]["transport"] == ("app_server" if codex else "acp")
+            assert events[-1]["summary"] == "turn.completed"
+    assert (folder / "calls").read_text().splitlines() == expected
+    assert "do-not-forward" not in str(events)

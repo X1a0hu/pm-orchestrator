@@ -3,13 +3,19 @@ import type {
   ApprovalRequest,
   ConfigResponse,
   CreateProjectPayload,
+  HarnessesResponse,
   ProjectDetailResponse,
   RoleManifest,
 } from "../types/api";
 import {
   STEP_LABELS,
+  activityLabel,
+  defaultHarness,
+  modelLabel,
   formatTime,
   isHumanActor,
+  memberLabel,
+  roleLabel,
   shortHash,
   statusLabel,
 } from "../utils/format";
@@ -18,6 +24,7 @@ import {
   ArrowUpIcon,
   CheckIcon,
   ChevronDownIcon,
+  FolderIcon,
   MenuIcon,
   PanelRightIcon,
   PlusIcon,
@@ -26,14 +33,22 @@ import {
   SparkIcon,
 } from "./Icons";
 
+function basename(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
 interface ChatStageProps {
   config: ConfigResponse | null;
+  engines: HarnessesResponse | null;
   detail: ProjectDetailResponse | null;
   roles: RoleManifest[];
   activeBotId: string;
   drawerOpen: boolean;
   streamConnected: boolean;
   busy: boolean;
+  switchDisabled: boolean;
+  onSwitchWorkspace: () => void;
+  onOpenSettings: (role: string) => void;
   onOpenMobileSidebar: () => void;
   onToggleDrawer: () => void;
   onOpenNewDialog: () => void;
@@ -432,12 +447,16 @@ function ActivitySummaryCard({
 
 export function ChatStage({
   config,
+  engines,
   detail,
   roles,
   activeBotId,
   drawerOpen,
   streamConnected,
   busy,
+  switchDisabled,
+  onSwitchWorkspace,
+  onOpenSettings,
   onOpenMobileSidebar,
   onToggleDrawer,
   onOpenNewDialog,
@@ -453,7 +472,7 @@ export function ChatStage({
   const [submitting, setSubmitting] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
-  const isPmChannel = activeBotId === "pm";
+  const isPmChannel = !detail || activeBotId === "pm";
 
   const activeMember = useMemo(() => {
     if (!detail || isPmChannel) return null;
@@ -488,15 +507,18 @@ export function ChatStage({
   const composerEnabled =
     !busy &&
     !submitting &&
-    (canStartNewFromComposer ||
+    ((canStartNewFromComposer && !!engines) ||
       (isPmChannel && !detail?.running && (canAnswer || canIterate)));
 
+  const defaults = defaultHarness(engines);
+  const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
+
   const composerPlaceholder = !detail
-    ? config?.llm.configured
+    ? canStartLive
       ? "输入你的简短需求，直接启动多角色 AI 研发团队…"
       : "输入需求体验全角色离线演练，或点上方“+ 任务”选择演示场景…"
     : !isPmChannel
-    ? `当前正在查看 ${activeBotId} 的执行记录，切回 PM 主控室可继续对话…`
+    ? `当前正在查看 ${memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)} 的执行记录，切回 PM 主控室可继续对话…`
     : status === "clarifying"
     ? "回复 PM 的澄清问题，或直接点选上方卡片选项…"
     : status === "waiting_user"
@@ -517,9 +539,11 @@ export function ChatStage({
     setSubmitting(true);
     try {
       if (!detail) {
-        if (config?.llm.configured) {
+        if (canStartLive) {
           await onQuickCreate({
             mode: "live",
+            harness_config: defaults,
+            workspace_path: config?.workspace,
             user_request: text,
             interactive: true,
             sync: false,
@@ -559,12 +583,19 @@ export function ChatStage({
     ? "alert"
     : "idle";
 
+  const currentActivity = detail?.running && [...detail.events].reverse().find(ev => ev.event_type === "harness.activity");
   const modelPillText =
     detail?.mode === "demo"
       ? `演示 · ${detail.demo_scenario ?? "demo"}`
-      : config?.llm.configured
-      ? config.llm.model
+      : detail || canStartLive
+      ? modelLabel(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId)
       : "离线演示可用";
+  const chooseModel = () => {
+    if (detail?.mode === "demo") return onOpenNewDialog();
+    const bindings = (detail?.harness_config ?? defaults).role_bindings;
+    onOpenSettings(bindings[activeBotId] ? activeBotId : activeMember?.roleId ?? "");
+  };
+  const activeWorkspacePath = detail?.workspace_path || config?.workspace || "";
 
   const demoScenarios = config?.demo_scenarios ?? [];
 
@@ -591,16 +622,16 @@ export function ChatStage({
             <span className="stage-title">
               {isPmChannel
                 ? detail
-                  ? "PM 主控室"
+                  ? detail.title || "PM 主控室"
                   : "开始新的多角色研发协作"
-                : activeBotId}
+                : memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
             </span>
             <span className="stage-subtitle">
               {isPmChannel
                 ? detail
                   ? `${statusLabel(detail.view.status)} · ${detail.view.project_id}`
-                  : "像发消息一样指挥 PM 与 8 个专业角色插件协同交付"
-                : activeMember?.manifest?.name ?? activeMember?.roleId ?? ""}
+                  : "像发消息一样指挥 PM 与多角色研发团队协同交付"
+                : roleLabel(activeMember?.roleId ?? activeBotId)}
             </span>
           </div>
         </div>
@@ -628,8 +659,8 @@ export function ChatStage({
           <button
             type="button"
             className="header-pill"
-            title="点击切换模式或启动新场景"
-            onClick={onOpenNewDialog}
+            title={detail?.mode === "demo" ? "新建任务" : "选择模型"}
+            onClick={chooseModel}
           >
             <span>{modelPillText}</span>
           </button>
@@ -644,16 +675,18 @@ export function ChatStage({
             <RefreshIcon size={15} />
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
-            aria-pressed={drawerOpen}
-            title={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
-            onClick={onToggleDrawer}
-          >
-            <PanelRightIcon size={16} />
-          </button>
+          {detail ? (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
+              aria-pressed={drawerOpen}
+              title={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
+              onClick={onToggleDrawer}
+            >
+              <PanelRightIcon size={16} />
+            </button>
+          ) : null}
         </div>
       </header>
 
@@ -696,6 +729,7 @@ export function ChatStage({
           </ol>
 
           <div className="step-rail-right">
+            {currentActivity && <span className="chip chip--accent">{activityLabel(currentActivity)}</span>}
             <span
               className={
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
@@ -847,7 +881,7 @@ export function ChatStage({
         <div className="chat-scroll" ref={scrollRef}>
           <div className="chat-column">
             <div className="chat-day-stamp">
-              成员工作轨迹 · {activeBotId} ({activeMember?.roleId})
+              成员工作轨迹 · {memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
             </div>
 
             {activeMember?.fromBrief ? (
@@ -1002,6 +1036,37 @@ export function ChatStage({
       {/* Grok Bot Floating Bottom Pill Composer */}
       <div className="composer-dock">
         <form className="composer-shell" onSubmit={handleComposerSubmit}>
+          {activeWorkspacePath ? (
+            <div className="composer-context-bar" aria-label="当前工作区与引擎快捷切换">
+              <button
+                type="button"
+                className="composer-folder-pill"
+                disabled={switchDisabled}
+                title={`当前目录：${activeWorkspacePath}（点击切换本地路径）`}
+                onClick={onSwitchWorkspace}
+              >
+                <FolderIcon size={13} />
+                <span className="composer-folder-name">
+                  {basename(activeWorkspacePath)}
+                </span>
+                <span className="composer-folder-path mono-xs">
+                  {activeWorkspacePath}
+                </span>
+                <ChevronDownIcon size={12} />
+              </button>
+
+              <button
+                type="button"
+                className="composer-engine-pill"
+                title={detail?.mode === "demo" ? "新建任务" : "选择模型"}
+                onClick={chooseModel}
+              >
+                <SparkIcon size={12} />
+                <span>{modelPillText}</span>
+              </button>
+            </div>
+          ) : null}
+
           <div className="composer-pill">
             <label htmlFor="grok-composer" className="visually-hidden">
               给 PM 发消息

@@ -1,6 +1,6 @@
 # PM Orchestrator
 
-面向 AI 研发团队的 **Hub-and-Spoke（星型主从协同）多 Agent 项目经理编排器**，配备 **8 个内置角色插件** 与 **Web 交互式问答 / 五步进度看板**。
+面向 AI 研发团队的 **Hub-and-Spoke（星型主从协同）多 Agent 项目经理编排器**，配备 **8 个内置角色插件** 与 **Web 交互式问答 / 五步进度看板**。同时支持 **从 0 新建项目（Greenfield）**、**存量项目修改扩展（Modify）** 与 **带行为保真契约的代码重构（Refactor）**，并可在 Web 工作台直接浏览和动态切换本地项目路径。
 
 项目灵感来源于 `NirDiamant/GenAI_Agents` 的 `project_manager_assistant_agent`，将其升级为可执行、可审查、可插件扩展、具备可视化进度看板与人工审批门控的多角色研发协作底座。
 
@@ -27,12 +27,13 @@
 
 在目标工作区的 `.pm-agent/roles/` 目录下新建 `<role_id>.yaml` 即可无侵入扩展更多自定义角色；所有角色工具权限均受 `policy.py` 项目级安全策略交集约束。
 
-## 模型对接范围
+## Sub-Agent 与模型引擎对接范围
 
-本项目**仅对接 OpenAI 官方 API 与第三方 OpenAI 兼容 API**（直接使用官方 `openai` Python SDK）：
+支持 **3 种真实执行引擎 + 离线免配置演练（Demo）**，可在项目级别统一选择，也可**按角色混搭不同引擎**：
 
-- 留空 `OPENAI_BASE_URL`：直连 OpenAI 官方接口；
-- 填写 `OPENAI_BASE_URL`：接入任意第三方 OpenAI 兼容端点（如 DeepSeek、OpenRouter、OneAPI、vLLM 等），内置对不支持 `response_format` 端点的优雅 JSON 降级提取与一次校验纠错重试。
+1. **本机 Codex Sub-Agent (`codex`)**：优先使用 `codex app-server --stdio`，初始化不可用时回退到 `codex exec`。两者读取同一份 Codex 配置，包括自定义模型网关（如 sub2api），不覆盖 `model_provider`；
+2. **本机 Antigravity Sub-Agent (`antigravity`)**：优先使用 `agy acp --stdio`，初始化不可用时回退到 Headless（`stream-json`）。仅在没有 CLI 时尝试已安装的 Python SDK。两个本机引擎均按调用创建独立会话，使用脱敏暂存区和宿主写入范围校验。认证或策略错误不回退，任务发出后也不自动重试；
+3. **自定义第三方兼容接口 (`custom_api`)**：支持在 Web「引擎与 API」弹窗中一键切换 **DeepSeek**、**OpenRouter**、**硅基流动 (SiliconFlow)**、**OpenAI 官方** 或任意自定义兼容网关（OneAPI / vLLM 等），密钥以 `0600` 权限脱敏持久化保存，也可回退读取 `.env`。
 
 ## 目录结构
 
@@ -81,7 +82,8 @@ pm-orchestrator serve --workspace ./my-app --host 127.0.0.1 --port 8765
 
 打开浏览器访问 `http://127.0.0.1:8765`：
 - 无需配置 API Key 即可直接在页面中一键体验 4 条离线演示场景（包含带交互式澄清暂停的 `full_team` 全角色场景与带人工审批暂停的 `devops` 场景）；
-- 配置 `.env` 后可直接切换为 OpenAI 官方或第三方兼容 API 运行真实研发需求。
+- 配置 `.env` 后可直接切换为 OpenAI 官方或第三方兼容 API 运行真实研发需求；
+- 支持在侧栏或新建任务弹窗中**浏览与动态切换任意本地仓库路径**（目标仓库未单独配置 `.env` 时自动回退复用启动工作区凭据），并选择 `auto / greenfield / modify / refactor` 变更意图，实时查看 **重构保真契约（PreservationContract）**、**改动前基线测试（BaselineRun）** 与 **真实代码补丁（Unified Diff）**。
 
 前端开发模式（支持热更新，自动代理 `/api` 到 `127.0.0.1:8765`）：
 
@@ -113,8 +115,9 @@ pm-orchestrator demo --scenario all
 # 启动 Web 看板服务
 pm-orchestrator serve --workspace ./my-app --host 127.0.0.1 --port 8765
 
-# 命令行方式运行真实项目
-pm-orchestrator start "给列表页增加按标签筛选的接口和前端页面" --workspace ./my-app
+# 命令行方式运行真实项目（可通过 --intent 指定 auto / greenfield / modify / refactor）
+pm-orchestrator start "给列表页增加按标签筛选的接口和前端页面" --workspace ./my-app --intent modify
+pm-orchestrator start "拆分鉴权模块并保持对外接口兼容" --workspace ./my-app --intent refactor
 pm-orchestrator status <project_id> --workspace ./my-app
 pm-orchestrator spec <project_id> --workspace ./my-app
 pm-orchestrator approve <project_id> <approval_id> --approver your-name --workspace ./my-app
@@ -124,7 +127,7 @@ pm-orchestrator iterate <project_id> "筛选栏改成顶部横向布局并补回
 ## 运行测试
 
 ```bash
-# 后端全量测试（88 项）
+# 后端全量测试（158 项）
 pytest -v
 
 # 前端类型检查与生产构建

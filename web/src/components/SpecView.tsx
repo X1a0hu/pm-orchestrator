@@ -26,6 +26,7 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
     detail && activeSpec
       ? detail.spec_reviews[String(activeSpec.version)] ?? []
       : [];
+  const preservation = activeSpec?.preservation_contract;
   const sharedEntries = activeSpec
     ? Object.entries(activeSpec.shared_file_owners)
     : [];
@@ -55,6 +56,12 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
 
       <div className="page-scroll">
         <div className="page-inner">
+          {detail && <div className="path-row">
+            {detail.brief && <span className="chip chip--accent">
+              {{auto: "自动判断", greenfield: "从 0 新建", modify: "存量修改", refactor: "代码重构"}[detail.brief.change_intent]}
+            </span>}
+            <code className="mono-xs">{detail.workspace_path}</code>
+          </div>}
           {!activeSpec ? (
             <div className="panel-card panel-card-pad">
               <h1 className="page-title">尚未生成统一规格方案</h1>
@@ -87,6 +94,22 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
                   ))}
                 </div>
               </div>
+
+              {preservation && <section className="panel-card panel-card-pad">
+                <h2 className="ask-card-title">重构行为保真契约</h2>
+                {Object.entries({
+                  保留接口: preservation.preserved_interfaces,
+                  保留行为: preservation.preserved_behaviors,
+                  允许变更: preservation.allowed_changes,
+                  基线检查: preservation.baseline_checks,
+                  回归检查: preservation.regression_checks,
+                }).map(([label, values]) => (
+                  <div className="audit-row" key={label}>
+                    <strong>{label}</strong>
+                    {values.length ? values.map((v, i) => <div key={i}>{v}</div>) : "：未指定"}
+                  </div>
+                ))}
+              </section>}
 
               {activeSpec.revision_reason || activeSpec.blocked_reason ? (
                 <div className="panel-card panel-card-pad">

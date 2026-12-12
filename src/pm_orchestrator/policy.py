@@ -16,19 +16,21 @@ from pm_orchestrator.models import (
 from pm_orchestrator.workspace import foreign_owned, in_scope, normalize_relative
 
 
-_READ = ('list_files', 'read_file')
-_BUILD = (*_READ, 'write_file', 'run_command')
+_READ = ('list_files', 'read_file', 'search_files', 'diff_file')
+_EDIT = ('write_file', 'edit_file')
+_BUILD = (*_READ, *_EDIT, 'run_command')
+_REFACTOR_FS = ('move_file', 'delete_file')
 _RELEASE = (*_READ, 'run_command', 'deploy_release')
 _TOOLS_BY_PHASE = {
     Phase.INTAKE: _READ, Phase.PLANNING: _READ, Phase.REVIEW: _READ,
-    Phase.EXECUTION: _BUILD, Phase.VERIFICATION: _BUILD, Phase.RELEASE: _RELEASE,
+    Phase.EXECUTION: (*_BUILD, *_REFACTOR_FS), Phase.VERIFICATION: _BUILD, Phase.RELEASE: _RELEASE,
 }
 _ENVIRONMENTS = ('isolated', 'local', 'dev', 'development', 'test', 'staging', 'production', 'prod')
 _PRODUCTION = {'prod', 'production'}
-_APPROVAL_TOOLS = {'list_files', 'read_file', 'write_file', 'deploy_release', 'run_command'}
+_APPROVAL_TOOLS = {*_BUILD, *_REFACTOR_FS, 'deploy_release'}
 _RISKY_SHELL = re.compile(
     r'\b(?:kubectl|terraform|helm|aws|gcloud|az)(?:\.exe)?\b|deploy|secret|password|token|'
-    r'\b(?:printenv|env|setenv|kubeconfig|credentials|environ|environmentvariables?)\b|'
+    r'\b(?:printenv|env|setenv|kubeconfig|credentials|environ|environmentvariables?)\b|\.pm-agent\b|'
     r'(?:^|[\\/\s])\.(?:aws|kube|azure|ssh|gnupg|config[\\/]gcloud)(?:[\\/\s]|$)|'
     r'\b(?:drop|truncate)\s+(?:table|schema|database)\b|\bdelete\s+from\b|'
     r'\brm\s+(?:-[^\s;&|]+\s+)*-[^\s;&|]*[rf]\b|\bremove-item\b[^\n;&|]*-recurse\b|'
@@ -49,7 +51,7 @@ class ProjectPolicyConfig(StrictModel):
         phase: list(tools) for phase, tools in _TOOLS_BY_PHASE.items()
     })
     allowed_tools_by_environment: dict[str, list[str]] = Field(default_factory=lambda: {
-        env: [*_BUILD, 'deploy_release'] for env in _ENVIRONMENTS
+        env: [*_BUILD, *_REFACTOR_FS, 'deploy_release'] for env in _ENVIRONMENTS
     })
 
 
@@ -72,6 +74,8 @@ class PolicyEngine:
         env = environment.strip().lower()
         allowed = set(self.config.allowed_tools_by_phase.get(phase, ()))
         allowed.intersection_update(self.config.allowed_tools_by_environment.get(env, ()))
+        if phase != Phase.EXECUTION:
+            allowed.difference_update(_REFACTOR_FS)
         if phase in {Phase.INTAKE, Phase.PLANNING, Phase.REVIEW}:
             allowed.intersection_update(_READ)
         if work_order and work_order.allowed_tools:
@@ -96,6 +100,7 @@ class PolicyEngine:
     ) -> None:
         if work_order.project_id != project_id or work_order.role_id != role.id:
             raise PolicyViolationError('Work order does not belong to this project and role')
+        phase = phase or work_order.phase
         if phase is None:
             # The protocol's work-order entry point executes builds, QA checks, or releases.
             if tool_name == 'deploy_release' and Phase.RELEASE in role.phases:

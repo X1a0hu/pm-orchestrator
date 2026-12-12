@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
@@ -18,6 +20,47 @@ class StrictModel(BaseModel):
     """Base contract model forbidding unknown fields."""
 
     model_config = ConfigDict(extra="forbid")
+
+
+class HarnessBackend(StrEnum):
+    CUSTOM_API = "custom_api"
+    CODEX = "codex"
+    ANTIGRAVITY = "antigravity"
+
+
+class RoleHarnessBinding(StrictModel):
+    backend: HarnessBackend
+    model: str | None = None
+
+
+class ProjectHarnessConfig(StrictModel):
+    default_backend: HarnessBackend = HarnessBackend.CUSTOM_API
+    default_model: str | None = None
+    role_bindings: dict[str, RoleHarnessBinding] = Field(default_factory=dict)
+
+    def resolve(self, role_id: str, instance_id: str | None = None) -> RoleHarnessBinding:
+        binding = self.role_bindings.get(instance_id or role_id) or self.role_bindings.get(role_id)
+        return binding or RoleHarnessBinding(backend=self.default_backend, model=self.default_model)
+
+
+class HarnessStatus(StrictModel):
+    backend: HarnessBackend
+    display_name: str
+    available: bool
+    authenticated: bool
+    binary_path: str | None = None
+    version: str = ""
+    default_model: str = ""
+    detail: str = ""
+
+
+class CustomAPIConfigView(StrictModel):
+    configured: bool
+    preset: Literal["deepseek", "openrouter", "siliconflow", "openai", "custom"] = "custom"
+    base_url: str | None = None
+    model: str = "deepseek-chat"
+    masked_api_key: str = ""
+    timeout_seconds: float = 90.0
 
 
 class Phase(StrEnum):
@@ -106,7 +149,13 @@ class AcceptanceCriterion(StrictModel):
     mandatory: bool = True
 
 
+def criterion_fingerprint(criterion: AcceptanceCriterion) -> str:
+    semantics = (criterion.description.strip(), criterion.verifiable_by.strip().casefold(), criterion.mandatory)
+    return hashlib.sha256(json.dumps(semantics, separators=(',', ':')).encode()).hexdigest()
+
+
 class RoleAssignment(StrictModel):
+    read_only: bool = False
     instance_id: str = Field(min_length=1)
     role_id: str = Field(min_length=1)
     deliverable_owner_for: list[str] = Field(default_factory=list)
@@ -115,7 +164,15 @@ class RoleAssignment(StrictModel):
     rationale: str = Field(min_length=1)
 
 
+class ChangeIntent(StrEnum):
+    AUTO = "auto"
+    GREENFIELD = "greenfield"
+    MODIFY = "modify"
+    REFACTOR = "refactor"
+
+
 class RequirementBrief(StrictModel):
+    change_intent: ChangeIntent = ChangeIntent.AUTO
     project_id: str = Field(min_length=1)
     user_request: str = Field(min_length=1)
     summary: str = Field(min_length=1)
@@ -164,6 +221,7 @@ class SpecClause(StrictModel):
 
 
 class Proposal(StrictModel):
+    iteration: int = Field(default=1, ge=1)
     instance_id: str = Field(min_length=1)
     role_id: str = Field(min_length=1)
     round_number: int = Field(ge=1)
@@ -199,7 +257,17 @@ class SpecReview(StrictModel):
     clause_feedbacks: list[ClauseFeedback] = Field(min_length=1)
 
 
+class PreservationContract(StrictModel):
+    preserved_interfaces: list[str] = Field(default_factory=list)
+    preserved_behaviors: list[str] = Field(default_factory=list)
+    allowed_changes: list[str] = Field(default_factory=list)
+    baseline_checks: list[str] = Field(default_factory=list)
+    regression_checks: list[str] = Field(default_factory=list)
+
+
 class UnifiedSpec(StrictModel):
+    preservation_contract: PreservationContract | None = None
+    contract_paths: list[str] = Field(default_factory=list)
     project_id: str = Field(min_length=1)
     version: int = Field(ge=1)
     status: SpecStatus
@@ -214,6 +282,7 @@ class UnifiedSpec(StrictModel):
 
 
 class WorkOrder(StrictModel):
+    phase: Phase | None = None
     order_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     instance_id: str = Field(min_length=1)
@@ -278,7 +347,21 @@ class CommandExecutionRecord(StrictModel):
     environment: str = "isolated"
 
 
+class BaselineRun(StrictModel):
+    run_id: str = Field(min_length=1)
+    project_id: str = Field(min_length=1)
+    spec_version: int = Field(default=1, ge=1)
+    snapshot_hash: str = Field(min_length=1)
+    commands: list[CommandExecutionRecord] = Field(default_factory=list)
+    passed: bool
+    summary: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class VerificationEvidence(StrictModel):
+    check_kind: Literal["static_inspection", "command_verification"] = "command_verification"
+    spec_version: int = 0
+    criterion_fingerprints: dict[str, str] = Field(default_factory=dict)
     evidence_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     produced_by: str = Field(min_length=1)
@@ -308,6 +391,32 @@ class Deliverable(StrictModel):
     self_check_commands: list[CommandExecutionRecord] = Field(default_factory=list)
     help_requests: list[HelpRequest] = Field(default_factory=list)
     unresolved_issues: list[str] = Field(default_factory=list)
+
+
+class RepositoryContext(StrictModel):
+    snapshot_hash: str
+    total_files: int
+    directory_summary: list[str]
+    detected_stack: list[str]
+    key_files: list[str]
+    test_entrypoints: list[str]
+    truncated: bool = False
+
+
+class FilePatch(StrictModel):
+    path: str
+    change_type: Literal["added", "modified", "deleted"]
+    before_sha256: str | None = None
+    after_sha256: str | None = None
+    unified_diff: str = ""
+    truncated: bool = False
+
+
+class ChangeSet(StrictModel):
+    base_snapshot: str
+    result_snapshot: str
+    patches: list[FilePatch] = Field(default_factory=list)
+    truncated: bool = False
 
 
 class DiffRoutingFinding(StrictModel):
@@ -361,6 +470,9 @@ class ExternalOperationRecord(StrictModel):
 
 
 class IncrementalPlan(StrictModel):
+    added_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
+    updated_criteria: list[AcceptanceCriterion] = Field(default_factory=list)
+    deprecated_criteria_ids: list[str] = Field(default_factory=list)
     feedback: str = Field(min_length=1)
     summary: str = Field(min_length=1)
     affected_criteria_ids: list[str] = Field(default_factory=list)
@@ -404,7 +516,15 @@ class ConversationMessage(StrictModel):
     created_at: str = Field(default_factory=utc_now_iso)
 
 
+SessionState = Literal["active", "archived", "trashed"]
+SessionAction = Literal["rename", "archive", "trash", "restore", "purge"]
+
+
 class ProjectSummary(StrictModel):
+    title: str = ""
+    session_state: SessionState = "active"
+    harness_config: ProjectHarnessConfig = Field(default_factory=ProjectHarnessConfig)
+    workspace_path: str = ""
     project_id: str
     user_request: str
     status: str
@@ -423,6 +543,12 @@ class ProjectSummary(StrictModel):
 
 
 class ProjectDetailResponse(StrictModel):
+    title: str = ""
+    session_state: SessionState = "active"
+    harness_config: ProjectHarnessConfig = Field(default_factory=ProjectHarnessConfig)
+    workspace_path: str = ""
+    latest_changeset: ChangeSet | None = None
+    baseline_runs: list[BaselineRun] = Field(default_factory=list)
     view: ProjectSnapshotView
     mode: Literal["live", "demo"] = "live"
     demo_scenario: str | None = None

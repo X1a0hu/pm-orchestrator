@@ -151,3 +151,11 @@ export function SparkIcon(props: IconProps & { size?: number }) {
     </IconBase>
   );
 }
+
+export function FolderIcon(props: IconProps & { size?: number }) {
+  return (
+    <IconBase {...props}>
+      <path d="M2 4.25A1.5 1.5 0 0 1 3.5 2.75h2.6l1.35 1.5H12.5A1.5 1.5 0 0 1 14 5.75v6A1.5 1.5 0 0 1 12.5 13.25h-9A1.5 1.5 0 0 1 2 11.75v-7.5Z" />
+    </IconBase>
+  );
+}

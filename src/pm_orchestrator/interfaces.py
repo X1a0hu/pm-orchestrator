@@ -10,6 +10,8 @@ from pydantic import BaseModel
 from pm_orchestrator.models import (
     ApprovalDecision,
     ApprovalRequest,
+    BaselineRun,
+    ChangeSet,
     CommandExecutionRecord,
     Deliverable,
     DiffRoutingFinding,
@@ -156,7 +158,7 @@ class WorkspaceManagerProtocol(Protocol):
     def list_files(self, glob_pattern: str = "**/*") -> list[str]:
         ...
 
-    def read_file(self, relative_path: str) -> str:
+    def read_file(self, relative_path: str, *, start_line: int | None = None, end_line: int | None = None) -> str:
         ...
 
     def write_file(
@@ -369,6 +371,7 @@ class AgentRunnerProtocol(Protocol):
         role: RoleManifest,
         approvals: list[ApprovalDecision] | None = None,
         approval_requests: list[ApprovalRequest] | None = None,
+        latest_baseline: BaselineRun | None = None,
     ) -> tuple[Deliverable, list[VerificationEvidence]]:
         ...
 
@@ -382,6 +385,9 @@ class AgentRunnerProtocol(Protocol):
         evidence: list[VerificationEvidence],
         diff_findings: dict[str, DiffRoutingFinding],
         current_snapshot: str,
+        changeset: ChangeSet | None = None,
+        base_files: dict[str, str] | None = None,
+        latest_baseline: BaselineRun | None = None,
     ) -> ReviewReport:
         ...
 

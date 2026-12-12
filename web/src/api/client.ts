@@ -1,9 +1,17 @@
 import type {
+  AuthStatusResponse,
+  WorkspaceBrowseResponse,
   ConfigResponse,
+  HarnessesResponse,
+  HarnessBackend,
+  HarnessLogin,
+  UpdateCustomAPIPayload,
   CreateProjectPayload,
   ProjectDetailResponse,
   ProjectEvent,
   ProjectSummary,
+  ProjectHarnessConfig,
+  SessionAction,
   RoleManifest,
 } from "../types/api";
 
@@ -20,12 +28,16 @@ export class ApiError extends Error {
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...init,
+    credentials: "same-origin",
     headers: {
       "Content-Type": "application/json",
       ...(init?.headers ?? {}),
     },
   });
   if (!response.ok) {
+    if (response.status === 401 && url !== "/api/auth/login") {
+      window.dispatchEvent(new Event("pm:unauthorized"));
+    }
     let message = `请求失败 (${response.status})`;
     try {
       const data = (await response.json()) as { detail?: unknown };
@@ -37,11 +49,73 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(response.status, message);
   }
+  if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+export function getAuthStatus() {
+  return requestJson<AuthStatusResponse>("/api/auth/status", { cache: "no-store" });
+}
+
+export function loginWithToken(token: string) {
+  return requestJson<AuthStatusResponse>("/api/auth/login", {
+    method: "POST", body: JSON.stringify({ token }),
+  });
+}
+
+export function logoutSession() {
+  return requestJson<AuthStatusResponse>("/api/auth/logout", { method: "POST" });
+}
+
+export function getHarnesses() {
+  return requestJson<HarnessesResponse>("/api/harnesses", { cache: "no-store" });
+}
+
+export interface ModelCatalog {
+  models: string[];
+  source?: "sub2api";
+  stale?: boolean;
+}
+
+export function getModels(backend: HarnessBackend) {
+  return requestJson<ModelCatalog>(`/api/harnesses/${backend}/models`, {cache: "no-store"});
+}
+
+export function saveModels(workspace: string, config: ProjectHarnessConfig | null, session?: ProjectSummary) {
+  const url = session ? `/api/projects/${encodeURIComponent(session.project_id)}/harness` : "/api/harnesses/defaults";
+  return requestJson(url, {
+    method: "POST", body: JSON.stringify({workspace, config, created_at: session?.created_at}),
+  });
+}
+
+export function harnessLogin(backend: HarnessBackend, action: "start" | "status" | "submit" | "cancel",
+                             flow_id?: string, code?: string) {
+  return requestJson<HarnessLogin>(`/api/harnesses/${backend}/login`, {
+    method: "POST", body: JSON.stringify({ action, flow_id, code }),
+    cache: "no-store", keepalive: action === "cancel",
+  });
+}
+
+export function updateCustomAPI(payload: UpdateCustomAPIPayload) {
+  return requestJson<HarnessesResponse>("/api/harnesses/custom-api", {
+    method: "POST", body: JSON.stringify(payload),
+  });
 }
 
 export async function getConfig(): Promise<ConfigResponse> {
   return requestJson<ConfigResponse>("/api/config");
+}
+
+export function browseWorkspaces(path?: string) {
+  const query = path === undefined ? "" : "?path=" + encodeURIComponent(path);
+  return requestJson<WorkspaceBrowseResponse>("/api/workspaces/browse" + query);
+}
+
+export function switchWorkspace(workspace: string, createIfMissing = false) {
+  return requestJson<ConfigResponse>("/api/workspace", {
+    method: "POST",
+    body: JSON.stringify({ workspace, create_if_missing: createIfMissing }),
+  });
 }
 
 export async function getRoles(): Promise<RoleManifest[]> {
@@ -50,8 +124,15 @@ export async function getRoles(): Promise<RoleManifest[]> {
 }
 
 export async function listProjects(): Promise<ProjectSummary[]> {
-  const res = await requestJson<{ projects: ProjectSummary[] }>("/api/projects");
+  const res = await requestJson<{ projects: ProjectSummary[] }>("/api/projects?include_inactive=true");
   return res.projects;
+}
+
+export function changeSession(workspace: string, project: ProjectSummary, action: SessionAction, title?: string) {
+  return requestJson<void>(`/api/projects/${encodeURIComponent(project.project_id)}/session`, {
+    method: "POST",
+    body: JSON.stringify({ workspace, created_at: project.created_at, action, title }),
+  });
 }
 
 export async function createProject(
@@ -111,6 +192,7 @@ export async function submitIterate(
 }
 
 export interface StreamHandlers {
+  onClosed: () => void;
   onEvent: (event: ProjectEvent) => void;
   onState: (state: {
     project_id: string;
@@ -129,6 +211,10 @@ export function subscribeProjectEvents(
 ): () => void {
   const url = `/api/projects/${encodeURIComponent(projectId)}/events/stream?after_seq=${afterSeq}`;
   const source = new EventSource(url);
+  source.addEventListener("session_closed", () => {
+    source.close();
+    handlers.onClosed();
+  });
 
   source.onopen = () => {
     handlers.onOpen?.();
@@ -158,6 +244,10 @@ export function subscribeProjectEvents(
   });
 
   source.onerror = () => {
+    // EventSource does not expose the HTTP status of a rejected reconnect.
+    void getAuthStatus().then(({ authenticated }) => {
+      if (!authenticated) window.dispatchEvent(new Event("pm:unauthorized"));
+    }).catch(() => {});
     handlers.onError?.();
   };
 

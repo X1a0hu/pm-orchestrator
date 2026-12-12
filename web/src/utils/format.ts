@@ -1,3 +1,50 @@
+import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ProjectEvent } from "../types/api";
+
+const engines: Record<HarnessBackend, string> = {
+  codex: "Codex", antigravity: "Antigravity", custom_api: "Custom API",
+};
+
+export function engineLabel(config: ProjectHarnessConfig) {
+  return Object.values(config.role_bindings).some(b => b.backend !== config.default_backend)
+    ? "混合引擎" : engines[config.default_backend];
+}
+
+export function defaultHarness(data: HarnessesResponse | null): ProjectHarnessConfig {
+  return data?.defaults ?? {
+    default_backend: data?.harnesses.find(h => h.authenticated)?.backend ?? "custom_api",
+    default_model: null, role_bindings: {},
+  };
+}
+
+export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "") {
+  const binding = config.role_bindings[instance] ?? config.role_bindings[role];
+  const backend = binding?.backend ?? config.default_backend;
+  const model = (binding ? binding.model : config.default_model) ||
+    data?.harnesses.find(h => h.backend === backend)?.default_model;
+  return model ? `${engines[backend]} · ${model}` : engines[backend];
+}
+
+const activity: Record<string, string> = {
+  "transport.fallback": "已切换备用通道",
+  init: "初始化", "turn.started": "开始执行", "turn.completed": "执行结束",
+  "item.started": "开始处理", "item.completed": "处理完成", step_update: "更新进度",
+  command_execution: "执行命令", run_command: "执行命令", file_change: "修改文件",
+  read_file: "读取文件", view_file: "查看文件", write_file: "写入文件", write_to_file: "写入文件",
+  edit_file: "编辑文件", replace_file_content: "替换文件内容", list_files: "列出文件",
+  search_files: "搜索文件", grep_search: "搜索内容",
+};
+
+const channels: Record<string, string> = {
+  app_server: "App Server", acp: "ACP", exec: "exec", headless: "Headless", sdk: "SDK",
+};
+
+export function activityLabel({payload}: ProjectEvent) {
+  const action = activity[String(payload.tool_name)] || activity[String(payload.summary)] || "执行中";
+  const done = payload.tool_name && payload.summary === "item.completed" ? "完成" : "";
+  const channel = channels[String(payload.transport)];
+  return [engines[payload.backend as HarnessBackend], channel, action + done].filter(Boolean).join(" · ");
+}
+
 export const STEP_LABELS = [
   { step: 1, title: "需求输入", detail: "提交原始需求与上下文" },
   { step: 2, title: "分析选角", detail: "拆解验收项与澄清问题" },
@@ -142,4 +189,53 @@ export function phaseLabel(phase: string): string {
     release: "发布",
   };
   return map[phase] ?? phase;
+}
+
+export const ROLE_LABELS: Record<string, string> = {
+  pm: "项目经理",
+  architect: "系统架构师",
+  implementer: "开发工程师",
+  ui: "界面设计师",
+  qa: "测试工程师",
+  security: "安全审查员",
+  devops: "运维工程师",
+  docs: "文档工程师",
+};
+
+export function roleLabel(roleId: string): string {
+  return ROLE_LABELS[roleId] ?? roleId;
+}
+
+export function memberLabel(roleId: string, instanceId?: string): string {
+  const base = roleLabel(roleId);
+  if (!instanceId || instanceId === roleId) {
+    return base;
+  }
+  const aliases: Record<string, string> = {
+    frontend: "前端开发",
+    "implementer-frontend": "前端开发",
+    backend: "后端开发",
+    "implementer-backend": "后端开发",
+    fullstack: "全栈开发",
+    "implementer-fullstack": "全栈开发",
+  };
+  const lowered = instanceId.toLowerCase();
+  if (aliases[lowered]) {
+    return aliases[lowered];
+  }
+  if (instanceId.includes("@")) {
+    const head = instanceId.split("@")[0];
+    return `${roleLabel(head)}（支援）`;
+  }
+  if (lowered.startsWith(`${roleId.toLowerCase()}-`)) {
+    const suffix = instanceId.slice(roleId.length + 1);
+    if (/^\d+$/.test(suffix)) {
+      return suffix === "1" || suffix === "01" ? base : `${base} ${Number(suffix)}号`;
+    }
+    if (aliases[suffix.toLowerCase()]) {
+      return aliases[suffix.toLowerCase()];
+    }
+    return `${base}（${suffix}）`;
+  }
+  return ROLE_LABELS[lowered] ?? instanceId;
 }

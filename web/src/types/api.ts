@@ -1,3 +1,61 @@
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  authenticated: boolean;
+}
+
+export type ChangeIntent = "auto" | "greenfield" | "modify" | "refactor";
+
+export interface PreservationContract {
+  preserved_interfaces: string[];
+  preserved_behaviors: string[];
+  allowed_changes: string[];
+  baseline_checks: string[];
+  regression_checks: string[];
+}
+
+export interface BaselineRun {
+  run_id: string;
+  project_id: string;
+  spec_version: number;
+  snapshot_hash: string;
+  commands: CommandExecutionRecord[];
+  passed: boolean;
+  summary: string;
+  created_at: string;
+}
+
+export interface FilePatch {
+  path: string;
+  change_type: "added" | "modified" | "deleted";
+  before_sha256: string | null;
+  after_sha256: string | null;
+  unified_diff: string;
+  truncated: boolean;
+}
+
+export interface ChangeSet {
+  base_snapshot: string;
+  result_snapshot: string;
+  patches: FilePatch[];
+  truncated: boolean;
+}
+
+export interface WorkspaceBrowseEntry {
+  name: string;
+  path: string;
+  is_git_repo: boolean;
+  has_pm_state: boolean;
+}
+
+export interface WorkspaceBrowseResponse {
+  current_path: string;
+  parent_path: string | null;
+  is_git_repo: boolean;
+  has_pm_state: boolean;
+  recent_workspaces: string[];
+  entries: WorkspaceBrowseEntry[];
+}
+
 export type Phase =
   | "intake"
   | "planning"
@@ -59,6 +117,7 @@ export interface RoleAssignment {
 }
 
 export interface RequirementBrief {
+  change_intent: ChangeIntent;
   project_id: string;
   user_request: string;
   summary: string;
@@ -123,6 +182,7 @@ export interface SpecReview {
 }
 
 export interface UnifiedSpec {
+  preservation_contract: PreservationContract | null;
   project_id: string;
   version: number;
   status: SpecStatus;
@@ -202,6 +262,7 @@ export interface CommandExecutionRecord {
 }
 
 export interface VerificationEvidence {
+  check_kind: "static_inspection" | "command_verification";
   evidence_id: string;
   project_id: string;
   produced_by: string;
@@ -319,7 +380,65 @@ export interface ProjectSnapshotView {
   latest_review: ReviewReport | null;
 }
 
+export type HarnessBackend = "codex" | "antigravity" | "custom_api";
+export interface RoleHarnessBinding {
+  backend: HarnessBackend;
+  model?: string | null;
+}
+export interface ProjectHarnessConfig {
+  default_backend: HarnessBackend;
+  default_model?: string | null;
+  role_bindings: Record<string, RoleHarnessBinding>;
+}
+export interface HarnessStatus {
+  backend: HarnessBackend;
+  display_name: string;
+  available: boolean;
+  authenticated: boolean;
+  binary_path: string | null;
+  version: string;
+  default_model: string;
+  detail: string;
+}
+export interface CustomAPIPreset {
+  id: "deepseek" | "openrouter" | "siliconflow" | "openai" | "custom";
+  display_name: string;
+  base_url: string | null;
+  default_model: string;
+}
+export interface CustomAPIConfigView {
+  configured: boolean;
+  preset: CustomAPIPreset["id"];
+  base_url: string | null;
+  model: string;
+  masked_api_key: string;
+  timeout_seconds: number;
+}
+export interface HarnessesResponse {
+  defaults: ProjectHarnessConfig | null;
+  web_login_enabled: boolean;
+  harnesses: HarnessStatus[];
+  custom_api: CustomAPIConfigView;
+  presets: CustomAPIPreset[];
+}
+export interface HarnessLogin {
+  state: "pending" | "success" | "failed" | "cancelled";
+  flow_id?: string;
+  url?: string;
+  device_code?: string;
+}
+export type UpdateCustomAPIPayload = Partial<Omit<CustomAPIConfigView, "configured" | "masked_api_key">> & {
+  api_key?: string;
+};
+
+export type SessionAction = "rename" | "archive" | "trash" | "restore" | "purge";
+export type SessionChange = (project: ProjectSummary, action: SessionAction, title?: string) => Promise<void>;
+
 export interface ProjectSummary {
+  title: string;
+  session_state: "active" | "archived" | "trashed";
+  harness_config: ProjectHarnessConfig;
+  workspace_path: string;
   project_id: string;
   user_request: string;
   status: string;
@@ -345,6 +464,12 @@ export interface AwaitingInput {
 }
 
 export interface ProjectDetailResponse {
+  title: string;
+  session_state: ProjectSummary["session_state"];
+  harness_config: ProjectHarnessConfig;
+  workspace_path: string;
+  baseline_runs: BaselineRun[];
+  latest_changeset: ChangeSet | null;
   view: ProjectSnapshotView;
   mode: "live" | "demo";
   demo_scenario: string | null;
@@ -373,6 +498,9 @@ export interface DemoScenarioMeta {
 }
 
 export interface ConfigResponse {
+  custom_api: Omit<CustomAPIConfigView, "masked_api_key"> & { masked_api_key?: string };
+  default_workspace: string;
+  recent_workspaces: string[];
   workspace: string;
   llm: {
     configured: boolean;
@@ -384,6 +512,10 @@ export interface ConfigResponse {
 }
 
 export interface CreateProjectPayload {
+  harness_config?: ProjectHarnessConfig;
+  workspace_path?: string;
+  create_workspace_if_missing?: boolean;
+  change_intent?: ChangeIntent;
   user_request?: string;
   project_id?: string | null;
   mode: "demo" | "live";

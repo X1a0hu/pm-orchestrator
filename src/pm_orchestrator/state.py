@@ -16,7 +16,7 @@ from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConversationMessage, Deliverable, ExternalOperationRecord,
     ExternalOpStatus, ProjectDetailResponse, ProjectEvent, ProjectSnapshotView, ProjectSummary, Proposal,
     RequirementBrief, ReviewReport, SpecReview, SpecStatus, StrictModel, UnifiedSpec, VerificationEvidence,
-    WorkOrder, utc_now_iso,
+    BaselineRun, ProjectHarnessConfig, SessionAction, WorkOrder, utc_now_iso,
 )
 
 
@@ -31,10 +31,13 @@ CREATE TABLE IF NOT EXISTS projects (
 CREATE TABLE IF NOT EXISTS briefs (
     project_id TEXT PRIMARY KEY REFERENCES projects, data TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS proposals (
+CREATE TABLE IF NOT EXISTS brief_revisions (
+    project_id TEXT NOT NULL REFERENCES projects, revision INTEGER NOT NULL, data TEXT NOT NULL,
+    PRIMARY KEY(project_id, revision)
+);
+CREATE TABLE IF NOT EXISTS baseline_runs (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
-    round_number INTEGER AS (json_extract(data, '$.round_number')),
-    instance_id TEXT AS (json_extract(data, '$.instance_id')), UNIQUE(project_id, round_number, instance_id)
+    run_id TEXT AS (json_extract(data, '$.run_id')) UNIQUE
 );
 CREATE TABLE IF NOT EXISTS specs (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
@@ -84,6 +87,9 @@ CREATE TABLE IF NOT EXISTS project_meta (
     project_id TEXT PRIMARY KEY REFERENCES projects, mode TEXT NOT NULL DEFAULT 'live', demo_scenario TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS harness_defaults (
+    workspace TEXT PRIMARY KEY, config TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
 );
@@ -110,6 +116,17 @@ def awaiting_input(view: ProjectSnapshotView, brief: RequirementBrief | None, sp
     return None
 
 
+_PROPOSALS = """
+CREATE TABLE IF NOT EXISTS proposals (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    iteration INTEGER AS (COALESCE(json_extract(data, '$.iteration'), 1)),
+    round_number INTEGER AS (json_extract(data, '$.round_number')),
+    instance_id TEXT AS (json_extract(data, '$.instance_id')),
+    UNIQUE(project_id, iteration, round_number, instance_id)
+)
+"""
+
+
 class StateStore:
     def __init__(self, db_path: Path | str) -> None:
         path = Path(db_path)
@@ -121,6 +138,28 @@ class StateStore:
         self._db.execute('PRAGMA journal_mode=WAL')
         self._db.execute('PRAGMA foreign_keys=ON')
         self._db.executescript(_SCHEMA)
+        with self._transaction() as db:
+            meta_columns = {row['name'] for row in db.execute('PRAGMA table_info(project_meta)')}
+            if 'workspace_path' not in meta_columns:
+                db.execute('ALTER TABLE project_meta ADD COLUMN workspace_path TEXT')
+            if 'harness_config' not in meta_columns:
+                db.execute('ALTER TABLE project_meta ADD COLUMN harness_config TEXT')
+            if 'title' not in meta_columns:
+                db.execute("ALTER TABLE project_meta ADD COLUMN title TEXT NOT NULL DEFAULT ''")
+            if 'session_state' not in meta_columns:
+                db.execute("""ALTER TABLE project_meta ADD COLUMN session_state TEXT NOT NULL DEFAULT 'active'
+                              CHECK(session_state IN ('active','archived','trashed'))""")
+            # table_info omits generated columns.
+            columns = {row['name'] for row in db.execute('PRAGMA table_xinfo(proposals)')}
+            legacy = bool(columns) and 'iteration' not in columns
+            if legacy:
+                db.execute('ALTER TABLE proposals RENAME TO legacy_proposals')
+            db.execute(_PROPOSALS)
+            if legacy:
+                db.execute('''INSERT INTO proposals(project_id,data)
+                              SELECT project_id,data FROM legacy_proposals ORDER BY rowid''')
+                db.execute('DROP TABLE legacy_proposals')
+            db.execute('INSERT OR IGNORE INTO brief_revisions SELECT project_id,1,data FROM briefs')
         # Older projects have no metadata. Recover their timeline from the durable event log.
         now = utc_now_iso()
         self._db.execute('''INSERT INTO project_meta(project_id,created_at,updated_at)
@@ -174,28 +213,50 @@ class StateStore:
             self._upsert(table, project_id, model)
 
     def create_project(self, project_id: str, user_request: str, initial_snapshot: str, *,
-                       mode: str = 'live', demo_scenario: str | None = None) -> None:
+                       mode: str = 'live', demo_scenario: str | None = None,
+                       workspace_path: str | None = None, harness_config: ProjectHarnessConfig | None = None) -> None:
         with self._transaction() as db:
             db.execute('INSERT INTO projects(project_id,user_request,current_snapshot) VALUES(?,?,?)',
                        (project_id, user_request, initial_snapshot))
             now = utc_now_iso()
-            db.execute('INSERT INTO project_meta VALUES(?,?,?,?,?)', (project_id, mode, demo_scenario, now, now))
+            db.execute('''INSERT INTO project_meta(project_id,mode,demo_scenario,created_at,updated_at,workspace_path,harness_config)
+                          VALUES(?,?,?,?,?,?,?)''', (project_id, mode, demo_scenario, now, now, workspace_path,
+                                                     (harness_config or ProjectHarnessConfig()).model_dump_json()))
 
-    def set_project_meta(self, project_id: str, *, mode: str | None = None, demo_scenario: str | None = None) -> None:
+    def set_project_meta(self, project_id: str, *, mode: str | None = None, demo_scenario: str | None = None,
+                       workspace_path: str | None = None, harness_config: ProjectHarnessConfig | None = None) -> None:
         with self._transaction() as db:
             if mode is not None and mode not in ('demo', 'live'):
                 raise OrchestratorError('未知项目模式')
             result = db.execute('''UPDATE project_meta SET mode=COALESCE(?,mode),
-                demo_scenario=CASE WHEN ?='live' THEN NULL ELSE COALESCE(?,demo_scenario) END, updated_at=?
-                WHERE project_id=?''', (mode, mode, demo_scenario, utc_now_iso(), project_id))
+                demo_scenario=CASE WHEN ?='live' THEN NULL ELSE COALESCE(?,demo_scenario) END,
+                workspace_path=COALESCE(?,workspace_path), harness_config=COALESCE(?,harness_config), updated_at=?
+                WHERE project_id=?''', (mode, mode, demo_scenario, workspace_path,
+                                        harness_config.model_dump_json() if harness_config else None, utc_now_iso(), project_id))
             if not result.rowcount:
                 raise ProjectNotFoundError(f'Unknown project: {project_id}')
+
+    def harness_defaults(self, workspace: str) -> ProjectHarnessConfig | None:
+        rows = self._rows('SELECT config FROM harness_defaults WHERE workspace=?', workspace)
+        return ProjectHarnessConfig.model_validate_json(rows[0]['config']) if rows else None
+
+    def save_harness_defaults(self, workspace: str, config: ProjectHarnessConfig | None) -> None:
+        with self._transaction() as db:
+            if config is None:
+                db.execute('DELETE FROM harness_defaults WHERE workspace=?', (workspace,))
+            else:
+                db.execute('INSERT OR REPLACE INTO harness_defaults(workspace,config) VALUES(?,?)',
+                           (workspace, config.model_dump_json()))
 
     def get_project_meta(self, project_id: str) -> dict[str, Any]:
         rows = self._rows('SELECT * FROM project_meta WHERE project_id=?', project_id)
         if not rows:
             raise ProjectNotFoundError(f'Unknown project: {project_id}')
-        return dict(rows[0])
+        return self._meta(rows[0])
+
+    @staticmethod
+    def _meta(row: sqlite3.Row) -> dict[str, Any]:
+        return dict(row) | {'harness_config': ProjectHarnessConfig.model_validate_json(row['harness_config'] or '{}')}
 
     def _touch(self, project_id: str) -> None:
         self._db.execute('UPDATE project_meta SET updated_at=? WHERE project_id=?', (utc_now_iso(), project_id))
@@ -224,16 +285,49 @@ class StateStore:
                                                       if r.status == ApprovalStatus.PENDING],
                                    latest_review=self.get_latest_review(project_id))
 
-    def list_projects(self) -> list[ProjectSummary]:
+    def change_session(self, project_id: str, action: SessionAction, *, created_at: str, title: str = '') -> None:
+        with self._transaction() as db:
+            meta = self.get_project_meta(project_id)
+            state = meta['session_state']
+            if meta['created_at'] != created_at:
+                raise OrchestratorError('会话已变更，请刷新后重试')
+            if action == 'rename' and state != 'trashed':
+                if not 1 <= len(title.strip()) <= 120:
+                    raise OrchestratorError('会话名称须为 1 到 120 个字符')
+                db.execute('UPDATE project_meta SET title=? WHERE project_id=?', (title.strip(), project_id))
+                return
+            if action == 'purge' and state == 'trashed':
+                # Older databases have non-cascading foreign keys. Remove decisions before requests.
+                for table in ('approval_decisions', 'approval_requests', 'external_operations', 'review_reports',
+                              'evidence', 'deliverables', 'work_orders', 'spec_reviews', 'specs', 'proposals',
+                              'baseline_runs', 'brief_revisions', 'briefs', 'messages', 'events', 'project_meta', 'projects'):
+                    db.execute(f'DELETE FROM {table} WHERE project_id=?', (project_id,))
+                return
+            target = {
+                ('active', 'archive'): 'archived',
+                ('active', 'trash'): 'trashed',
+                ('archived', 'trash'): 'trashed',
+                ('archived', 'restore'): 'active',
+                ('trashed', 'restore'): 'active',
+            }.get((state, action))
+            if not target:
+                raise OrchestratorError('当前会话状态不支持此操作，请刷新后重试')
+            db.execute('UPDATE project_meta SET session_state=?, updated_at=? WHERE project_id=?',
+                       (target, utc_now_iso(), project_id))
+
+    def list_projects(self, *, include_inactive: bool = False) -> list[ProjectSummary]:
         with self._transaction(read_only=True):
             summaries = []
             for meta in self._rows('SELECT m.* FROM project_meta m JOIN projects p USING(project_id) '
-                                   'ORDER BY m.updated_at DESC,p.rowid DESC'):
+                                   "WHERE ? OR m.session_state='active' ORDER BY m.updated_at DESC,p.rowid DESC",
+                                   include_inactive):
                 pid = meta['project_id']
                 view, brief = self._view(pid), self.get_brief(pid)
                 roles = [a.role_id for a in brief.selected_members] if brief else []
                 roles.extend(o.role_id for o in view.work_orders)
-                summaries.append(ProjectSummary(**dict(meta), **view.model_dump(exclude={
+                meta = self._meta(meta)
+                meta['workspace_path'] = meta.get('workspace_path') or ''
+                summaries.append(ProjectSummary(**meta, **view.model_dump(exclude={
                     'project_id', 'work_orders', 'pending_approvals', 'latest_review'}),
                     pending_approval_count=len(view.pending_approvals), active_roles=list(dict.fromkeys(roles)),
                     work_order_counts=dict(Counter(o.status for o in view.work_orders)),
@@ -246,7 +340,11 @@ class StateStore:
             brief, specs = self.get_brief(project_id), self.list_specs(project_id)
             meta = self.get_project_meta(project_id)
             return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
+                title=meta['title'], session_state=meta['session_state'],
+                harness_config=meta['harness_config'],
+                workspace_path=meta.get('workspace_path') or '',
                 brief=brief, specs=specs, proposals=self.list_proposals(project_id),
+                baseline_runs=self.list_baseline_runs(project_id),
                 spec_reviews={str(s.version): self.list_spec_reviews(project_id, s.version) for s in specs},
                 deliverables=self.list_deliverables(project_id), evidence=self.list_evidence(project_id),
                 approval_requests=self.list_approval_requests(project_id), approval_decisions=self.list_approval_decisions(project_id),
@@ -255,7 +353,22 @@ class StateStore:
                 awaiting_input=awaiting_input(view, brief, specs[-1] if specs else None))
 
     def save_brief(self, brief: RequirementBrief) -> None:
-        self._save('briefs', brief.project_id, brief)
+        with self._transaction() as db:
+            if self.get_brief(brief.project_id) != brief:
+                self._upsert('briefs', brief.project_id, brief)
+                db.execute('''INSERT INTO brief_revisions(project_id,revision,data)
+                              SELECT ?,COALESCE(MAX(revision),0)+1,? FROM brief_revisions WHERE project_id=?''',
+                           (brief.project_id, brief.model_dump_json(), brief.project_id))
+
+    def list_brief_revisions(self, project_id: str) -> list[RequirementBrief]:
+        return self._list(RequirementBrief, 'SELECT data FROM brief_revisions WHERE project_id=? ORDER BY revision',
+                          project_id)
+
+    def save_baseline_run(self, run: BaselineRun) -> None:
+        self._save('baseline_runs', run.project_id, run)
+
+    def list_baseline_runs(self, project_id: str) -> list[BaselineRun]:
+        return self._list(BaselineRun, 'SELECT data FROM baseline_runs WHERE project_id=? ORDER BY rowid', project_id)
 
     def get_brief(self, project_id: str) -> RequirementBrief | None:
         return self._one(RequirementBrief, 'SELECT data FROM briefs WHERE project_id=?', project_id)
@@ -265,7 +378,7 @@ class StateStore:
 
     def list_proposals(self, project_id: str, round_number: int | None = None) -> list[Proposal]:
         return self._list(Proposal, '''SELECT data FROM proposals WHERE project_id=? AND (? IS NULL OR round_number=?)
-                          ORDER BY round_number,rowid''', project_id, round_number, round_number)
+                          ORDER BY iteration,round_number,rowid''', project_id, round_number, round_number)
 
     def save_spec(self, spec: UnifiedSpec) -> None:
         with self._transaction():

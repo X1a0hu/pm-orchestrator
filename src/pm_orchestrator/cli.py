@@ -178,16 +178,19 @@ def _demo(scenario: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pm-orchestrator", description="项目经理 Agent · 五步研发协作")
     commands = parser.add_subparsers(dest="command", required=True)
-    for name, help_text in (("roles", "列出角色插件"), ("start", "从需求开始项目"), ("status", "查看状态与待审批事项"),
+    for name, help_text in (("harnesses", "检测执行后端"), ("roles", "列出角色插件"), ("start", "从需求开始项目"), ("status", "查看状态与待审批事项"),
                             ("spec", "查看最新方案"), ("approve", "审批受控操作并恢复"), ("iterate", "发起增量迭代")):
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("--workspace", type=Path, default=Path.cwd(), help="项目工作区目录")
-        if name in {"start", "approve", "iterate"}:
+        if name in {"start", "iterate"}:
+            sub.add_argument("--backend", choices=list(m.HarnessBackend), type=m.HarnessBackend)
+        if name in {"start", "approve", "iterate", "harnesses"}:
             sub.add_argument("--env-file", type=Path, help="OpenAI 或第三方兼容 API 的环境配置文件")
         if name == "start":
             sub.add_argument("request", help="需求描述")
             sub.add_argument("--project-id")
-        elif name != "roles":
+            sub.add_argument("--intent", type=m.ChangeIntent, choices=list(m.ChangeIntent))
+        elif name not in {"roles", "harnesses"}:
             sub.add_argument("project_id")
         if name == "approve":
             sub.add_argument("approval_id")
@@ -202,6 +205,9 @@ def main(argv: list[str] | None = None) -> int:
     serve.add_argument('--port', type=int, default=8765)
     serve.add_argument('--env-file', type=Path)
     serve.add_argument('--static-dir', type=Path)
+    serve.add_argument('--auth-token', help='Web 访问 Token（也可通过环境变量 PM_AUTH_TOKEN 设置）')
+    serve.add_argument('--auth-token-file', type=Path, help='读取或自动持久化随机访问 Token 的文件路径')
+    serve.add_argument('--auto-token', action='store_true', help='未配置 Token 时自动生成并持久化随机访问 Token')
     demo = commands.add_parser("demo", help="离线运行四条黄金场景，无需 API Key")
     demo.add_argument("--scenario", choices=["all", *DEMO_REQUESTS], default="all")
     args = parser.parse_args(argv)
@@ -209,11 +215,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "demo":
             return _demo(args.scenario)
         root = args.workspace.resolve()
+        if args.command == "harnesses":
+            from pm_orchestrator.harnesses import probe_all_harnesses
+            print(json.dumps([s.model_dump() for s in probe_all_harnesses(root, args.env_file)],
+                             ensure_ascii=False, indent=2))
+            return 0
         if args.command == 'serve':
             import uvicorn
             from pm_orchestrator.server import create_app
 
-            uvicorn.run(create_app(root, env_file=args.env_file, static_dir=args.static_dir), host=args.host, port=args.port)
+            app = create_app(root, env_file=args.env_file, static_dir=args.static_dir,
+                             auth_token=args.auth_token, auth_token_file=args.auth_token_file, auto_token=args.auto_token)
+            uvicorn.run(app, host=args.host, port=args.port)
             return 0
         if args.command == "roles":
             for role in RoleRegistry.load_default([root / ".pm-agent" / "roles"]).list_roles():
@@ -229,14 +242,23 @@ def main(argv: list[str] | None = None) -> int:
                 if result is None:
                     raise OrchestratorError(f"项目 {args.project_id} 尚无方案")
         else:
-            pm = create_orchestrator(root, env_file=args.env_file)
+            config = None
+            if args.command != "start":
+                from pm_orchestrator.state import StateStore
+                with StateStore(root / ".pm-agent" / "state.db") as store:
+                    config = store.get_project_meta(args.project_id)["harness_config"]
+            if getattr(args, "backend", None):
+                config = m.ProjectHarnessConfig(default_backend=args.backend)
+            pm = create_orchestrator(root, env_file=args.env_file, harness_config=config)
             try:
                 if args.command == "start":
-                    result = pm.start_project(args.request, project_id=args.project_id)
+                    result = pm.start_project(args.request, project_id=args.project_id, change_intent=args.intent)
                 elif args.command == "approve":
                     result = pm.approve_and_resume(args.project_id, args.approval_id, approved=not args.reject,
                                                    approver=args.approver, reason=args.reason)
                 else:
+                    if args.backend:
+                        pm.store.set_project_meta(args.project_id, harness_config=config)
                     result = pm.iterate(args.project_id, args.feedback)
             finally:
                 pm.store.close()  # Factory-owned SQLite connection.

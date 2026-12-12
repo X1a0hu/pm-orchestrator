@@ -2,17 +2,27 @@
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import hashlib
 import os
+import shutil
 import stat
 import subprocess
-from functools import cache
+from functools import cache, wraps
+from threading import RLock
+from typing import Any
+
+import re2
+from pathspec import GitIgnoreSpec
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import NamedTemporaryFile
 
 from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, PolicyViolationError
-from pm_orchestrator.models import ApprovalDecision, ApprovalRequest, CommandExecutionRecord, RoleManifest, WorkOrder
+from pm_orchestrator.models import (
+    ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch,
+    RepositoryContext, RoleManifest, WorkOrder,
+)
 
 
 _IGNORED = {'.git', '.pm-agent', '.venv', '__pycache__', '.pytest_cache', 'node_modules'}
@@ -86,16 +96,52 @@ def _walk_error(error: OSError) -> None:
     raise OrchestratorError(f'Cannot enumerate workspace: {error}') from error
 
 
+_LOCKS: dict[Path, RLock] = {}
+_REGISTRY_LOCK = RLock()
+_MAX_DISCOVERY_BYTES = 1024 * 1024
+
+
+def _locked(method):
+    @wraps(method)
+    def serialized(self, *args, **kwargs):
+        with self.lock:
+            return method(self, *args, **kwargs)
+    return serialized
+
+
+def _sensitive(name: str) -> bool:
+    for part in name.casefold().split('/'):
+        if part in {'.env.example', '.env.sample', '.env.template'}:
+            continue
+        if any(fnmatch.fnmatchcase(part, rule) for rule in
+               ('.env', '.env.*', '*.pem', '*.key', 'id_rsa*', 'id_ed25519*', '*credentials*.json')):
+            return True
+    return False
+
+
+def _decode(data: bytes) -> str:
+    if b'\0' not in data:
+        try:
+            return data.decode('utf-8')
+        except UnicodeDecodeError:
+            pass
+    raise OrchestratorError('Expected UTF-8 text, not a binary file')
+
+
 class WorkspaceManager:
     def __init__(self, root: Path | str) -> None:
         self._root = Path(root).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
+        with _REGISTRY_LOCK:
+            self.lock = _LOCKS.setdefault(self._root, RLock())
 
     @property
     def root_path(self) -> str:
         return str(self._root)
 
-    def _path(self, relative_path: str) -> Path:
+    def _path(self, relative_path: str, *, audit: bool = False) -> Path:
+        if not audit and _sensitive(normalize_relative(relative_path)):
+            raise PolicyViolationError(f'Sensitive workspace path: {relative_path!r}')
         candidate = self._root
         for part in normalize_relative(relative_path).split('/'):
             candidate = candidate / part
@@ -106,7 +152,7 @@ class WorkspaceManager:
             raise PolicyViolationError(f'Workspace path resolves through an alias: {relative_path!r}')
         return candidate
 
-    def list_files(self, glob_pattern: str = '**/*') -> list[str]:
+    def _inventory(self, glob_pattern: str = '**/*') -> list[str]:
         rule = normalize_relative(glob_pattern, pattern=True)
         files = []
         for directory, dirs, names in self._root.walk(on_error=_walk_error):
@@ -125,11 +171,116 @@ class WorkspaceManager:
                     files.append(relative)
         return sorted(files)
 
-    def read_file(self, relative_path: str) -> str:
-        return self._path(relative_path).read_text(encoding='utf-8')
+    def list_files(self, glob_pattern: str = '**/*', *, respect_gitignore: bool = True) -> list[str]:
+        ignore = None
+        if respect_gitignore and (self._root / '.gitignore').is_file():
+            try:
+                ignore = GitIgnoreSpec.from_lines(self.read_file('.gitignore').splitlines())
+            except (ValueError, OrchestratorError):
+                pass
+        return [name for name in self._inventory(glob_pattern)
+                if not _sensitive(name) and not (ignore and ignore.match_file(name))]
 
-    def write_file(self, relative_path: str, content: str, *, write_scope: list[str],
-                   shared_file_owners: dict[str, str] | None = None, instance_id: str | None = None) -> str:
+    def _text(self, name: str) -> str:
+        path = self._path(name)
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+            raise PolicyViolationError('Expected an unaliased regular file')
+        return _decode(path.read_bytes())
+
+    def read_file(self, relative_path: str, *, start_line: int | None = None, end_line: int | None = None) -> str:
+        content = self._text(relative_path)
+        if start_line is None and end_line is None:
+            return content
+        start = 1 if start_line is None else start_line
+        if start < 1 or (end_line is not None and end_line < start):
+            raise OrchestratorError('Invalid line range')
+        return ''.join(content.splitlines(keepends=True)[start - 1:end_line])
+
+    def read_file_chunk(self, relative_path: str, *, start_line: int = 1, end_line: int = 200,
+                        max_bytes: int = 32768) -> dict[str, Any]:
+        if not 1 <= start_line <= end_line or max_bytes < 1:
+            raise OrchestratorError('Invalid line range or byte limit')
+        name = normalize_relative(relative_path)
+        content = self._text(name)
+        lines = content.splitlines()
+        stop = min(end_line, len(lines))
+        output = bytearray()
+        last = start_line - 1
+        clipped = False
+        for i in range(start_line, stop + 1):
+            row = f'{i}: {lines[i-1]}\n'.encode()
+            remaining = max_bytes - len(output)
+            output.extend(row[:remaining])
+            last = i
+            if remaining < len(row):
+                clipped = True
+                break
+        return dict(path=name, sha256=hashlib.sha256(content.encode()).hexdigest(), start_line=start_line,
+                    end_line=last, total_lines=len(lines), numbered_content=output.decode(errors='ignore'),
+                    truncated=clipped or start_line > 1 or last < len(lines))
+
+    def _discover(self, pattern: str = '**/*'):
+        for name in self.list_files(pattern):
+            try:
+                if self._path(name).stat().st_size <= _MAX_DISCOVERY_BYTES:
+                    yield name, self._text(name)
+            except (OSError, OrchestratorError):
+                continue
+
+    def search_files(self, query: str, *, glob_pattern: str = '**/*', regex: bool = False,
+                     case_sensitive: bool = False, context_lines: int = 1, max_results: int = 30) -> dict[str, Any]:
+        if not 0 < len(query) <= 512 or not 0 <= context_lines <= 5 or not 1 <= max_results <= 50:
+            raise OrchestratorError('Invalid search bounds')
+        if not any(c in glob_pattern for c in '*?['):
+            self._path(glob_pattern)
+        options = re2.Options()
+        options.case_sensitive = case_sensitive
+        options.literal = not regex
+        options.log_errors = False
+        try:
+            matcher = re2.compile(query, options=options)
+        except re2.error as exc:
+            raise OrchestratorError(f'Invalid search pattern: {exc}') from exc
+        matches = []
+        budget = 32 * 1024 * 1024
+        clipped = False
+        for name, content in self._discover(glob_pattern):
+            budget -= len(content.encode())
+            if budget < 0:
+                return dict(matches=matches, truncated=True)
+            lines = content.splitlines()
+            for i, line in enumerate(lines):
+                if not matcher.search(line):
+                    continue
+                if len(matches) == max_results:
+                    return dict(matches=matches, truncated=True)
+                context = lines[max(0, i-context_lines):i+context_lines+1]
+                clipped |= any(len(row) > 512 for row in context)
+                matches.append(dict(path=name, line_number=i+1, line=line[:512],
+                                    context=[row[:512] for row in context]))
+        return dict(matches=matches, truncated=clipped)
+
+    def build_repository_context(self, *, max_files: int = 200) -> RepositoryContext:
+        stacks = {'pyproject.toml': 'Python', 'requirements.txt': 'Python', 'package.json': 'Node.js',
+                  'Cargo.toml': 'Rust', 'go.mod': 'Go', 'pom.xml': 'Java', 'tsconfig.json': 'TypeScript'}
+        commands = {'Python': 'pytest', 'Node.js': 'npm test', 'Rust': 'cargo test', 'Go': 'go test ./...'}
+        files = [name for name, _ in self._discover()]
+        sample = files[:max_files]
+        names = {Path(name).name for name in sample}
+        stack = {v for k, v in stacks.items() if k in names}
+        if any(name.endswith('.py') for name in sample):
+            stack.add('Python')
+        tests = {commands[s] for s in stack if s in commands}
+        tests.update(d for d in ('tests/', 'test/') if any(name.startswith(d) for name in sample))
+        keys = set(stacks) | {'README.md', 'Makefile', 'Dockerfile', 'main.py', 'app.py', 'index.js', 'pytest.ini'}
+        return RepositoryContext(snapshot_hash=self.compute_snapshot(), total_files=len(files),
+            directory_summary=sorted({str(Path(name).parent) for name in sample}), detected_stack=sorted(stack),
+            key_files=[name for name in sample if Path(name).name in keys], test_entrypoints=sorted(tests),
+            truncated=len(files) > len(sample))
+
+    def _writable(self, relative_path: str, write_scope: list[str],
+                  shared_file_owners: dict[str, str] | None, instance_id: str | None) -> Path:
         name = normalize_relative(relative_path)
         path = self._path(name)
         if any(_path_key(part) in _IGNORED for part in name.split('/')):
@@ -139,6 +290,88 @@ class WorkspaceManager:
         existing = path.stat() if path.exists() else None
         if existing and (not stat.S_ISREG(existing.st_mode) or existing.st_nlink > 1):
             raise PolicyViolationError(f'Expected an unaliased regular file: {name!r}')
+        return path
+
+    @_locked
+    def delete_file(self, relative_path: str, *, expected_sha256: str | None = None,
+                    write_scope: list[str], shared_file_owners: dict[str, str] | None = None,
+                    instance_id: str | None = None) -> dict[str, Any]:
+        name = normalize_relative(relative_path)
+        path = self._writable(name, write_scope, shared_file_owners, instance_id)
+        if not path.is_file():
+            raise OrchestratorError(f'File not found: {name}')
+        digest = self._remember(path)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise OrchestratorError('Stale delete: expected_sha256 mismatch')
+        path.unlink()
+        return {'path': name, 'before_sha256': digest, 'deleted': True}
+
+    @_locked
+    def move_file(self, source_path: str, destination_path: str, *, expected_sha256: str | None = None,
+                  overwrite: bool = False, write_scope: list[str], shared_file_owners: dict[str, str] | None = None,
+                  instance_id: str | None = None) -> dict[str, Any]:
+        src_name, dst_name = normalize_relative(source_path), normalize_relative(destination_path)
+        if src_name == dst_name:
+            raise OrchestratorError('Source and destination must differ')
+        src = self._writable(src_name, write_scope, shared_file_owners, instance_id)
+        dst = self._writable(dst_name, write_scope, shared_file_owners, instance_id)
+        if not src.is_file():
+            raise OrchestratorError(f'File not found: {src_name}')
+        if dst.exists() and not overwrite:
+            raise OrchestratorError(f'Destination exists: {dst_name}')
+        digest = self._remember(src)
+        if expected_sha256 is not None and digest != expected_sha256:
+            raise OrchestratorError('Stale move: expected_sha256 mismatch')
+        if dst.exists():
+            self._remember(dst)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(src, self._path(dst_name))
+        return {'source_path': src_name, 'destination_path': dst_name, 'sha256': digest, 'moved': True}
+
+    @_locked
+    def edit_file(self, relative_path: str, edits: list[dict[str, str]], *, expected_sha256: str | None = None,
+                  write_scope: list[str], shared_file_owners: dict[str, str] | None = None,
+                  instance_id: str | None = None) -> dict[str, Any]:
+        name = normalize_relative(relative_path)
+        self._writable(name, write_scope, shared_file_owners, instance_id)
+        original = self._text(name)
+        before = hashlib.sha256(original.encode()).hexdigest()
+        if expected_sha256 is not None and before != expected_sha256:
+            raise OrchestratorError('Stale edit: expected_sha256 mismatch')
+        if not edits:
+            raise OrchestratorError('Expected at least one edit')
+        spans = []
+        for edit in edits:
+            target, replacement = edit.get('target'), edit.get('replacement')
+            if not target or not isinstance(target, str) or not isinstance(replacement, str):
+                raise OrchestratorError('Expected non-empty target and string replacement')
+            if '\r\n' in original and '\n' not in original.replace('\r\n', ''):
+                target = target.replace('\r\n', '\n').replace('\n', '\r\n')
+                replacement = replacement.replace('\r\n', '\n').replace('\n', '\r\n')
+            start = original.find(target)
+            if start < 0 or original.find(target, start+1) != -1:
+                raise OrchestratorError('Edit target must match exactly once')
+            spans.append((start, start+len(target), replacement))
+        result = original
+        limit = len(original)
+        for start, stop, replacement in sorted(spans, reverse=True):
+            if stop > limit:
+                raise OrchestratorError('Overlapping edit targets')
+            result = result[:start] + replacement + result[stop:]
+            limit = start
+        self.write_file(name, result, write_scope=write_scope, shared_file_owners=shared_file_owners,
+                        instance_id=instance_id)
+        return dict(path=name, before_sha256=before, after_sha256=hashlib.sha256(result.encode()).hexdigest(),
+                    edits_applied=len(spans))
+
+    @_locked
+    def write_file(self, relative_path: str, content: str, *, write_scope: list[str],
+                   shared_file_owners: dict[str, str] | None = None, instance_id: str | None = None) -> str:
+        name = normalize_relative(relative_path)
+        path = self._writable(name, write_scope, shared_file_owners, instance_id)
+        existing = path.stat() if path.exists() else None
+        if existing:
+            self._remember(path)
         path.parent.mkdir(parents=True, exist_ok=True)
         # Replace in place only after the full UTF-8 write has succeeded.
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as temp:
@@ -149,29 +382,121 @@ class WorkspaceManager:
             os.replace(temp.name, self._path(name))
         return name
 
+    def _blob(self, digest: str) -> Path:
+        if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+            raise OrchestratorError('Invalid pre-image hash')
+        path = self._root / '.pm-agent' / 'blobs' / digest
+        if any(_linked(p) for p in (path.parent.parent, path.parent, path)):
+            raise PolicyViolationError('Unsafe pre-image store')
+        if path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise PolicyViolationError('Unsafe pre-image file')
+        return path
+
+    def _remember(self, source: Path) -> str:
+        with source.open('rb') as file:
+            digest = hashlib.file_digest(file, 'sha256').hexdigest()
+        path = self._blob(digest)
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as temp:
+                with source.open('rb') as file:
+                    shutil.copyfileobj(file, temp)
+                temp.close()
+                os.replace(temp.name, path)
+        return digest
+
     def capture_file_hashes(self) -> dict[str, str]:
+        return self._hashes(remember=True)
+
+    @_locked
+    def _hashes(self, *, remember: bool = False) -> dict[str, str]:
         hashes = {}
-        for name in self.list_files():
+        for name in self._inventory():
             path = self._root / name
             if _linked(path):
                 target = os.fsencode(os.readlink(path))
                 hashes[name] = 'link:' + hashlib.sha256(target).hexdigest()
             else:
-                with self._path(name).open('rb') as file:
-                    hashes[name] = hashlib.file_digest(file, 'sha256').hexdigest()
+                path = self._path(name, audit=True)
+                if not remember or _sensitive(name) or path.stat().st_nlink > 1:
+                    with path.open('rb') as file:
+                        hashes[name] = hashlib.file_digest(file, 'sha256').hexdigest()
+                else:
+                    hashes[name] = self._remember(path)
         return hashes
 
     def compute_snapshot(self) -> str:
+        return self.snapshot_for(self._hashes())
+
+    @staticmethod
+    def snapshot_for(files: dict[str, str]) -> str:
         digest = hashlib.sha256()
-        for name, content_hash in self.capture_file_hashes().items():
+        for name, content_hash in sorted(files.items()):
             digest.update(name.encode('utf-8', errors='surrogateescape') + b'\0' + content_hash.encode('ascii') + b'\0')
         return digest.hexdigest()
 
     def diff_since_snapshot(self, base_files: dict[str, str]) -> list[str]:
         base = {normalize_relative(path): value for path, value in base_files.items()}
-        current = self.capture_file_hashes()
+        current = self._hashes()
         return sorted(name for name in base.keys() | current.keys() if base.get(name) != current.get(name))
 
+    def _image(self, digest: str | None) -> list[str]:
+        if digest is None:
+            return []
+        data = self._blob(digest).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise OrchestratorError('Corrupt pre-image')
+        return _decode(data).splitlines(keepends=True)
+
+    def _patch(self, name: str, before: str | None, after: str | None, limit: int) -> FilePatch:
+        patch = FilePatch(path=name, before_sha256=before, after_sha256=after,
+                          change_type='added' if not before else 'deleted' if not after else 'modified')
+        if before == after:
+            return patch
+        try:
+            self._path(name)
+            lines = difflib.unified_diff(self._image(before), self._image(after),
+                                         f'a/{name}' if before else '/dev/null',
+                                         f'b/{name}' if after else '/dev/null')
+            for line in lines:
+                if not line.endswith('\n'):
+                    line += '\n\\ No newline at end of file\n'
+                remaining = limit - len(patch.unified_diff)
+                patch.unified_diff += line[:remaining]
+                if len(line) > remaining:
+                    patch.truncated = True
+                    break
+        except (OSError, OrchestratorError):
+            patch.truncated = True
+        return patch
+
+    def build_changeset(self, base_files: dict[str, str], *, paths: list[str] | None = None,
+                        max_patch_chars: int = 12000, max_total_chars: int = 48000) -> ChangeSet:
+        current = self.capture_file_hashes()
+        changes = ChangeSet(base_snapshot=self.snapshot_for(base_files), result_snapshot=self.snapshot_for(current))
+        names = base_files.keys() | current.keys() if paths is None else {normalize_relative(p) for p in paths}
+        remaining = max_total_chars
+        for name in sorted(names):
+            if base_files.get(name) == current.get(name):
+                continue
+            if remaining <= 0:
+                changes.truncated = True
+                break
+            patch = self._patch(name, base_files.get(name), current.get(name), min(max_patch_chars, remaining))
+            remaining -= len(patch.unified_diff)
+            changes.patches.append(patch)
+            changes.truncated |= patch.truncated
+        return changes
+
+    def diff_file(self, relative_path: str, *, base_files: dict[str, str], max_chars: int = 16000) -> FilePatch:
+        name = normalize_relative(relative_path)
+        self._path(name)
+        current = self.capture_file_hashes()
+        if name not in current and name not in base_files:
+            raise OrchestratorError('File not in workspace or baseline')
+        return self._patch(name, base_files.get(name), current.get(name), max_chars)
+
+    @_locked
     def run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
                     timeout_seconds: int = 30, approvals: list[ApprovalDecision] | None = None,

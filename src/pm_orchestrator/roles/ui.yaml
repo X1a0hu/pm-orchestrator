@@ -30,9 +30,14 @@ requested_tools_by_phase:
   planning:
     - "list_files"
     - "read_file"
+    - "search_files"
+    - "diff_file"
   execution:
     - "list_files"
     - "read_file"
+    - "search_files"
+    - "diff_file"
+    - "edit_file"
     - "write_file"
     - "run_command"
 default_write_scope:
