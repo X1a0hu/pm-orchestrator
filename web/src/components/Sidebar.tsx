@@ -114,6 +114,11 @@ export function Sidebar({
   const teamRoster = useMemo(() => {
     const orderStatusByInstance = new Map<string, string>();
     if (detail) {
+      if (detail.workflow.mode !== "execute") {
+        return detail.workflow.consultants.map(roleId => ({
+          instanceId: roleId, roleId, label: roleLabel(roleId), status: detail.running ? "in_progress" : "idle"
+        }));
+      }
       for (const order of detail.view.work_orders) {
         orderStatusByInstance.set(order.instance_id, order.status);
       }
@@ -173,7 +178,7 @@ export function Sidebar({
 
 
   const pmNeedsAttention =
-    detail &&
+    detail?.workflow.mode === "execute" &&
     (detail.view.status === "clarifying" ||
       detail.view.status === "waiting_user" ||
       detail.view.status === "waiting_approval");
@@ -254,9 +259,7 @@ export function Sidebar({
         <div className="roster-group">
           <div className="roster-group-head">
             <span>主协调频道</span>
-            {detail ? (
-              <span className="mono-xs">步骤 {detail.current_step}/5</span>
-            ) : null}
+            {detail?.workflow.mode === "execute" && <span className="mono-xs">步骤 {detail.current_step}/5</span>}
           </div>
           <button
             type="button"
@@ -463,7 +466,7 @@ export function Sidebar({
           <span className="user-pill-label">{detail?.mode === "live" ? engineLabel(detail.harness_config) : providerCaption}</span>
         </div>
         {onLogout ? <button className="token-lock" onClick={onLogout}>锁定退出</button> : <span className="mono-xs">
-          {detail ? formatTime(detail.events[detail.events.length - 1]?.created_at ?? "").slice(0, 5) : "v0.2"}
+          {detail ? formatTime(detail.events[detail.events.length - 1]?.created_at ?? "").slice(0, 5) : "v0.3"}
         </span>}
       </div>
     </aside>

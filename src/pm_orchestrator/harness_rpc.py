@@ -1,4 +1,4 @@
-"""Isolated, one-turn stdio clients for Codex App Server and Antigravity ACP."""
+"""Isolated stdio clients. Only read-only discussions may reuse a native session."""
 
 from __future__ import annotations
 
@@ -8,9 +8,13 @@ import selectors
 import signal
 import subprocess
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from tempfile import TemporaryDirectory
+from threading import Lock, Timer
+from pathlib import Path
 
 from pm_orchestrator.interfaces import OrchestratorError
+from pm_orchestrator.cancellation import checkpoint
 
 
 class TransportUnavailable(Exception):
@@ -23,6 +27,8 @@ class _RPC:
         self.deadline = deadline
         self.remaining = limit
         self.serial = 0
+        self.session = None
+        self.images = []
         self.buffer = bytearray()
         self.io = selectors.DefaultSelector()
         self.io.register(process.stdout, selectors.EVENT_READ)
@@ -30,8 +36,10 @@ class _RPC:
 
     def _pump(self, pending=None):
         left = self.deadline - time.monotonic()
-        if left <= 0 or not (ready := self.io.select(left)):
+        checkpoint()
+        if left <= 0:
             raise TimeoutError
+        ready = self.io.select(min(left, .25))
         for key, _ in ready:
             if key.fileobj is self.process.stdin:
                 pending = pending[os.write(key.fd, pending[:4096]):]
@@ -99,10 +107,10 @@ class _RPC:
             self.send(id=msg["id"], error={"code": -32601, "message": "Unsupported client request"})
 
 
-_CLIENT = {"name": "pm_orchestrator", "version": "0.2.0"}
+_CLIENT = {"name": "pm_orchestrator", "version": "0.3.0"}
 
 
-def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
+def _start_codex(rpc, root, writable, model):
     rpc.call("initialize", {"clientInfo": _CLIENT, "capabilities": {}})
     rpc.send(method="initialized", params={})
     options = dict(cwd=str(root), ephemeral=True, approvalPolicy="never",
@@ -115,6 +123,11 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
     expected = "workspaceWrite" if writable else "readOnly"
     if thread["sandbox"]["type"] != expected or thread["approvalPolicy"] != "never":
         raise OrchestratorError("Codex App Server 未应用指定的沙箱或审批策略")
+    return thread_id
+
+
+def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
+    thread_id = rpc.session = rpc.session or _start_codex(rpc, root, writable, model)
     final = None
     completed = None
 
@@ -134,7 +147,8 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
 
     begin("app_server")
     turn = rpc.call("turn/start", {"threadId": thread_id, "outputSchema": schema,
-                    "input": [{"type": "text", "text": prompt, "text_elements": []}]}, event)["turn"]
+                    "input": [{"type": "text", "text": prompt, "text_elements": []},
+                              *[dict(type="image", url=f"data:{a.mime};base64,{a.data}") for a in rpc.images]]}, event)["turn"]
     while completed is None:
         rpc.dispatch(rpc.receive(), event)
     if completed["id"] != turn["id"] or completed["status"] != "completed" or not final:
@@ -142,7 +156,7 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
     return final
 
 
-def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
+def _start_acp(rpc, root, writable, model):
     init = rpc.call("initialize", dict(protocolVersion=1, clientCapabilities={}, clientInfo=_CLIENT))
     if init["protocolVersion"] != 1:
         raise TransportUnavailable("ACP version")
@@ -157,6 +171,11 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
         rpc.call("session/set_mode", dict(sessionId=sid, modeId=mode))
     if model:
         rpc.call("session/set_model", dict(sessionId=sid, modelId=model))
+    return sid
+
+
+def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
+    sid = rpc.session = rpc.session or _start_acp(rpc, root, writable, model)
     chunks = []
 
     def event(method, params):
@@ -172,16 +191,100 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
 
     text = prompt + "\nReturn only a JSON object matching this JSON Schema:\n" + json.dumps(schema, ensure_ascii=False)
     begin("acp")
-    result = rpc.call("session/prompt", dict(sessionId=sid, prompt=[dict(type="text", text=text)]), event)
+    inputs = [dict(type="text", text=text), *[dict(type="image", data=a.data, mimeType=a.mime) for a in rpc.images]]
+    result = rpc.call("session/prompt", dict(sessionId=sid, prompt=inputs), event)
     if result["stopReason"] != "end_turn" or not chunks:
         raise OrchestratorError("Antigravity ACP 未成功完成本次任务")
     return "".join(chunks)
 
 
-def run_primary(backend, binary, env, root, writable, model, prompt, schema, deadline, limit, activity):
+def _close(rpc):
+    rpc.io.close()
+    with rpc.process as process, suppress(ProcessLookupError):
+        os.killpg(process.pid, signal.SIGTERM)
+        with suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=.5)
+        os.killpg(process.pid, signal.SIGKILL)
+    if rpc.temp:
+        rpc.temp.cleanup()
+
+
+class DiscussionSessions:
+    """Lease an idle RPC exclusively; forget invalid, idle or overlong contexts."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.idle = {}
+
+    def take(self, key):
+        with self.lock:
+            entry = self.idle.pop(key, None)
+        if entry:
+            rpc, timer = entry
+            timer.cancel()
+            if rpc.process.poll() is None:
+                return rpc
+            _close(rpc)
+
+    def discard(self, key, expected):
+        with self.lock:
+            if self.idle.get(key, (None,))[0] != expected:
+                return
+            rpc, timer = self.idle.pop(key)
+        timer.cancel()
+        _close(rpc)
+
+    def put(self, key, rpc):
+        timer = Timer(300, self.discard, (key, rpc))
+        timer.daemon = True
+        with self.lock:
+            self.idle[key] = (rpc, timer)
+            timer.start()
+            oldest = next(iter(self.idle))
+            evict = self.idle[oldest][0] if len(self.idle) > 8 else None
+        if evict:
+            self.discard(oldest, evict)
+
+    def close(self, pid=None):
+        with self.lock:
+            entries = list(self.idle.items())
+        for key, (rpc, _) in entries:
+            if pid is None or key[0] == pid:
+                self.discard(key, rpc)
+
+
+@contextmanager
+def _connection(args, env, root, deadline, limit, lease):
+    rpc = lease[0].take(lease[1]) if lease else None
+    if not rpc:
+        temp = TemporaryDirectory(prefix="pm-dialog-") if lease else None
+        cwd = Path(temp.name) if temp else root
+        process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        rpc = _RPC(process, min(deadline, time.monotonic() + 15), limit)
+        rpc.temp, rpc.root, rpc.turns = temp, cwd, 0
+    rpc.remaining = limit
+    rpc.turns += 1
+    try:
+        yield rpc
+    except BaseException:
+        _close(rpc)
+        raise
+    else:
+        rpc.images = []
+        if lease and rpc.turns < 12 and not any(rpc.root.iterdir()):
+            lease[0].put(lease[1], rpc)
+        else:
+            _close(rpc)
+
+
+def run_primary(backend, binary, env, root, writable, model, prompt, schema, deadline, limit, activity,
+                *, lease=None, images=()):
     codex = backend == "codex"
     args = (["app-server", "--stdio", "-c", "agents.enabled=false"] if codex else
             ["acp", "--stdio", "--sandbox"])
+    if lease and codex:
+        args.extend(["-c", "features.shell_tool=false", "-c", "mcp_servers={}"])
     submitted = False
 
     def begin(transport):
@@ -192,21 +295,12 @@ def run_primary(backend, binary, env, root, writable, model, prompt, schema, dea
         activity("turn.started", "", transport)
 
     try:
-        with subprocess.Popen([binary, *args], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
-            rpc = _RPC(process, min(deadline, time.monotonic() + 15), limit)
-            try:
-                run = _codex if codex else _acp
-                output = run(rpc, root, writable, model, prompt, schema, begin, activity)
-                activity("turn.completed", "")
-                return output
-            finally:
-                rpc.io.close()
-                with suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGTERM)
-                    with suppress(subprocess.TimeoutExpired):
-                        process.wait(timeout=.5)
-                    os.killpg(process.pid, signal.SIGKILL)
+        with _connection([binary, *args], env, root, deadline, limit, lease) as rpc:
+            rpc.images = images
+            run = _codex if codex else _acp
+            output = run(rpc, rpc.root, writable, model, prompt, schema, begin, activity)
+            activity("turn.completed", "")
+            return output
     except (TransportUnavailable, EOFError, OSError, ValueError, TypeError, KeyError) as exc:
         if submitted:
             raise OrchestratorError(f"{backend} 主通道中断或超时，任务已发送，未自动重试") from exc

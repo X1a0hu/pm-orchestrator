@@ -16,7 +16,7 @@ from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConversationMessage, Deliverable, ExternalOperationRecord,
     ExternalOpStatus, ProjectDetailResponse, ProjectEvent, ProjectSnapshotView, ProjectSummary, Proposal,
     RequirementBrief, ReviewReport, SpecReview, SpecStatus, StrictModel, UnifiedSpec, VerificationEvidence,
-    BaselineRun, ProjectHarnessConfig, SessionAction, WorkOrder, utc_now_iso,
+    AgentMemory, BaselineRun, ProjectHarnessConfig, SessionAction, Workflow, WorkOrder, utc_now_iso,
 )
 
 
@@ -92,6 +92,13 @@ CREATE TABLE IF NOT EXISTS harness_defaults (
 );
 CREATE TABLE IF NOT EXISTS messages (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
+);
+CREATE TABLE IF NOT EXISTS workflows (
+    project_id TEXT PRIMARY KEY REFERENCES projects, data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_memory (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    actor TEXT AS (json_extract(data, '$.actor')), UNIQUE(project_id, actor)
 );
 """
 
@@ -298,7 +305,7 @@ class StateStore:
                 return
             if action == 'purge' and state == 'trashed':
                 # Older databases have non-cascading foreign keys. Remove decisions before requests.
-                for table in ('approval_decisions', 'approval_requests', 'external_operations', 'review_reports',
+                for table in ('workflows', 'agent_memory', 'approval_decisions', 'approval_requests', 'external_operations', 'review_reports',
                               'evidence', 'deliverables', 'work_orders', 'spec_reviews', 'specs', 'proposals',
                               'baseline_runs', 'brief_revisions', 'briefs', 'messages', 'events', 'project_meta', 'projects'):
                     db.execute(f'DELETE FROM {table} WHERE project_id=?', (project_id,))
@@ -315,6 +322,18 @@ class StateStore:
             db.execute('UPDATE project_meta SET session_state=?, updated_at=? WHERE project_id=?',
                        (target, utc_now_iso(), project_id))
 
+    def workflow(self, pid: str) -> Workflow:
+        return self._one(Workflow, 'SELECT data FROM workflows WHERE project_id=?', pid) or Workflow()
+
+    def save_workflow(self, pid: str, workflow: Workflow) -> None:
+        self._save('workflows', pid, workflow)
+
+    def memory(self, pid: str, actor: str) -> AgentMemory | None:
+        return self._one(AgentMemory, 'SELECT data FROM agent_memory WHERE project_id=? AND actor=?', pid, actor)
+
+    def save_memory(self, pid: str, memory: AgentMemory) -> None:
+        self._save('agent_memory', pid, memory)
+
     def list_projects(self, *, include_inactive: bool = False) -> list[ProjectSummary]:
         with self._transaction(read_only=True):
             summaries = []
@@ -325,6 +344,9 @@ class StateStore:
                 view, brief = self._view(pid), self.get_brief(pid)
                 roles = [a.role_id for a in brief.selected_members] if brief else []
                 roles.extend(o.role_id for o in view.work_orders)
+                workflow = self.workflow(pid)
+                if workflow.mode != 'execute' and view.status in {'chat', 'plan'}:
+                    roles = workflow.consultants
                 meta = self._meta(meta)
                 meta['workspace_path'] = meta.get('workspace_path') or ''
                 summaries.append(ProjectSummary(**meta, **view.model_dump(exclude={
@@ -339,7 +361,11 @@ class StateStore:
             view = self._view(project_id)
             brief, specs = self.get_brief(project_id), self.list_specs(project_id)
             meta = self.get_project_meta(project_id)
+            workflow = self.workflow(project_id)
+            if meta['mode'] == 'demo' or view.status in {'waiting_approval', 'reconciling_operation'}:
+                workflow.mode = 'execute'
             return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
+                workflow=workflow,
                 title=meta['title'], session_state=meta['session_state'],
                 harness_config=meta['harness_config'],
                 workspace_path=meta.get('workspace_path') or '',

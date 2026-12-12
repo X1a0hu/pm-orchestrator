@@ -9,6 +9,7 @@ from typing import Callable, Protocol, cast
 from uuid import uuid4
 
 from pm_orchestrator import models as m
+from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.interfaces import (
     AgentRunnerProtocol, ApprovalRequiredError, LLMClientProtocol, OrchestratorError,
     PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceManagerProtocol,
@@ -174,6 +175,10 @@ class PMOrchestrator:
         if self._check_members(brief, brief.selected_members):
             spec = self._negotiate(brief, brief.selected_members, prior=prior, feedback=feedback)
             if spec.status == m.SpecStatus.LOCKED:
+                checkpoint()
+                if getattr(self.workspace, "authorized_scope", None) is not None and (
+                        self.workspace.compute_snapshot() != self.get_status(brief.project_id).current_snapshot):
+                    raise OrchestratorError("工作区已变更，请重新规划")
                 if not self._run_baseline(spec):
                     return
                 self._create_orders(brief, spec, brief.selected_members)
@@ -312,8 +317,10 @@ class PMOrchestrator:
         spec.status = m.SpecStatus.BLOCKED
         spec.blocked_reason = "\n".join(issues)
         self.store.save_spec(spec)
-        self.store.update_project_status(pid, status="waiting_user", code_accepted=False)
-        self._message(pid, 'decision_needed', spec.blocked_reason, questions=spec.user_decisions_needed,
+        internal = getattr(self.workspace, "authorized_scope", None) is not None and not spec.user_decisions_needed
+        self.store.update_project_status(pid, status="blocked" if internal else "waiting_user", code_accepted=False)
+        self._message(pid, 'decision_needed', "团队未能完成方案评审，已暂停执行。" if internal else
+                      "\n".join(spec.user_decisions_needed) or spec.blocked_reason, questions=spec.user_decisions_needed,
                       blocked_reason=spec.blocked_reason)
         self._event(pid, "spec.blocked", version=spec.version, reasons=issues)
         return spec
@@ -492,9 +499,12 @@ class PMOrchestrator:
 
     def _execute(self, spec: m.UnifiedSpec, order: m.WorkOrder, *, approval: m.ApprovalDecision | None = None,
                  request: m.ApprovalRequest | None = None) -> m.Deliverable | None:
+        checkpoint()
         pid = spec.project_id
         order.base_snapshot = self.workspace.compute_snapshot()
         if self.get_status(pid).current_snapshot != order.base_snapshot:
+            if getattr(self.workspace, "authorized_scope", None) is not None:
+                raise OrchestratorError("工单开始前工作区已变更，请重新规划")
             self._snapshot(pid, order.base_snapshot)
         base_files = self.workspace.capture_file_hashes()
         order.status, order.blocked_reason = m.WorkOrderStatus.IN_PROGRESS, ""
@@ -686,6 +696,7 @@ class PMOrchestrator:
     def _advance(self, brief: m.RequirementBrief, spec: m.UnifiedSpec) -> None:
         pid = spec.project_id
         while True:
+            checkpoint()
             self.store.update_project_status(pid, status="execution")
             orders = self._dispatch_ready(spec)
             report = self._review(brief, spec, orders)

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, LogIn } from "lucide-react";
-import { harnessLogin } from "../api/client";
+import { checkEngine, harnessLogin } from "../api/client";
 import type { HarnessLogin, HarnessesResponse, HarnessStatus, UpdateCustomAPIPayload } from "../types/api";
 import { CloseIcon, RefreshIcon } from "./Icons";
 
@@ -10,7 +10,27 @@ export function Readiness({ status }: { status?: HarnessStatus }) {
   if (!status.authenticated) return <span className="chip chip--warn">
     {status.backend === "custom_api" ? "需配置" : "需登录"}
   </span>;
-  return <span className="chip chip--ok">{status.backend === "custom_api" ? "已配置" : "已就绪"}</span>;
+  return <span className="chip chip--ok">{status.backend === "custom_api" ? "已配置" : "已认证"}</span>;
+}
+
+function CapabilityCheck({status, engines}: {status: HarnessStatus; engines: HarnessesResponse}) {
+  const [message, setMessage] = useState("");
+  const [checking, setChecking] = useState(false);
+  const model = (engines.defaults?.default_backend === status.backend && engines.defaults.default_model) || status.default_model || "";
+  async function check() {
+    setChecking(true);
+    try {
+      const r = await checkEngine(status.backend, model);
+      const label = (v: boolean|null) => v === null ? "未验证" : v ? "正常" : "未通过";
+      setMessage([model, r.transport, "连接 " + label(r.connected), "原生读取 " + label(r.read),
+        "写入 " + label(r.write), "命令 " + label(r.command), "沙箱 " + label(r.sandbox)].filter(Boolean).join(" · "));
+    } catch (err) { setMessage(String(err)); }
+    finally { setChecking(false); }
+  }
+  return <div className="field-helper">
+    <button type="button" className="btn" disabled={checking} onClick={check} title="调用所选模型，在临时目录实测">
+      {checking ? "检测中…" : "实测能力"}</button> {message}
+  </div>;
 }
 
 interface Props {
@@ -54,6 +74,7 @@ export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh,
               !h.available && h.backend === "codex" ? "npm install -g @openai/codex，然后执行 codex login" : h.detail]
               .filter(Boolean).join(" · ")}
           </span>
+          {h.authenticated && <CapabilityCheck status={h} engines={engines}/>}
         </div>)}
     </section>
     {engines && <APIForm data={engines} {...{onSave, saving, setSaving, probing}} />}

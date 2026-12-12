@@ -15,6 +15,7 @@ import {
   getRoles,
   listProjects,
   submitAnswer,
+  sendDialog,
   submitIterate,
   subscribeProjectEvents,
 } from "./api/client";
@@ -139,9 +140,13 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
 
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(
-    () => window.innerWidth >= 1220
-  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 1219px)");
+    const close = () => { if (narrow.matches) setDrawerOpen(false); };
+    narrow.addEventListener("change", close);
+    return () => narrow.removeEventListener("change", close);
+  }, []);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [bootLoading, setBootLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState("");
@@ -502,6 +507,13 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
             onRefresh={() => void refreshAll()}
             onSelectBot={(id) => setActiveBotId(id)}
             onQuickCreate={handleCreateProject}
+            onDialog={async action => {
+              if (!selectedProjectId) return;
+              const version = generation.current;
+              const next = await sendDialog(selectedProjectId, action);
+              if (version === generation.current) setDetail(next);
+              void reloadProjects();
+            }}
             onAnswer={handleAnswer}
             onIterate={handleIterate}
             onDecideApproval={handleDecideApproval}

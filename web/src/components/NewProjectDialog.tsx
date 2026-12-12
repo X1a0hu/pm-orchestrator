@@ -37,6 +37,7 @@ export function NewProjectDialog({
   const [scenario, setScenario] = useState<string>("full_team");
   const [userRequest, setUserRequest] = useState("");
   const [interactive, setInteractive] = useState(true);
+  const [workflow, setWorkflow] = useState<"chat" | "plan">("chat");
   const [backend, setBackend] = useState<HarnessBackend>("custom_api");
   const [model, setModel] = useState("");
   const [bindings, setBindings] = useState<ProjectHarnessConfig["role_bindings"]>({});
@@ -131,6 +132,7 @@ export function NewProjectDialog({
       await onCreate({
         mode,
         ...(mode === "live" && {
+          workflow,
           harness_config: {default_backend: backend, default_model: model.trim() || null, role_bindings: bindings},
           workspace_path: path, create_workspace_if_missing: create, change_intent: intent,
         }),
@@ -166,7 +168,7 @@ export function NewProjectDialog({
       }}
     >
       <div className="dialog-head">
-        <h2 className="ask-card-title">新建协作任务</h2>
+        <h2 className="ask-card-title">新建会话</h2>
         <button
           type="button"
           className="icon-btn"
@@ -202,13 +204,13 @@ export function NewProjectDialog({
                   setError("");
                 }}
               >
-                真实执行
+                真实引擎
               </button>
             </div>
             <span className="field-helper">
               {mode === "demo"
                 ? "在隔离目录与真实 SQLite 中体验完整 5 步协作、问答卡片与审批门控。"
-                : "在目标工作区执行任务并写入变更。"}
+                : "只读 · 执行前需确认计划与写入范围"}
             </span>
           </div>
 
@@ -322,14 +324,17 @@ export function NewProjectDialog({
             </span>
           </div>
 
-          <label className="checkbox-row">
+          {mode === "demo" ? <label className="checkbox-row">
             <input
               type="checkbox"
               checked={interactive}
               onChange={(event) => setInteractive(event.target.checked)}
             />
-            <span>启用澄清提问暂停（在问答流中弹出选项卡片等待你的回复）</span>
-          </label>
+            <span>启用澄清提问</span>
+          </label> : <div className="dialog-modes">
+            <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>对话</button>
+            <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>规划</button>
+          </div>}
         </div>
 
         <div className="dialog-foot">
@@ -341,7 +346,7 @@ export function NewProjectDialog({
             className="btn btn--primary"
             disabled={submitting}
           >
-            {submitting ? "正在启动…" : "启动任务"}
+            {submitting ? "正在创建…" : mode === "demo" ? "启动演示" : "发送"}
           </button>
         </div>
       </form>

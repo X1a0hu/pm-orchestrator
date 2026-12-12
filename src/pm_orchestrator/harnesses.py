@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import re
+import secrets
 import selectors
 import shutil
 import signal
@@ -26,6 +27,7 @@ import httpx
 from pydantic import Field, ValidationError
 
 from pm_orchestrator import models as m
+from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.agent_runner import AgentRunner, _ExecutionReport, _json, _messages, _phase_for
 from pm_orchestrator.harness_rpc import TransportUnavailable, run_primary
 from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ToolCallRequest
@@ -278,6 +280,27 @@ def list_harness_models(backend: HarnessBackend, config: OpenAIConfig | None = N
                               and m.isprintable() and not m.startswith("-")))[:500]
 
 
+def codex_sandbox() -> bool | None:
+    binary = _binary("codex")
+    if not binary or not sys.platform.startswith("linux"):
+        return None
+    # Newer CLIs select the host platform; "linux" would become the command to run.
+    ok, help_text = _probe("codex", binary, "sandbox", "--help")
+    if not ok:
+        return False
+    platform_args = ["linux"] if re.search(r"(?m)^\s*linux(?:\s|$)", help_text) else []
+    with TemporaryDirectory(prefix="pm-check-") as folder:
+        nonce = secrets.token_hex(16)
+        (Path(folder) / "input").write_text(nonce)
+        try:
+            result = subprocess.run([binary, "sandbox", *platform_args, "-c", 'sandbox_mode="workspace-write"',
+                "--", "/bin/sh", "-c", "cat input > output"], cwd=folder, env=_env("codex"),
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=6)
+            return result.returncode == 0 and (Path(folder) / "output").read_text() == nonce
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+
+
 def probe_codex() -> HarnessStatus:
     path = _binary("codex")
     status = HarnessStatus(backend="codex", display_name="Codex", available=bool(path), authenticated=False,
@@ -492,7 +515,8 @@ def _stream(args, root, backend, prompt, timeout_seconds, on_line):
                 left = deadline - time.monotonic()
                 if left <= 0:
                     raise OrchestratorError(f"{backend} timeout")
-                for key, _ in io.select(left):
+                checkpoint()
+                for key, _ in io.select(min(left, .25)):
                     pipe = key.fileobj
                     if pipe is proc.stdin:
                         try:
@@ -540,7 +564,6 @@ class _ExternalRunner(AgentRunner):
         self.actor = actor_name
 
     def _explore_readonly(self, *args, **kwargs):
-        # The CLI explores its own staged copy during complete_json.
         return []
 
     def complete_json(self, messages, schema, **kwargs):
@@ -553,7 +576,8 @@ class _ExternalRunner(AgentRunner):
                 raise PolicyViolationError("Read-only call deleted files")
             return result
 
-    def _invoke(self, root, messages, schema, writable):
+    def _invoke(self, root, messages, schema, writable, *, lease=None, images=()):
+        checkpoint()
         result = None
         steps = 0
         transport = ""
@@ -601,7 +625,7 @@ class _ExternalRunner(AgentRunner):
         if binary:
             try:
                 raw = run_primary(self.backend, binary, _env(self.backend), root, writable, self.model,
-                                  prompt, strict, deadline, _OUTPUT_LIMIT, activity)
+                                  prompt, strict, deadline, _OUTPUT_LIMIT, activity, lease=lease, images=images)
             except TransportUnavailable:
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
@@ -612,6 +636,8 @@ class _ExternalRunner(AgentRunner):
                     raise OrchestratorError(f"{transport}: 无法读取有效的 {schema.__name__} 输出") from exc
         elif self.backend == HarnessBackend.ANTIGRAVITY:
             transport = "sdk"
+        if images:
+            raise OrchestratorError("备用通道不支持图片，请恢复主通道或移除图片")
         with TemporaryDirectory(prefix="pm-output-") as directory:
             schema_file, output = Path(directory) / "schema.json", Path(directory) / "last.json"
             schema_file.write_text(_json(strict))
@@ -743,6 +769,8 @@ class _ModelOverride:
 
 
 class RoutingAgentRunner:
+    sessions = None
+
     def __init__(self, policy, workspace, harness_config: m.ProjectHarnessConfig, *, llm=None, config_root=None,
                  settings_file=None, pm_role=None, release_executor=None, event_sink=None, timeout_seconds=300):
         self.policy, self.workspace, self.harness_config = policy, workspace, harness_config
@@ -759,6 +787,7 @@ class RoutingAgentRunner:
             self._owns_llm = False
 
     def _runner(self, project_id, member=None):
+        checkpoint()
         actor = member.instance_id if member else "pm"
         binding = self.harness_config.resolve(member.role_id if member else "pm", actor)
         if binding.backend == HarnessBackend.CUSTOM_API:
@@ -775,6 +804,19 @@ class RoutingAgentRunner:
 
         return cls(self.policy, self.workspace, actor_name=actor, model=binding.model, event_sink=emit,
                    timeout_seconds=self.timeout_seconds, **self.options)
+
+    def discussion(self, pid, role_id, actor, messages, schema, images, session_id):
+        member = None if actor == "pm" else m.RoleAssignment(instance_id=actor, role_id=role_id, rationale="只读咨询")
+        runner = self._runner(pid, member)
+        if isinstance(runner, _ExternalRunner):
+            key = (pid, actor, session_id, runner.backend, runner.model)
+            lease = (self.sessions, key) if self.sessions else None
+            with TemporaryDirectory(prefix="pm-readonly-") as root:
+                return runner._invoke(Path(root), messages, schema, False, lease=lease, images=images)
+        if images:
+            messages[-1]["content"] = [{"type": "text", "text": messages[-1]["content"]},
+                *[dict(type="image_url", image_url={"url": f"data:{a.mime};base64,{a.data}"}) for a in images]]
+        return runner.llm.complete_json(messages, schema)
 
     def run_pm_intake(self, **kwargs):
         return self._runner(kwargs["project_id"]).run_pm_intake(**kwargs)
@@ -796,3 +838,36 @@ class RoutingAgentRunner:
 
     def run_pm_incremental_analysis(self, **kwargs):
         return self._runner(kwargs["brief"].project_id).run_pm_incremental_analysis(**kwargs)
+
+
+class _ProbeResult(m.StrictModel):
+    answer: str
+
+
+def check_engine(backend, model, policy):
+    """Never pass a project, its settings or file names to a capability probe."""
+    cls = CodexHarnessRunner if backend == "codex" else AntigravityHarnessRunner
+    result = {"model": model, "connected": False, "read": False, "write": False, "command": False}
+
+    def activity(kind, actor, payload):
+        if payload.get("transport"):
+            result["transport"] = payload["transport"]
+
+    with TemporaryDirectory(prefix="pm-probe-") as folder:
+        root = Path(folder)
+        nonce = secrets.token_hex(12)
+        (root / "input.txt").write_text(nonce)
+        runner = cls(policy, WorkspaceManager(root), model=model, timeout_seconds=45, event_sink=activity)
+        sandbox = codex_sandbox() if backend == "codex" else None
+        instruction = ("不要调用工具，直接返回 answer=ok" if sandbox is False else
+                       "只在当前临时目录运行命令 cat input.txt > output.txt，并把读取的值原样返回在 answer。")
+        try:
+            response = runner._invoke(root, [{"content": instruction}], _ProbeResult, sandbox is not False)
+            result["connected"] = True
+            result["read"] = response.answer.strip() == nonce
+            result["write"] = runner.workspace.read_file("output.txt").strip() == nonce
+            result["command"] = result["write"] and result["read"]
+        except (OSError, OrchestratorError):
+            pass
+        result["sandbox"] = sandbox if backend == "codex" else None
+        return result

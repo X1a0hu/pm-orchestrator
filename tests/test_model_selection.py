@@ -94,7 +94,7 @@ def test_saved_model_defaults_and_session_isolation(fakes, monkeypatch):
     config = m.ProjectHarnessConfig(default_backend="codex", default_model="primary",
         role_bindings={"ui": {"backend": "antigravity", "model": "designer"}})
     workspace = str(fakes)
-    monkeypatch.setattr(PMOrchestrator, "start_project", lambda *args, **kwargs: None)
+    monkeypatch.setattr("pm_orchestrator.conversation.discuss", lambda *args, **kwargs: None)
     headers = {"Authorization": "Bearer secret"}
     with TestClient(create_app(fakes), headers=headers) as client:
         client.post("/api/harnesses/defaults", json={"workspace": workspace, "config": config.model_dump()}).raise_for_status()

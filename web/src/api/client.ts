@@ -150,6 +150,21 @@ export async function getProject(projectId: string): Promise<ProjectDetailRespon
   );
 }
 
+export function sendDialog(projectId: string, action: import("../types/api").DialogAction) {
+  const route = "plan" in action ? "execute" : "turn";
+  return requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
+    {method: "POST", body: JSON.stringify(action)});
+}
+
+export function checkEngine(backend: string, model: string) {
+  return requestJson<{connected:boolean; read:boolean; write:boolean; command:boolean; sandbox:boolean|null; transport?:string}>(
+    `/api/harnesses/${backend}/check?model=${encodeURIComponent(model)}`, {method:"POST"});
+}
+
+export function stopProject(projectId: string) {
+  return requestJson<{stopping: boolean}>(`/api/projects/${encodeURIComponent(projectId)}/stop`, {method: "POST"});
+}
+
 export async function submitAnswer(
   projectId: string,
   answer: string,

@@ -21,6 +21,15 @@ from pathlib import Path
 
 args = sys.argv
 codex = Path(args[0]).name == "codex"
+if args[1] == "sandbox":
+    legacy = Path(__file__).with_name("legacy-cli").exists()
+    if args[2:] == ["--help"]:
+        print("Commands:\n  linux   Run on Linux" if legacy else "Usage: codex sandbox [OPTIONS] [COMMAND]...")
+        sys.exit()
+    assert args[2:] == (["linux"] if legacy else []) + [
+        "-c", 'sandbox_mode="workspace-write"', "--", "/bin/sh", "-c", "cat input > output"]
+    Path("output").write_text(Path("input").read_text())
+    sys.exit()
 if args[1] in ("app-server", "acp"):
     sys.exit(2)  # Legacy CLI fixture exercises the fallback path.
 if "--version" in args:
@@ -34,7 +43,7 @@ if "usage" in args:
     sys.exit()
 assert not any(key in os.environ for key in ("PROD_TEST", "PM_AUTH_TOKEN", "OPENAI_API_KEY", "AWS_SECRET"))
 assert not Path(".env").exists() and not Path(".pm-agent").exists()
-assert Path.cwd().name.startswith("pm-stage-")
+assert Path.cwd().name.startswith(("pm-stage-", "pm-readonly-"))
 if not codex and "--input-format" in args:
     assert "-p" not in args and args[args.index("--input-format")+1] == "stream-json"
     line = sys.stdin.read()
@@ -55,7 +64,9 @@ else:
         tool_name="write_to_file", detail="never-publish-secret"))), flush=True)
 with Path(__file__).with_name("log").open("a") as log:
     print(kind, data.get("work_order", {}).get("instance_id", ""), file=log)
-if kind == "RequirementBrief":
+if kind == "Reply":
+    out = dict(reply="ready", plan="build", write_scope=["backend","frontend","qa","ui","devops"])
+elif kind == "RequirementBrief":
     members = []
     for who in ("backend", "frontend", "ui", "qa", "devops"):
         role = "implementer" if who in ("backend", "frontend") else who
@@ -125,6 +136,14 @@ def fakes(tmp_path, monkeypatch):
     root.mkdir()
     (root / ".env").write_text("EXAMPLE=private")
     return root
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux-only sandbox probe")
+@pytest.mark.parametrize("legacy", [False, True])
+def test_codex_sandbox_cli_syntax(fakes, legacy):
+    if legacy:
+        (fakes.parent / "legacy-cli").touch()
+    assert h.codex_sandbox() is True
 
 
 def test_agy_large_prompt(fakes):

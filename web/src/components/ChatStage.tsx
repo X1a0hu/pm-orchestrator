@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Paperclip, Square, X } from "lucide-react";
+import { stopProject } from "../api/client";
 import type {
+  Attachment, DialogAction, DialogMode, Turn,
   ApprovalRequest,
   ConfigResponse,
   CreateProjectPayload,
@@ -55,6 +58,7 @@ interface ChatStageProps {
   onRefresh: () => void;
   onSelectBot: (instanceId: string) => void;
   onQuickCreate: (payload: CreateProjectPayload) => Promise<void>;
+  onDialog: (action: DialogAction) => Promise<void>;
   onAnswer: (answer: string) => Promise<void>;
   onIterate: (feedback: string) => Promise<void>;
   onDecideApproval: (
@@ -63,191 +67,51 @@ interface ChatStageProps {
   ) => Promise<void>;
 }
 
-interface QuickChoice {
-  key: string;
-  label: string;
-  description: string;
-  value: string;
-}
-
-function buildQuickChoices(detail: ProjectDetailResponse): QuickChoice[] {
-  const status = detail.view.status;
-  if (status === "clarifying" && detail.demo_scenario === "full_team") {
-    return [
-      {
-        key: "A",
-        label: "普通成员允许只读查看，并同步更新文档与 CHANGELOG",
-        description: "在接口契约中开放 member/read (200)，同时指定 docs 唯一维护 CHANGELOG.md",
-        value: "普通成员允许只读查看权限矩阵，并同步更新接口文档与 CHANGELOG。",
-      },
-      {
-        key: "B",
-        label: "仅管理员可访问，同步更新接口文档与 CHANGELOG",
-        description: "最小权限原则：普通成员读取与写入均返回 403，同步交付文档更新",
-        value: "仅管理员可访问权限矩阵，同步更新接口文档与 CHANGELOG。",
-      },
-      {
-        key: "C",
-        label: "仅管理员可访问，本次暂不更新 CHANGELOG",
-        description: "收紧接口访问范围，保持最小文档改动范围",
-        value: "仅管理员可访问权限矩阵，不需要更新 CHANGELOG。",
-      },
-    ];
-  }
-  if (status === "clarifying") {
-    return [
-      {
-        key: "A",
-        label: "按最小权限与保守默认值推进，保留完整测试验证",
-        description: "由主 Agent 固化默认边界并立即进入方案协商",
-        value: "按最小权限与保守默认值推进，并确保完整覆盖异常场景验证。",
-      },
-      {
-        key: "B",
-        label: "优先保证向后兼容，同步更新相关使用说明",
-        description: "不破坏既有接口约定，补充文档与回归用例",
-        value: "优先保证向后兼容，并同步更新对应使用说明与回归测试。",
-      },
-    ];
-  }
-  return [
-    {
-      key: "A",
-      label: "采用更严格的错误处理与显式状态码约定",
-      description: "锁定接口正常与异常样例并要求成员按新版重新签核",
-      value: "采用显式状态码与严格异常边界约定，按此修订规格并重新签核。",
-    },
-    {
-      key: "B",
-      label: "优先保证前端交互平滑，空数据返回 200 空集合",
-      description: "将 4xx 保留给非法输入与越权场景",
-      value: "空数据统一返回 200 空集合，将 4xx 保留给非法参数与越权场景。",
-    },
-  ];
-}
-
-function InlineAskCard({
-  detail,
-  disabled,
-  onSubmitAnswer,
-}: {
-  detail: ProjectDetailResponse;
-  disabled: boolean;
-  onSubmitAnswer: (answer: string) => Promise<void>;
-}) {
-  const [customText, setCustomText] = useState("");
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState("");
-
-  const isClarifying = detail.view.status === "clarifying";
-  const questions = detail.awaiting_input?.questions ?? [];
-  const blockedReason = detail.awaiting_input?.blocked_reason ?? "";
-  const choices = buildQuickChoices(detail);
-
-  async function send(value: string) {
-    if (!value.trim() || sending || disabled) return;
-    setError("");
-    setSending(true);
-    try {
-      await onSubmitAnswer(value.trim());
-      setCustomText("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "提交失败，请重试");
-    } finally {
-      setSending(false);
+function TurnActivity({ detail }: { detail: ProjectDetailResponse }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    if (!detail.running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [detail.running]);
+  let start = detail.events.length - 1;
+  while (start >= 0 && !["conversation.started", "plan.confirmed", "project.started"].includes(detail.events[start].event_type)) start--;
+  if (start < 0) return detail.running ? <div className="turn-progress">正在连接…</div> : null;
+  const events = detail.events.slice(start);
+  const end = detail.running ? now : Date.parse(events[events.length - 1].created_at);
+  const elapsed = Math.max(0, Math.round((end - Date.parse(events[0].created_at)) / 1000));
+  const lines = events.map(e => {
+    switch (e.event_type) {
+      case "conversation.started": return "PM 收到消息";
+      case "conversation.indexed": return "已查看项目目录 · " + e.payload.count + " 个文件";
+      case "conversation.read": return "已读取 " + e.payload.path;
+      case "consult.started": return "正在咨询" + roleLabel(e.actor);
+      case "consult.completed": return roleLabel(e.actor) + "已回复";
+      case "consult.failed": return roleLabel(e.actor) + "暂时不可用";
+      case "conversation.synthesizing": return "正在汇总建议";
+      case "harness.activity": return activityLabel(e);
+      case "team.selected": return "已组建团队";
+      case "project.stopped": return "已停止";
+      case "project.error": return "本轮未完成";
+      case "work.created": return "已分派工单 · " + e.actor;
+      default: return "";
     }
-  }
+  }).filter(Boolean);
+  if (!lines.length) return null;
+  return <details className="turn-progress">
+    <summary>{detail.running ? lines[lines.length - 1] : "本轮活动"} · {elapsed}s</summary>
+    {lines.map((line, i) => <div key={i}>{line}</div>)}
+  </details>;
+}
 
-  return (
-    <div className="ask-card" role="group" aria-label="PM 等待你的答复">
-      <div className="ask-card-kicker">
-        <span className="ask-card-kicker-left">
-          <BotAvatar roleId="pm" size={18} mood="waiting" />
-          <span>
-            {isClarifying ? "PM 请求需求澄清" : "方案协商未收敛，需要你拍板"}
-          </span>
-        </span>
-        <span className="chip chip--warn">等待输入</span>
-      </div>
-
-      <div>
-        <h3 className="ask-card-title">
-          {isClarifying
-            ? "动工前先确认以下关键边界："
-            : "请对下列冲突给出最终产品决策："}
-        </h3>
-        {blockedReason ? (
-          <p className="ask-card-subtitle">{blockedReason}</p>
-        ) : (
-          <p className="ask-card-subtitle">
-            直接点选下方建议方案，或在卡片底部输入你自己的答复。
-          </p>
-        )}
-      </div>
-
-      {questions.length > 0 ? (
-        <ol className="ask-question-items">
-          {questions.map((q, idx) => (
-            <li key={idx}>{q}</li>
-          ))}
-        </ol>
-      ) : null}
-
-      <div className="ask-choices" role="group" aria-label="快速答复选项">
-        {choices.map((choice) => (
-          <button
-            key={choice.key}
-            type="button"
-            className="ask-choice-btn"
-            disabled={disabled || sending}
-            onClick={() => void send(choice.value)}
-          >
-            <span className="choice-keycap">{choice.key}</span>
-            <span className="ask-choice-copy">
-              <span>{choice.label}</span>
-              <span className="ask-choice-desc">{choice.description}</span>
-            </span>
-          </button>
-        ))}
-      </div>
-
-      <form
-        className="ask-inline-form"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void send(customText);
-        }}
-      >
-        <label htmlFor="ask-card-custom-input" className="visually-hidden">
-          输入你自己的回答
-        </label>
-        <input
-          id="ask-card-custom-input"
-          type="text"
-          className="ask-inline-input"
-          placeholder="输入你自己的回答…"
-          value={customText}
-          onChange={(event) => {
-            setCustomText(event.target.value);
-            if (error) setError("");
-          }}
-          disabled={disabled || sending}
-        />
-        <button
-          type="submit"
-          className="send-circle-btn"
-          aria-label="提交回答"
-          disabled={disabled || sending || !customText.trim()}
-        >
-          <ArrowUpIcon size={15} />
-        </button>
-      </form>
-
-      {error ? (
-        <span className="field-helper field-helper--error">{error}</span>
-      ) : null}
-    </div>
-  );
+async function attachment(file: File): Promise<Attachment> {
+  const image = ["image/jpeg", "image/png", "image/webp"].includes(file.type);
+  if (file.size > (image ? 2097152 : 32768)) throw Error("图片上限 2 MB，文本文件上限 32 KB");
+  const data = new Uint8Array(await file.arrayBuffer());
+  if (!image) new TextDecoder("utf-8", {fatal: true}).decode(data);
+  let content = "";
+  for (let i = 0; i < data.length; i += 8192) content += String.fromCharCode(...data.subarray(i, i+8192));
+  return {name: file.name, mime: image ? file.type : "text/plain", data: btoa(content)};
 }
 
 function InlineApprovalCard({
@@ -463,6 +327,7 @@ export function ChatStage({
   onRefresh,
   onSelectBot,
   onQuickCreate,
+  onDialog,
   onAnswer,
   onIterate,
   onDecideApproval,
@@ -502,38 +367,57 @@ export function ChatStage({
   const status = detail?.view.status ?? "empty";
   const canAnswer = status === "clarifying" || status === "waiting_user";
   const canIterate = status === "completed";
-  const canStartNewFromComposer = !detail;
+  const live = detail?.mode !== "demo";
+  const [selectedMode, setSelectedMode] = useState<DialogMode | null>(null);
+  const mode = selectedMode ?? (detail?.workflow.mode === "plan" ? "plan" : "chat");
+  const executing = detail?.workflow.mode === "execute";
+  const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
+  const [confirming, setConfirming] = useState("");
+  const [files, setFiles] = useState<Attachment[]>([]);
+  const [queue, setQueue] = useState<Turn[]>([]);
+  const [stopping, setStopping] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const composerEnabled = !busy && !submitting && isPmChannel &&
+    (!detail ? !!engines : live ? !["waiting_approval","reconciling_operation"].includes(status)
+      : !detail.running && (canAnswer || canIterate));
 
-  const composerEnabled =
-    !busy &&
-    !submitting &&
-    ((canStartNewFromComposer && !!engines) ||
-      (isPmChannel && !detail?.running && (canAnswer || canIterate)));
+  useEffect(() => {
+    if (detail?.running) return;
+    setStopping(false);
+    if (!detail || !composerEnabled || !queue.length || composerError) return;
+    const next = queue[0];
+    setSubmitting(true);
+    void onDialog(next).then(() => setQueue(items => items.slice(1)))
+      .catch(err => setComposerError(err.message)).finally(() => setSubmitting(false));
+  }, [detail?.running, composerEnabled, queue, composerError]);
+
+  async function stop() {
+    if (!detail) return;
+    setStopping(true);
+    setQueue([]);
+    try { await stopProject(detail.view.project_id); }
+    catch (err) { setComposerError(String(err)); setStopping(false); }
+  }
+
+  async function confirmPlan() {
+    if (!plan || detail?.running || confirming !== plan.token) return;
+    setSubmitting(true);
+    setComposerError("");
+    try { await onDialog({plan}); setSelectedMode("chat"); }
+    catch (err) { setComposerError(String(err)); }
+    finally { setSubmitting(false); setConfirming(""); }
+  }
 
   const defaults = defaultHarness(engines);
   const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
 
-  const composerPlaceholder = !detail
-    ? canStartLive
-      ? "输入你的简短需求，直接启动多角色 AI 研发团队…"
-      : "输入需求体验全角色离线演练，或点上方“+ 任务”选择演示场景…"
-    : !isPmChannel
-    ? `当前正在查看 ${memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)} 的执行记录，切回 PM 主控室可继续对话…`
-    : status === "clarifying"
-    ? "回复 PM 的澄清问题，或直接点选上方卡片选项…"
-    : status === "waiting_user"
-    ? "输入你对冲突方案的最终拍板决定…"
-    : status === "completed"
-    ? "继续给 PM 发消息，发起下一轮增量改进…"
-    : status === "waiting_approval"
-    ? "请先在上方审批卡片中批准或拒绝高危操作…"
-    : detail.running
-    ? "团队正在执行当前阶段，稍候即可交互…"
-    : `当前状态：${statusLabel(status)}`;
+  const composerPlaceholder = !isPmChannel ? "回到 PM 继续对话" :
+    status === "waiting_approval" ? "等待审批" : detail?.running ? "补充消息，排队发送…" :
+    live ? (mode === "plan" ? "描述目标或调整计划…" : "和 PM 聊聊你的想法…") : "回复 PM…";
 
   async function handleComposerSubmit(event: React.FormEvent) {
     event.preventDefault();
-    const text = composerText.trim();
+    const text = composerText.trim() || (files.length ? "请查看附件" : "");
     if (!text || !composerEnabled) return;
     setComposerError("");
     setSubmitting(true);
@@ -542,6 +426,7 @@ export function ChatStage({
         if (canStartLive) {
           await onQuickCreate({
             mode: "live",
+            workflow: mode, attachments: files,
             harness_config: defaults,
             workspace_path: config?.workspace,
             user_request: text,
@@ -557,12 +442,18 @@ export function ChatStage({
             sync: false,
           });
         }
+      } else if (live) {
+        const turn = {text, mode, attachments: files};
+        if (detail.running) setQueue(items => [...items, turn]);
+        else await onDialog(turn);
       } else if (canAnswer) {
         await onAnswer(text);
       } else if (canIterate) {
         await onIterate(text);
       }
       setComposerText("");
+      setFiles([]);
+      setConfirming("");
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : "发送失败，请重试");
     } finally {
@@ -629,7 +520,7 @@ export function ChatStage({
             <span className="stage-subtitle">
               {isPmChannel
                 ? detail
-                  ? `${statusLabel(detail.view.status)} · ${detail.view.project_id}`
+                  ? executing ? statusLabel(status) : mode === "chat" ? "对话" : "规划"
                   : "像发消息一样指挥 PM 与多角色研发团队协同交付"
                 : roleLabel(activeMember?.roleId ?? activeBotId)}
             </span>
@@ -691,7 +582,7 @@ export function ChatStage({
       </header>
 
       {/* Compact 5-step progress rail + separated Code/Prod accounting */}
-      {detail ? (
+      {detail && executing ? (
         <div className="step-rail" aria-label="五步研发进度与双账本状态">
           <ol className="step-rail-steps">
             {STEP_LABELS.map((item) => {
@@ -756,9 +647,6 @@ export function ChatStage({
         <div className="welcome-stage">
           <BotAvatar roleId="pm" size={62} mood="idle" />
           <h1 className="welcome-title">你好，我是 PM 主协调官</h1>
-          <p className="welcome-desc">
-            告诉我你想做什么，我会按交付物与风险精准拉起团队成员、先对齐双样例接口契约再施工，并在生产高危操作前停下等你审批。
-          </p>
 
           <div className="starter-grid" aria-label="快捷离线体验场景">
             {demoScenarios.map((item) => (
@@ -841,28 +729,31 @@ export function ChatStage({
                         : "bubble bubble--bot"
                     }
                   >
-                    <div>{msg.content}</div>
-                    {questions.length > 0 ? (
-                      <ol className="ask-question-items">
-                        {questions.map((q, idx) => (
-                          <li key={idx}>{q}</li>
-                        ))}
-                      </ol>
-                    ) : null}
+                    <div>{isError ? "本轮未完成，详情见右侧执行日志。" : msg.kind === "decision_needed"
+                      ? questions[0] || "团队未能完成评审，已暂停执行。" : msg.content}</div>
+                    {Array.isArray(msg.metadata.attachments) && <small>{msg.metadata.attachments.join(" · ")}</small>}
+                    {msg.kind === "plan" && <div className="plan-scope">
+                      计划 v{String(msg.metadata.revision)} · 写入范围：{String(msg.metadata.scope)}
+                    </div>}
+                    {!detail.running && msg === detail.messages[detail.messages.length - 1] &&
+                      Array.isArray(msg.metadata.choices) && <div className="dialog-options">
+                        {msg.metadata.choices.map((option: string) =>
+                          <button type="button" className="btn" key={option} onClick={() => setComposerText(option)}>{option}</button>)}
+                      </div>}
                   </div>
                 </div>
               );
             })}
 
-            <ActivitySummaryCard detail={detail} onSelectBot={onSelectBot} />
-
-            {canAnswer && !detail.running ? (
-              <InlineAskCard
-                detail={detail}
-                disabled={busy}
-                onSubmitAnswer={onAnswer}
-              />
-            ) : null}
+            {(executing || detail.events.some(e => e.event_type === "conversation.started")) && <TurnActivity detail={detail} />}
+            {executing && detail.view.work_orders.length > 0 && <ActivitySummaryCard detail={detail} onSelectBot={onSelectBot} />}
+            {plan && !detail.running && <div className="dialog-options">
+              <button className="btn" onClick={() => {
+                setSelectedMode("plan"); setComposerText(plan.content); setConfirming("");
+              }}>编辑计划</button>
+              <button className="btn btn--primary" disabled={!!composerText || !!files.length || submitting}
+                onClick={() => setConfirming(plan.token)}>执行计划 v{plan.revision}</button>
+            </div>}
 
             {detail.view.pending_approvals.map((approval) => (
               <InlineApprovalCard
@@ -1067,7 +958,21 @@ export function ChatStage({
             </div>
           ) : null}
 
+          {queue.map((item,i) => <div className="pending-turn" key={i}>
+            <span>排队中 · {item.text}</span>
+            <button type="button" className="icon-btn" title="取消排队" onClick={() => setQueue(items => items.filter((_,n) => i !== n))}><X size={14}/></button>
+          </div>)}
+          {plan && confirming === plan.token && !detail?.running && <div className="execution-confirm">
+            <strong>确认执行计划 v{plan.revision}？</strong>
+            <div>允许写入：{plan.write_scope.join("、")} · 快照 {shortHash(plan.snapshot)}</div>
+            <div className="dialog-options">
+              <button type="button" className="btn" onClick={() => setConfirming("")}>取消</button>
+              <button type="button" className="btn btn--primary" disabled={submitting || !!composerText || !!files.length} onClick={confirmPlan}>确认执行</button>
+            </div>
+          </div>}
           <div className="composer-pill">
+            {files.map((file,i) => <button type="button" className="btn" key={i}
+              onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>{file.name}<X size={14}/></button>)}
             <label htmlFor="grok-composer" className="visually-hidden">
               给 PM 发消息
             </label>
@@ -1082,47 +987,48 @@ export function ChatStage({
                 if (composerError) setComposerError("");
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey) {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
                 }
               }}
               disabled={!composerEnabled}
             />
+            <div className="composer-toolbar">
+            {live && isPmChannel && (detail || canStartLive) && <>
+              <input ref={fileRef} hidden type="file" multiple accept="image/png,image/jpeg,image/webp,text/*,.json,.md,.ts,.tsx,.py,.csv"
+                onChange={async e => {
+                  const added = Array.from(e.target.files ?? []);
+                  e.target.value = "";
+                  if (added.length + files.length > 3) return setComposerError("最多添加 3 个附件");
+                  try {
+                    const loaded = await Promise.all(added.map(attachment));
+                    setFiles(items => [...items, ...loaded]); setComposerError("");
+                  } catch (err) { setComposerError(String(err)); }
+                }}/>
+              <button type="button" className="icon-btn" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={16}/></button>
+              <div className="dialog-modes" aria-label="工作模式">
+                {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id && !(executing && detail?.running)}
+                  onClick={() => {setSelectedMode(id); setConfirming("");}}>{id === "chat" ? "对话" : "规划"}</button>)}
+                <button type="button" aria-pressed={!!executing && !!detail?.running} disabled={!plan || !!detail?.running || !!composerText || !!files.length}
+                  title={plan ? "确认计划与写入范围" : "需要可执行的计划"} onClick={() => plan && setConfirming(plan.token)}>执行</button>
+              </div>
+            </>}
+            <div className="toolbar-spacer"/>
+            {detail?.running && live && <button type="button" className="icon-btn" title="停止并清空排队消息" aria-label="停止执行" disabled={stopping} onClick={stop}>
+              <Square size={15} fill="currentColor"/>
+            </button>}
             <button
               type="submit"
               className="send-circle-btn"
-              aria-label="发送消息"
-              disabled={!composerEnabled || !composerText.trim()}
+              aria-label={detail?.running ? "排队发送" : "发送消息"}
+              disabled={!composerEnabled || (!composerText.trim() && !files.length)}
             >
               <ArrowUpIcon size={16} />
             </button>
+            </div>
           </div>
-          <div
-            className={
-              composerError
-                ? "composer-hint composer-hint--error"
-                : "composer-hint"
-            }
-          >
-            <span>
-              {composerError ||
-                (canAnswer
-                  ? "按 Enter 发送答复，主 Agent 会立即收敛规格并推进施工。"
-                  : canIterate
-                  ? "按 Enter 发送增量指令，仅调度受影响成员并作废旧快照证据。"
-                  : !detail
-                  ? "按 Enter 直接启动协作，Shift + Enter 换行。"
-                  : isPmChannel
-                  ? "当前阶段由系统自动推进或等待上方审批卡片确认。"
-                  : "点右上角“回到 PM 群聊”继续向主协调官发消息。")}
-            </span>
-            {detail ? (
-              <span className="mono-xs">
-                快照 {shortHash(detail.view.current_snapshot)}
-              </span>
-            ) : null}
-          </div>
+          {composerError && <div role="alert" className="composer-hint composer-hint--error">{composerError}</div>}
         </form>
       </div>
     </section>

@@ -7,8 +7,11 @@ import fnmatch
 import hashlib
 import os
 import shutil
+import signal
 import stat
 import subprocess
+import time
+from contextlib import suppress
 from functools import cache, wraps
 from threading import RLock
 from typing import Any
@@ -19,6 +22,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from tempfile import NamedTemporaryFile
 
 from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, PolicyViolationError
+from pm_orchestrator.cancellation import checkpoint, stop_signal
 from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch,
     RepositoryContext, RoleManifest, WorkOrder,
@@ -129,6 +133,8 @@ def _decode(data: bytes) -> str:
 
 
 class WorkspaceManager:
+    authorized_scope: list[str] | None = None
+
     def __init__(self, root: Path | str) -> None:
         self._root = Path(root).resolve()
         self._root.mkdir(parents=True, exist_ok=True)
@@ -281,7 +287,10 @@ class WorkspaceManager:
 
     def _writable(self, relative_path: str, write_scope: list[str],
                   shared_file_owners: dict[str, str] | None, instance_id: str | None) -> Path:
+        checkpoint()
         name = normalize_relative(relative_path)
+        if self.authorized_scope is not None and not in_scope(name, self.authorized_scope):
+            raise PolicyViolationError(f'超出已确认的计划范围: {name}')
         path = self._path(name)
         if any(_path_key(part) in _IGNORED for part in name.split('/')):
             raise PolicyViolationError(f'File is excluded from workspace auditing: {name!r}')
@@ -501,6 +510,7 @@ class WorkspaceManager:
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
                     timeout_seconds: int = 30, approvals: list[ApprovalDecision] | None = None,
                     approval_requests: list[ApprovalRequest] | None = None) -> CommandExecutionRecord:
+        checkpoint()
         policy.check_operation(project_id=project_id, work_order=work_order, role=role, tool_name='run_command',
                                operation=command, target_environment=target_environment,
                                artifact_version=artifact_version or self.compute_snapshot(),
@@ -511,8 +521,28 @@ class WorkspaceManager:
         clean_env = {k: v for k, v in os.environ.items() if k.upper() in _BASE_ENV
                      and not k.upper().startswith(prefixes)}
         try:
-            result = subprocess.run(command, shell=True, cwd=self._root, env=clean_env, capture_output=True,
-                                    text=True, errors='replace', timeout=timeout_seconds)
+            if stop_signal.get() is None or os.name != 'posix':
+                result = subprocess.run(command, shell=True, cwd=self._root, env=clean_env, capture_output=True,
+                                        text=True, errors='replace', timeout=timeout_seconds)
+            else:
+                deadline = time.monotonic() + timeout_seconds
+                with subprocess.Popen(command, shell=True, cwd=self._root, env=clean_env, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True, errors='replace', start_new_session=True) as proc:
+                    try:
+                        while True:
+                            checkpoint()
+                            left = deadline - time.monotonic()
+                            if left <= 0:
+                                raise subprocess.TimeoutExpired(command, timeout_seconds)
+                            try:
+                                stdout, stderr = proc.communicate(timeout=min(left, .25))
+                                result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
+                                break
+                            except subprocess.TimeoutExpired:
+                                continue
+                    finally:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise OrchestratorError(f'Command execution failed: {exc}') from exc
         return CommandExecutionRecord(command=command, exit_code=result.returncode, stdout_excerpt=result.stdout[-8192:],

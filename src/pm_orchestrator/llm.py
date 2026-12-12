@@ -10,6 +10,8 @@ from typing import Any
 
 import dotenv
 import openai
+
+from pm_orchestrator.cancellation import checkpoint
 from pydantic import Field, ValidationError
 
 from pm_orchestrator.interfaces import LLMChatResponse, OrchestratorError, TModel, ToolCallRequest
@@ -123,6 +125,7 @@ class OpenAICompatibleClient:
             "response_format": {"type": "json_object"},
         }
         for attempt in range(2):
+            checkpoint()
             try:
                 response = self.client.chat.completions.create(messages=history, **options)
             except openai.APIError as exc:
@@ -130,6 +133,7 @@ class OpenAICompatibleClient:
                     raise
                 del options["response_format"]
                 response = self.client.chat.completions.create(messages=history, **options)
+            checkpoint()
             content = _message(response).content or ""
             try:
                 return _parse_json(content, schema)
@@ -145,10 +149,12 @@ class OpenAICompatibleClient:
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *,
         model: str | None = None, temperature: float = 0.2,
     ) -> LLMChatResponse:
+        checkpoint()
         response = self.client.chat.completions.create(
             messages=messages, model=model or self.config.model, temperature=temperature,
             **({"tools": tools} if tools else {}),
         )
+        checkpoint()
         message = _message(response)
         calls = []
         for call in getattr(message, "tool_calls", None) or []:

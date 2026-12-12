@@ -360,6 +360,7 @@ export interface ConversationMessage {
     | "spec_update"
     | "review_summary"
     | "iteration"
+    | "plan" | "chat" | "confirmation"
     | "status"
     | "error";
   content: string;
@@ -463,7 +464,14 @@ export interface AwaitingInput {
   approval_ids?: string[];
 }
 
+export type DialogMode = "chat" | "plan";
+export type Attachment = { name: string; mime: string; data: string };
+export type Turn = { text: string; mode: DialogMode; attachments: Attachment[] };
+export type DraftPlan = { revision: number; token: string; snapshot: string; content: string; write_scope: string[] };
+export type DialogAction = Turn | { plan: DraftPlan };
+
 export interface ProjectDetailResponse {
+  workflow: { mode: DialogMode | "execute"; plan: DraftPlan | null; consultants: string[] };
   title: string;
   session_state: ProjectSummary["session_state"];
   harness_config: ProjectHarnessConfig;
@@ -512,6 +520,8 @@ export interface ConfigResponse {
 }
 
 export interface CreateProjectPayload {
+  workflow?: DialogMode;
+  attachments?: Attachment[];
   harness_config?: ProjectHarnessConfig;
   workspace_path?: string;
   create_workspace_if_missing?: boolean;

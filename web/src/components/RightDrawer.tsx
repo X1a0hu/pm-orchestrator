@@ -25,7 +25,7 @@ export function RightDrawer({
   onClose,
   onSelectBot,
 }: RightDrawerProps) {
-  const [section, setSection] = useState<"overview" | "timeline">("overview");
+  const [section, setSection] = useState<"overview" | "timeline">("timeline");
 
   if (!open) return null;
 
@@ -83,7 +83,7 @@ export function RightDrawer({
                         <span className="chip chip--accent">
                           {ev.event_type === "harness.activity"
                             ? "引擎"
-                            : eventStepNumber(ev.event_type) + "/5"}
+                            : detail.workflow.mode === "execute" ? eventStepNumber(ev.event_type) + "/5" : "会话"}
                         </span>
                         <span className="mono-xs">
                           {ev.event_type === "harness.activity"
@@ -94,6 +94,8 @@ export function RightDrawer({
                       <div className="stage-subtitle">
                         {ev.actor} · {formatTime(ev.created_at)}
                       </div>
+                      {["error", "reasons", "reason"].map(key => ev.payload[key] ?
+                        <div className="activity-detail" key={key}>{String(ev.payload[key])}</div> : null)}
                     </li>
                   ))}
                 </ol>

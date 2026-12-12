@@ -56,6 +56,9 @@ export const STEP_LABELS = [
 export function statusLabel(status: string): string {
   const map: Record<string, string> = {
     created: "已创建",
+    chat: "对话",
+    plan: "规划",
+    stopped: "已停止",
     clarifying: "待需求澄清",
     planning: "方案协商中",
     waiting_user: "待用户拍板",

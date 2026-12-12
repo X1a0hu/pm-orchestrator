@@ -1127,20 +1127,46 @@
 
 .composer-pill {
   display: flex;
-  align-items: flex-end;
-  gap: 10px;
-  padding: 8px 8px 8px 18px;
-  border-radius: 26px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
   background: var(--color-composer);
   border: 1px solid var(--color-composer-ring);
   transition: border-color var(--dur-micro) var(--ease-out);
 }
+
+.composer-toolbar, .dialog-options, .dialog-modes, .pending-turn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.dialog-options { margin-top: 8px; }
+.toolbar-spacer { flex: 1; }
+.dialog-modes { background: var(--color-composer-ring); padding: 2px; border-radius: 7px; gap: 2px; }
+.dialog-modes button { background: transparent; color: var(--color-ink-secondary); border: 0; border-radius: 5px; padding: 5px 8px; font-size: 12px; cursor: pointer; }
+.dialog-modes button[aria-pressed=true] { background: var(--color-composer); color: var(--color-ink); }
+.dialog-modes button:disabled { opacity: .55; cursor: default; }
+.turn-progress, .plan-scope, .pending-turn, .execution-confirm, .activity-detail {
+  font-size: 13px;
+  color: var(--color-ink-secondary);
+  line-height: 1.65;
+  overflow-wrap: anywhere;
+}
+.turn-progress summary { cursor: pointer; }
+.turn-progress > div { padding-left: 16px; }
+.plan-scope { margin-top: 10px; }
+.pending-turn span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.execution-confirm { padding: 10px; border: 1px solid var(--color-composer-ring); border-radius: 8px; max-height: 180px; overflow: auto; }
+.composer-pill > .btn { overflow-wrap: anywhere; white-space: normal; height: auto; }
 
 .composer-pill:focus-within {
   border-color: var(--color-focus);
 }
 
 .composer-textarea {
+  field-sizing: content;
   flex: 1 1 auto;
   min-width: 0;
   min-height: 26px;

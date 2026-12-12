@@ -96,7 +96,9 @@ def test_live_project_binding_baseline_and_diff(tmp_path, monkeypatch, intent):
     monkeypatch.setenv('OPENAI_API_KEY', 'offline')
     target = tmp_path / 'target'
 
-    def start(pm, request, *, project_id, change_intent, **kwargs):
+    def start(pm, project_id, turn, change_intent=None):
+        if turn.text == 'ok':
+            return answer(pm, project_id, turn.text)
         assert change_intent.value == intent
         assert pm.workspace.root_path == str(target)
         source = target / 'example.txt'
@@ -113,8 +115,7 @@ def test_live_project_binding_baseline_and_diff(tmp_path, monkeypatch, intent):
         assert pm.workspace.root_path == str(target)
         (target / 'answer.txt').write_text(answer)
 
-    monkeypatch.setattr(PMOrchestrator, 'start_project', start)
-    monkeypatch.setattr(PMOrchestrator, 'answer_and_resume', answer)
+    monkeypatch.setattr('pm_orchestrator.conversation.discuss', start)
     with TestClient(create_app(tmp_path)) as client:
         body = {'project_id': 'live', 'mode': 'live', 'workspace_path': 'target', 'sync': True,
                 'change_intent': intent, 'user_request': 'edit'}

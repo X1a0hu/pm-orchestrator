@@ -4,7 +4,14 @@
 
 项目灵感来源于 `NirDiamant/GenAI_Agents` 的 `project_manager_assistant_agent`，将其升级为可执行、可审查、可插件扩展、具备可视化进度看板与人工审批门控的多角色研发协作底座。
 
-## 核心 5 步工作流
+## Web 会话（v0.3）
+
+- 真实会话默认进入**对话**。PM 按需请求受控文件片段，并可并行咨询最多三位成员。对话和规划不派发工单、不写项目文件、不跑测试。消息支持最多三个 PNG、JPEG、WebP 或 UTF-8 文本附件。原件只发给本轮参与的引擎，历史保存文件名及对话摘要。
+- **规划**生成可修改的方案。只有**确认执行**才会按已展示的版本、快照和写入范围尝试开工。新一轮消息或工作区变更使旧确认失效；高危操作另行审批。执行阶段串行写入。停止不撤销已写入的改动，排队中的消息仅留在当前聊天页面。
+- 真实 Web API：创建时指定 `mode: "live"` 和可选的 `workflow: "plan"`；后续向 `/api/projects/{id}/turn` 提交 `text` 和 `mode`（chat 或 plan），向 `/execute` 提交完整的 `{"plan": workflow.plan}`，向 `/stop` 请求停止。旧版真实会话的 answer 和 iterate 入口只继续对话。演示和命令行保留独立工作流。
+- 在「引擎与 API」中可实测本机引擎（会发起模型调用）。Linux 下 Codex 沙箱无法执行隔离读写时，保留受控只读讨论，拒绝启动依赖该沙箱的施工。
+
+## 执行阶段的 5 步工作流
 
 1. **需求输入**：用户用简短话语向主 Agent（PM）提出需求。
 2. **分析与按需选角**：主 Agent 拆解可验证的验收项，按交付物和风险信号从插件角色池精准选角；交互模式下遇到待澄清问题可暂停在问答台等待用户回答。
@@ -32,7 +39,7 @@
 支持 **3 种真实执行引擎 + 离线免配置演练（Demo）**，可在项目级别统一选择，也可**按角色混搭不同引擎**：
 
 1. **本机 Codex Sub-Agent (`codex`)**：优先使用 `codex app-server --stdio`，初始化不可用时回退到 `codex exec`。两者读取同一份 Codex 配置，包括自定义模型网关（如 sub2api），不覆盖 `model_provider`；
-2. **本机 Antigravity Sub-Agent (`antigravity`)**：优先使用 `agy acp --stdio`，初始化不可用时回退到 Headless（`stream-json`）。仅在没有 CLI 时尝试已安装的 Python SDK。两个本机引擎均按调用创建独立会话，使用脱敏暂存区和宿主写入范围校验。认证或策略错误不回退，任务发出后也不自动重试；
+2. **本机 Antigravity Sub-Agent (`antigravity`)**：优先使用 `agy acp --stdio`，初始化不可用时回退到 Headless（`stream-json`）。仅在没有 CLI 时尝试已安装的 Python SDK。两种本机主通道按项目和角色复用只读会话，空闲 5 分钟或累计 12 次调用后轮换。更换模型、快照变化或重启时按 SQLite 摘要和近期消息交接，不自动续跑施工。施工使用独立的脱敏暂存区和宿主写入范围校验。认证或策略错误不回退，任务发出后也不自动重试；
 3. **自定义第三方兼容接口 (`custom_api`)**：支持在 Web「引擎与 API」弹窗中一键切换 **DeepSeek**、**OpenRouter**、**硅基流动 (SiliconFlow)**、**OpenAI 官方** 或任意自定义兼容网关（OneAPI / vLLM 等），密钥以 `0600` 权限脱敏持久化保存，也可回退读取 `.env`。
 
 ## 目录结构
@@ -127,7 +134,7 @@ pm-orchestrator iterate <project_id> "筛选栏改成顶部横向布局并补回
 ## 运行测试
 
 ```bash
-# 后端全量测试（158 项）
+# 后端全量测试
 pytest -v
 
 # 前端类型检查与生产构建

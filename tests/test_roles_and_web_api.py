@@ -178,7 +178,8 @@ def test_config_roles_cors_and_live_validation(tmp_path, monkeypatch):
     monkeypatch.setenv('PM_CORS_ORIGINS', 'http://localhost:3000')
     env = tmp_path / 'config.env'
     with TestClient(create_app(tmp_path, env_file=env, static_dir=tmp_path / 'missing')) as client:
-        assert client.get('/api/health').json() == {'status': 'ok', 'workspace': str(tmp_path.resolve()), 'version': '0.2.0'}
+        assert client.get('/api/health').json() == {'status': 'ok', 'workspace': str(tmp_path.resolve()),
+                                                    'version': web_api.__version__}
         assert client.get('/').json()['message'] and client.get('/api/projects').json() == {'projects': []}
         config = client.get('/api/config').json()
         assert config['llm'] == {'configured': False, 'provider_mode': 'unconfigured', 'base_url': None, 'model': 'gpt-4.1-mini'}
@@ -410,17 +411,18 @@ def test_live_mode_uses_workspace_and_openai_configuration(tmp_path, monkeypatch
     (tmp_path / 'existing.txt').write_text('existing')
 
     def intake(client, messages, schema, **kwargs):
-        assert client.config.base_url == 'https://example.invalid/v1' and schema is m.RequirementBrief
+        assert client.config.base_url == 'https://example.invalid/v1' and schema is web_api.conversation.Reply
         prompt = json.loads(messages[-1]['content'])
-        assert prompt['workspace_files'] == ['existing.txt']
-        return demo_team.intake(prompt['project_id'], prompt['user_request'])
+        assert prompt['files'] == ['existing.txt']
+        return schema(reply='你的目标是什么？')
 
     monkeypatch.setattr(web_api.OpenAICompatibleClient, 'complete_json', intake)
     with TestClient(create_app(tmp_path)) as client:
         response = client.post('/api/projects', json={'mode': 'live', 'user_request': '工作区权限重构', 'sync': True})
         assert response.status_code == 201
         detail = response.json()
-        assert detail['view']['status'] == 'clarifying' and detail['mode'] == 'live' and detail['demo_scenario'] is None
+        assert detail['view']['status'] == 'chat' and detail['mode'] == 'live' and detail['demo_scenario'] is None
+        assert detail['brief'] is None and detail['messages'][-1]['content'] == '你的目标是什么？'
         assert not (tmp_path / '.pm-agent/demos').exists()
 
 

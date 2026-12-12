@@ -31,8 +31,13 @@ def test_mixed_web(fakes, monkeypatch):
         name: {"backend": "antigravity", "model": None} for name in ("ui", "implementer-frontend")}}
     with TestClient(create_app(fakes)) as client:
         response = client.post("/api/projects", json=dict(mode="live", user_request="build", project_id="p",
-            harness_config=cfg, sync=True, interactive=False, change_intent="refactor"))
+            harness_config=cfg, sync=True, workflow="plan", change_intent="refactor"))
         assert response.status_code == 201, response.text[:500]
+        assert not response.json()["view"]["work_orders"]
+        confirm = dict(plan=response.json()["workflow"]["plan"], sync=True)
+        response = client.post("/api/projects/p/execute", json=confirm)
+        assert response.status_code == 200, response.text[:500]
+        assert client.post("/api/projects/p/execute", json=confirm).status_code == 409
         detail = response.json()
         assert detail["current_step"] == 5 and detail["view"]["status"] == "completed", detail["events"][-2:]
         assert client.get("/api/projects").json()["projects"][0]["harness_config"] == cfg
@@ -40,7 +45,7 @@ def test_mixed_web(fakes, monkeypatch):
         stream = client.get("/api/projects/p/events/stream?once=true").text
         assert "harness.activity" in stream and "write_to_file" in stream and "never-publish-secret" not in stream
         result = client.post("/api/projects/p/iterate", json=dict(feedback="check", sync=True))
-        assert result.status_code == 200 and result.json()["view"]["status"] == "completed", result.text[:500]
+        assert result.status_code == 200 and result.json()["view"]["status"] == "chat", result.text[:500]
 
 
 def test_preflight(fakes, monkeypatch):

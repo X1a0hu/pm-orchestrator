@@ -252,7 +252,8 @@ class AgentRunner:
         pm = self._pm(project_id, available_roles)
         messages = _messages(
             pm, "将需求拆成带稳定 ID 和验证方式的验收项。一交付物一负责人，按风险信号选角，"
-            "不拉无关角色。为每个成员分配唯一 instance_id、交付物和最小写入范围。",
+            "不拉无关角色。为每个成员分配唯一 instance_id、交付物和最小写入范围。"
+            "修改代码须有能写入的开发成员；高风险另配独立验证者。已确认的范围不要重复询问。",
             project_id=project_id, user_request=user_request, available_roles=_role_catalog(available_roles),
             workspace_files=workspace_files[:200],
             **self._repository(pm, Phase.INTAKE, 6, user_request=user_request),
@@ -287,7 +288,9 @@ class AgentRunner:
             "定向评审者，在条款中注明关联 contract_id。契约含正常与异常样例，共享文件指定唯一写入人。"
             "按当前 brief 同步验收项，移除已废弃项。列明 contract_paths。change_intent 为 refactor 时必须生成"
             " preservation_contract，说明保留的接口或行为、允许的改动、基线与回归命令。"
-            "逐项回应上一轮异议，未解决的冲突和需要用户决策的问题必须列明。",
+            "仅使用 brief.selected_members 的 instance_id 指定负责人、评审和契约双方，禁止 pm 或虚构成员。"
+            "单人任务无需跨角色契约。修复 prior_spec.blocked_reason 中的内部问题，不让用户处理内部签核。"
+            "逐项回应上一轮异议，user_decisions_needed 只列真正需要用户确认的产品问题。",
             brief=brief, proposals=proposals, prior_spec=prior_spec, prior_reviews=prior_reviews or [], version=version,
         )
         return self.llm.complete_json(messages, UnifiedSpec, model=pm.recommended_model if pm else None)

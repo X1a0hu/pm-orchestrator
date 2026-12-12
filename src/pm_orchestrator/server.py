@@ -15,12 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from threading import Lock
+from threading import Event, Lock
 from typing import Literal, NamedTuple
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 import dotenv
+from pydantic import Field
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -29,10 +30,13 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.staticfiles import StaticFiles
 
 from pm_orchestrator import __version__, models as m
+from pm_orchestrator import conversation
+from pm_orchestrator.cancellation import Stopped, checkpoint, stop_signal
 from pm_orchestrator.harness_login import HarnessLogins, LoginRequest
+from pm_orchestrator.harness_rpc import DiscussionSessions
 from pm_orchestrator.harnesses import (
     CUSTOM_API_PRESETS, CustomAPIConfigStore, RoutingAgentRunner, list_harness_models, mask_api_key,
-    Sub2APICatalog, probe_antigravity, probe_codex,
+    Sub2APICatalog, check_engine, codex_sandbox, probe_antigravity, probe_codex,
 )
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
 from pm_orchestrator.interfaces import OrchestratorError, ProjectNotFoundError
@@ -62,11 +66,13 @@ class UpdateCustomAPI(m.StrictModel):
 
 
 class CreateProject(m.StrictModel):
+    workflow: Literal['chat', 'plan'] = 'chat'
+    attachments: list[conversation.Attachment] = Field(default_factory=list, max_length=3)
     harness_config: m.ProjectHarnessConfig | None = None
     workspace_path: str | None = None
     create_workspace_if_missing: bool = False
     change_intent: m.ChangeIntent | None = None
-    user_request: str = ''
+    user_request: str = Field(default='', max_length=32000)
     project_id: str | None = None
     mode: Literal['demo', 'live'] = 'demo'
     demo_scenario: str | None = None
@@ -156,7 +162,7 @@ class ProjectJobs:
         self.pool = ThreadPoolExecutor(thread_name_prefix='pm-project')
         self.guard = Lock()
         self.locks: dict[str, Lock] = {}
-        self.running_projects: set[str] = set()
+        self.running_projects: dict[str, Event] = {}
 
     def running(self, pid):
         with self.guard:
@@ -168,20 +174,30 @@ class ProjectJobs:
             lock = self.locks.setdefault(pid, Lock())
             if not lock.acquire(blocking=False):
                 raise HTTPException(409, '该项目正在运行')
-            self.running_projects.add(pid)
+            cancel = self.running_projects[pid] = Event()
 
         def release():
             with self.guard:
-                self.running_projects.discard(pid)
+                self.running_projects.pop(pid)
                 lock.release()
                 del self.locks[pid]
             self.broker.notify(pid)
 
         def execute():
+            token = stop_signal.set(cancel)
             try:
                 action()
                 if sync:
                     return self.store.get_project_detail(pid, running=False)
+            except Stopped:
+                status = self.store.get_project_view(pid).status
+                if status not in {'waiting_approval', 'reconciling_operation', 'completed'}:
+                    self.store.update_project_status(pid, status='stopped')
+                self.store.save_message(m.ConversationMessage(message_id=f'msg-{uuid4().hex}', project_id=pid,
+                    role='system', actor='system', kind='status', content='已停止。已写入的改动保留，可继续讨论或重新规划。'))
+                self.store.append_event(m.ProjectEvent(project_id=pid, actor='system', event_type='project.stopped'))
+                if sync:
+                    return self.store.get_project_detail(pid)
             except Exception as exc:
                 status = self.store.get_project_view(pid).status
                 if status in {'created', 'planning', 'execution'}:
@@ -197,6 +213,7 @@ class ProjectJobs:
                 if sync:
                     raise HTTPException(500, detail) from exc
             finally:
+                stop_signal.reset(token)
                 release()
 
         try:
@@ -317,6 +334,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
     activate(initial_root)
     logins = HarnessLogins()
+    sessions = DiscussionSessions()
 
     def lookup(pid):
         with guard:
@@ -338,6 +356,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 await run_in_threadpool(jobs.pool.shutdown)
                 jobs.store.remove_event_listener(broker.on_event)
                 jobs.store.close()
+            sessions.close()
 
     app = FastAPI(title='PM Orchestrator', version=__version__, lifespan=lifespan,
                   docs_url='/api/docs', redoc_url=None, openapi_url='/api/openapi.json')
@@ -444,6 +463,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 'web_login_enabled': bool(expected_token),
                 'presets': [dict(id=k, display_name=names[k], **v) for k, v in CUSTOM_API_PRESETS.items()]}
 
+    @app.post('/api/harnesses/{backend}/check')
+    def check(backend: Literal['codex', 'antigravity'], model: str | None = None):
+        return check_engine(backend, model, PolicyEngine())
+
     @app.get('/api/harnesses/{backend}/models')
     def models(backend: m.HarnessBackend, response: Response):
         response.headers['Cache-Control'] = 'no-store'
@@ -510,7 +533,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     def project_action(store, target, mode, scenario, harness_cfg, action):
         config = None
         if mode == 'live':
-            required = {harness_cfg.default_backend, *(b.backend for b in harness_cfg.role_bindings.values())}
+            required = {harness_cfg.resolve('pm').backend}
             if m.HarnessBackend.CUSTOM_API in required:
                 config = resolve_custom_api(target)
             for backend, probe in ((m.HarnessBackend.CODEX, probe_codex), (m.HarnessBackend.ANTIGRAVITY, probe_antigravity)):
@@ -534,7 +557,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     runner = RoutingAgentRunner(policy, workspace, harness_cfg, llm=client, config_root=initial_root,
                         settings_file=env_file or target / '.env', pm_role=registry.get('pm'), event_sink=store.append_event)
                     resources.callback(runner.close)
+                    runner.sessions = sessions
                 with workspace.lock:
+                    checkpoint()
                     return action(PMOrchestrator(registry, store, policy, workspace, runner))
 
         return run
@@ -620,6 +645,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if meta['created_at'] != body.created_at or meta['session_state'] != 'active' or meta['mode'] != 'live':
                 raise HTTPException(409, '当前会话无法切换模型')
             jobs.store.set_project_meta(project_id, harness_config=body.config)
+        sessions.close(project_id)
         return {'harness_config': body.config}
 
     @app.post('/api/projects/{project_id}/session', status_code=204)
@@ -637,6 +663,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 raise HTTPException(404, '会话不存在') from exc
             except OrchestratorError as exc:
                 raise HTTPException(409, str(exc)) from exc
+        if body.action != 'rename':
+            sessions.close(project_id)
         broker.notify(project_id)
         return Response(status_code=204)
 
@@ -673,8 +701,14 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 target = resolve_workspace(body.workspace_path if body.workspace_path is not None else str(root),
                                            root, body.create_workspace_if_missing)
             harness_cfg = body.harness_config or (store.harness_defaults(str(root)) if body.mode == 'live' else None) or m.ProjectHarnessConfig()
-            action = project_action(store, target, body.mode, scenario, harness_cfg, lambda pm: pm.start_project(
-                request, project_id=pid, interactive=body.interactive, resume_created=True, change_intent=body.change_intent))
+            def start(pm):
+                if body.mode == 'live':
+                    return conversation.discuss(pm, pid, conversation.Turn(text=request, mode=body.workflow,
+                                                attachments=body.attachments), body.change_intent)
+                return pm.start_project(request, project_id=pid, interactive=body.interactive,
+                                        resume_created=True, change_intent=body.change_intent)
+
+            action = project_action(store, target, body.mode, scenario, harness_cfg, start)
             store.create_project(pid, request, '', mode=body.mode, demo_scenario=scenario, workspace_path=str(target),
                                  harness_config=harness_cfg)
             with guard:
@@ -720,8 +754,50 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         detail = jobs.run(pid, sync, prepare)
         return enrich(detail, root) if sync else detail
 
+    @app.post('/api/projects/{project_id}/stop')
+    def stop(project_id: str):
+        _, jobs, _ = lookup(project_id)
+        with jobs.guard:
+            if signal := jobs.running_projects.get(project_id):
+                signal.set()
+        return {'stopping': bool(signal)}
+
+    def validate_conversation(view, store):
+        if store.get_project_meta(view.project_id)['mode'] != 'live':
+            raise HTTPException(409, '演示项目不支持真实对话')
+        if view.status in {'waiting_approval', 'reconciling_operation'} or view.pending_approvals:
+            raise HTTPException(409, '请先处理待审批或待核对的操作')
+
+    @app.post('/api/projects/{project_id}/turn')
+    def turn(project_id: str, body: conversation.Turn, response: Response) -> m.ProjectDetailResponse:
+        if not body.text.strip():
+            raise HTTPException(400, '消息不能为空')
+        return mutate(project_id, body.sync, response, validate_conversation,
+                      lambda pm: conversation.discuss(pm, project_id, body))
+
+    @app.post('/api/projects/{project_id}/execute')
+    def confirm(project_id: str, body: conversation.Confirmation, response: Response) -> m.ProjectDetailResponse:
+        def validate(view, store):
+            validate_conversation(view, store)
+            flow = store.workflow(project_id)
+            if (view.status != 'plan' or flow.mode != 'plan' or flow.plan != body.plan
+                    or WorkspaceManager(store.get_project_meta(project_id)['workspace_path']).compute_snapshot()
+                    != body.plan.snapshot):
+                raise HTTPException(409, '计划已失效或工作区已变更，请重新规划并确认')
+            cfg = store.get_project_meta(project_id)['harness_config']
+            if cfg.resolve('pm').backend == m.HarnessBackend.CODEX and codex_sandbox() is False:
+                raise HTTPException(409, 'Codex 沙箱实测未通过，仅支持对话和规划。请先修复隔离环境或更换执行引擎。')
+
+        return mutate(project_id, body.sync, response, validate,
+                      lambda pm: conversation.execute(pm, project_id, body.plan))
+
     @app.post('/api/projects/{project_id}/answer', responses={202: {'model': m.ProjectDetailResponse}})
     def answer(project_id: str, body: Answer, response: Response) -> m.ProjectDetailResponse:
+        if lookup(project_id)[2]['mode'] == 'live':
+            if not body.answer.strip() or len(body.answer) > 32000:
+                raise HTTPException(400, '回答长度无效')
+            return turn(project_id, conversation.Turn(text=body.answer, sync=body.sync), response)
+
         def validate(view, store):
             if not body.answer.strip() or not body.responder.strip():
                 raise HTTPException(400, '回答及回答人不能为空')
@@ -739,11 +815,21 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if not any(r.approval_id == approval_id for r in store.list_approval_requests(project_id)):
                 raise HTTPException(400, '项目中没有该审批申请')
 
-        return mutate(project_id, body.sync, response, validate, lambda pm: pm.approve_and_resume(
-            project_id, approval_id, approved=body.approved, approver=body.approver, reason=body.reason))
+        def resume(pm):
+            flow = pm.store.workflow(project_id)
+            if flow.mode == 'execute' and flow.plan:
+                pm.workspace.authorized_scope = flow.plan.write_scope
+            return pm.approve_and_resume(project_id, approval_id, approved=body.approved,
+                                         approver=body.approver, reason=body.reason)
+        return mutate(project_id, body.sync, response, validate, resume)
 
     @app.post('/api/projects/{project_id}/iterate', responses={202: {'model': m.ProjectDetailResponse}})
     def iterate(project_id: str, body: Iteration, response: Response) -> m.ProjectDetailResponse:
+        if lookup(project_id)[2]['mode'] == 'live':
+            if not body.feedback.strip() or len(body.feedback) > 32000:
+                raise HTTPException(400, '反馈长度无效')
+            return turn(project_id, conversation.Turn(text=body.feedback, sync=body.sync), response)
+
         def validate(view, store):
             if view.status != 'completed' or not body.feedback.strip():
                 raise HTTPException(400, '增量迭代需要已交付项目和非空反馈')

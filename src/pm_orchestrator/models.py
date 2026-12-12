@@ -510,7 +510,7 @@ class ConversationMessage(StrictModel):
     role: Literal["user", "pm", "member", "system"]
     actor: str = Field(min_length=1)
     kind: Literal["request", "question", "answer", "decision_needed", "approval_request", "approval_decision",
-                  "spec_update", "review_summary", "iteration", "status", "error"]
+                  "spec_update", "review_summary", "iteration", "status", "error", "chat", "plan", "confirmation"]
     content: str = Field(min_length=1)
     metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: str = Field(default_factory=utc_now_iso)
@@ -518,6 +518,30 @@ class ConversationMessage(StrictModel):
 
 SessionState = Literal["active", "archived", "trashed"]
 SessionAction = Literal["rename", "archive", "trash", "restore", "purge"]
+
+
+class DraftPlan(StrictModel):
+    revision: int
+    token: str
+    snapshot: str
+    content: str
+    write_scope: list[str]
+
+
+class Workflow(StrictModel):
+    mode: Literal["chat", "plan", "execute"] = "chat"
+    revision: int = 0
+    plan: DraftPlan | None = None
+    consultants: list[str] = Field(default_factory=list)
+    change_intent: ChangeIntent | None = None
+
+
+class AgentMemory(StrictModel):
+    actor: str
+    session_id: str
+    snapshot: str = ""
+    binding: str = ""
+    summary: str = ""
 
 
 class ProjectSummary(StrictModel):
@@ -543,6 +567,7 @@ class ProjectSummary(StrictModel):
 
 
 class ProjectDetailResponse(StrictModel):
+    workflow: Workflow = Field(default_factory=Workflow)
     title: str = ""
     session_state: SessionState = "active"
     harness_config: ProjectHarnessConfig = Field(default_factory=ProjectHarnessConfig)
