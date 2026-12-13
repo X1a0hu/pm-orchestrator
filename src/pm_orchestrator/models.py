@@ -28,19 +28,44 @@ class HarnessBackend(StrEnum):
     ANTIGRAVITY = "antigravity"
 
 
+ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
+ServiceTier = Literal["default", "priority"]
+
+
 class RoleHarnessBinding(StrictModel):
     backend: HarnessBackend
     model: str | None = None
+    effort: ReasoningEffort | None = Field(default=None, exclude_if=lambda v: v is None)
+    service_tier: ServiceTier | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def check_options(self):
+        if self.backend != HarnessBackend.CODEX and self.service_tier:
+            raise ValueError("Fast 仅支持 Codex")
+        if self.backend == HarnessBackend.ANTIGRAVITY and self.effort in {"minimal", "ultra"}:
+            raise ValueError("Antigravity 不支持该思考强度")
+        return self
 
 
 class ProjectHarnessConfig(StrictModel):
     default_backend: HarnessBackend = HarnessBackend.CUSTOM_API
     default_model: str | None = None
+    default_effort: ReasoningEffort | None = Field(default=None, exclude_if=lambda v: v is None)
+    default_service_tier: ServiceTier | None = Field(default=None, exclude_if=lambda v: v is None)
     role_bindings: dict[str, RoleHarnessBinding] = Field(default_factory=dict)
+
+    def default_binding(self) -> RoleHarnessBinding:
+        return RoleHarnessBinding(backend=self.default_backend, model=self.default_model,
+                                  effort=self.default_effort, service_tier=self.default_service_tier)
+
+    @model_validator(mode="after")
+    def check_default(self):
+        self.default_binding()
+        return self
 
     def resolve(self, role_id: str, instance_id: str | None = None) -> RoleHarnessBinding:
         binding = self.role_bindings.get(instance_id or role_id) or self.role_bindings.get(role_id)
-        return binding or RoleHarnessBinding(backend=self.default_backend, model=self.default_model)
+        return binding or self.default_binding()
 
 
 class HarnessStatus(StrictModel):
@@ -51,6 +76,8 @@ class HarnessStatus(StrictModel):
     binary_path: str | None = None
     version: str = ""
     default_model: str = ""
+    default_effort: ReasoningEffort | None = None
+    default_service_tier: ServiceTier | None = None
     detail: str = ""
 
 
@@ -503,6 +530,27 @@ class ProjectSnapshotView(StrictModel):
     work_orders: list[WorkOrder] = Field(default_factory=list)
     latest_review: ReviewReport | None = None
 
+    def batch_boundary(self, events: list[ProjectEvent]) -> ProjectEvent | None:
+        """A new plan or iteration supersedes the previous dispatch, even before work starts."""
+        return next((event for event in reversed(events) if event.event_type in {
+            "plan.confirmed", "iteration.planned", "batch.started"}), None)
+
+    def current_batch(self, events: list[ProjectEvent]) -> tuple[ProjectEvent | None, list[WorkOrder]]:
+        """Only batches with recorded membership can be resumed."""
+        # A confirmed execution can be admitted before its worker emits plan.confirmed.
+        if self.status == "planning":
+            return None, []
+        marker = self.batch_boundary(events)
+        if not marker:
+            return None, [o for o in self.work_orders if o.spec_version == self.current_spec_version]
+        if marker.event_type != "batch.started":
+            return None, []
+        previous = marker.payload.get("previous_orders")
+        if not isinstance(previous, list) or not all(isinstance(i, str) for i in previous):
+            return None, []
+        old = set(previous)
+        return marker, [o for o in self.work_orders if o.order_id not in old]
+
 
 class ConversationMessage(StrictModel):
     message_id: str = Field(min_length=1)
@@ -529,6 +577,9 @@ class DraftPlan(StrictModel):
 
 
 class Workflow(StrictModel):
+    # Older plans retain their original allowance until the next confirmation.
+    rework_limit: int = Field(default=2, ge=1, le=20)
+    follow_up: str = ""
     mode: Literal["chat", "plan", "execute"] = "chat"
     revision: int = 0
     plan: DraftPlan | None = None
@@ -567,6 +618,11 @@ class ProjectSummary(StrictModel):
 
 
 class ProjectDetailResponse(StrictModel):
+    extra_rework_order_ids: list[str] = Field(default_factory=list)
+    current_order_ids: list[str] = Field(default_factory=list)
+    executing: bool = False
+    discussing: bool = False
+    resume_available: bool = False
     workflow: Workflow = Field(default_factory=Workflow)
     title: str = ""
     session_state: SessionState = "active"

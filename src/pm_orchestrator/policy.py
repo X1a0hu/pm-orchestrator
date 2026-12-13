@@ -92,6 +92,10 @@ class PolicyEngine:
             and request.status in (ApprovalStatus.PENDING, ApprovalStatus.APPROVED) and _expires_after(request, instant)
         )
 
+    def is_sensitive_command(self, operation: str, target_environment: str = 'isolated') -> bool:
+        return bool(target_environment.strip().lower() in _PRODUCTION or _RISKY_SHELL.search(operation)
+                    or any(p and p.casefold() in operation.casefold() for p in self.config.sensitive_env_prefixes))
+
     def check_operation(
         self, *, project_id: str, work_order: WorkOrder, role: RoleManifest, tool_name: str, operation: str,
         target_environment: str, artifact_version: str, diff_summary: str = '', impact: str = '', rollback_plan: str = '',
@@ -111,10 +115,7 @@ class PolicyEngine:
         env = target_environment.strip().lower()
         if tool_name not in self.resolve_effective_tools(role, phase, work_order, env):
             raise PolicyViolationError(f'{role.id} cannot use {tool_name} during {phase} in {env}')
-        shell_risk = tool_name == 'run_command' and (
-            _RISKY_SHELL.search(operation) or any(p and p.casefold() in operation.casefold()
-                                                   for p in self.config.sensitive_env_prefixes)
-        )
+        shell_risk = tool_name == 'run_command' and self.is_sensitive_command(operation, env)
         if env not in _PRODUCTION and tool_name != 'deploy_release' and not shell_risk:
             return
         if not operation.strip() or not artifact_version.strip():
@@ -150,34 +151,42 @@ class PolicyEngine:
 
     def audit_diff_for_routing(self, *, changed_files: list[str], write_scope: list[str], shared_file_owners: dict[str, str],
                                instance_id: str, contract_paths: list[str] | None = None) -> DiffRoutingFinding:
-        finding = DiffRoutingFinding()
-        roles: set[str] = set()
-        layers: set[str] = set()
-        for path in sorted({normalize_relative(p) for p in changed_files}):
-            lower = path.casefold()
-            parts = set(re.split(r'[/_.-]+', lower))
+        paths = sorted({normalize_relative(p) for p in changed_files})
+        finding = review_paths(paths, contract_paths)
+        for path in paths:
             if not in_scope(path, write_scope):
                 finding.out_of_scope_files.append(path)
                 finding.reasons.append(f'超出工单写入范围: {path}')
             if foreign_owned(path, shared_file_owners, instance_id):
                 finding.touched_shared_files.append(path)
                 finding.reasons.append(f'其他成员负责的共享文件: {path}')
-            if in_scope(path, contract_paths or []) or any(t in lower for t in ('contract', 'schema', 'openapi', 'types')):
-                finding.touched_contract_files.append(path)
-                roles.add('qa')
-                finding.reasons.append(f'接口契约需要验证: {path}')
-            if any(t in lower for t in ('auth', 'rbac', 'acl', 'permission', 'secret', 'token', 'security')):
-                roles.add('security')
-                finding.reasons.append(f'涉及安全或权限: {path}')
-            if any(t in lower for t in ('dockerfile', 'docker-compose', 'deploy/', '.github/', '.env', 'k8s', 'helm', 'terraform')):
-                roles.add('devops')
-                finding.reasons.append(f'涉及部署环境: {path}')
-            layers.update(parts & {'frontend', 'backend'})
-            if 'api' in parts or 'migration' in lower:
-                roles.add('qa')
-                finding.reasons.append(f'API 或数据迁移需要验证: {path}')
-        if layers == {'frontend', 'backend'}:
-            roles.add('qa')
-            finding.reasons.append('前后端同时变更，需要跨模块验证')
-        finding.triggered_roles = sorted(roles)
         return finding
+
+
+def review_paths(paths: list[str], contract_paths: list[str] | None = None) -> DiffRoutingFinding:
+    """Use the same risk signals for planned scopes and actual changed files."""
+    finding = DiffRoutingFinding()
+    roles: set[str] = set()
+    layers: set[str] = set()
+    for path in paths:
+        lower = path.casefold()
+        parts = set(re.split(r'[/_.-]+', lower))
+        if (contract_paths and in_scope(path, contract_paths)) or any(t in lower for t in ('contract', 'schema', 'openapi', 'types')):
+            finding.touched_contract_files.append(path)
+            roles.add('qa')
+            finding.reasons.append(f'接口契约需要验证: {path}')
+        if any(t in lower for t in ('auth', 'rbac', 'acl', 'permission', 'secret', 'token', 'security')):
+            roles.add('security')
+            finding.reasons.append(f'涉及安全或权限: {path}')
+        if any(t in lower + '/' for t in ('dockerfile', 'docker-compose', 'deploy/', '.github/', '.env', 'k8s', 'helm', 'terraform')):
+            roles.add('devops')
+            finding.reasons.append(f'涉及部署环境: {path}')
+        layers.update(parts & {'frontend', 'backend'})
+        if 'api' in parts or 'migration' in lower:
+            roles.add('qa')
+            finding.reasons.append(f'API 或数据迁移需要验证: {path}')
+    if layers == {'frontend', 'backend'}:
+        roles.add('qa')
+        finding.reasons.append('前后端同时变更，需要跨模块验证')
+    finding.triggered_roles = sorted(roles)
+    return finding

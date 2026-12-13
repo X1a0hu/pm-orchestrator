@@ -19,6 +19,9 @@ from pm_orchestrator.registry import RoleRegistry
 
 
 class MemoryStore:
+    def workflow(self, project_id):
+        return m.Workflow()
+
     def __init__(self):
         self.projects, self.briefs, self.specs, self.orders = {}, {}, {}, {}
         self.proposals, self.reviews, self.deliveries = defaultdict(list), defaultdict(list), defaultdict(list)

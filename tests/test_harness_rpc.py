@@ -22,6 +22,11 @@ codex = binary.name == "codex"
 with (binary.parent / "calls").open("a") as log:
     print(sys.argv[1], file=log)
 if sys.argv[1] not in ("app-server", "acp"):
+    if case == "effort-fallback":
+        if codex:
+            assert 'model_reasoning_effort="high"' in sys.argv and 'service_tier="default"' in sys.argv
+        else:
+            assert sys.argv[sys.argv.index("--effort")+1] == "high"
     if codex:
         Path(sys.argv[sys.argv.index("-o")+1]).write_text('{"ok":true}')
     else:
@@ -40,7 +45,7 @@ def ask(method, result):
     send(id=req["id"], result=result)
     return req["params"]
 
-if case == "unavailable":
+if case == "unavailable" or (case == "effort-fallback" and codex):
     sys.exit(1)
 ask("initialize", {"protocolVersion": 1})
 if codex:
@@ -53,6 +58,10 @@ if codex:
     assert options["ephemeral"] and "modelProvider" not in options and options["model"] == "chosen"
     assert options["cwd"] == os.getcwd() and os.environ["CODEX_HOME"].endswith("profile")
     turn = ask("turn/start", {"turn":{"id":"turn"}})
+    if case == "effort":
+        assert turn["effort"] == "high" and turn["serviceTierForTurn"] == "priority"
+    else:
+        assert "effort" not in turn and "serviceTierForTurn" not in turn
     assert turn["outputSchema"]["title"] == "Reply" and turn["threadId"] == "t"
     assert len(turn["input"][0]["text"]) > 65536
 else:
@@ -60,11 +69,14 @@ else:
     if case == "auth":
         send(id=read()["id"],error={"code":-32000,"message":"do-not-forward"})
         sys.exit()
-    params = ask("session/new", {"sessionId":"s","modes":{"availableModes":[{"id":"plan"},{"id":"accept-edits"}]}})
+    options = [{"id":"effort","options":[{"value":"high"}]}] if case == "effort" else []
+    params = ask("session/new", {"sessionId":"s","configOptions":options,"modes":{"availableModes":[{"id":"plan"},{"id":"accept-edits"}]}})
     assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
     mode = ask("session/set_mode", {})["modeId"]
     assert mode == ("accept-edits" if case == "writable" else "plan")
     assert ask("session/set_model", {})["modelId"] == "chosen"
+    if case == "effort":
+        assert ask("session/set_config_option", {}) == {"sessionId":"s","configId":"effort","value":"high"}
     req = read()
     assert req["method"] == "session/prompt" and "Reply" in req["params"]["prompt"][0]["text"]
 if case == "disconnect":
@@ -91,7 +103,8 @@ time.sleep(10)
 
 
 @pytest.mark.parametrize("backend", ["codex", "antigravity"])
-@pytest.mark.parametrize("case", ["normal", "writable", "disconnect", "timeout", "unavailable", "auth"])
+@pytest.mark.parametrize("case", ["normal", "writable", "disconnect", "timeout", "unavailable", "auth",
+                                  "effort", "effort-fallback"])
 def test_rpc(tmp_path, monkeypatch, backend, case):
     codex = backend == "codex"
     folder = tmp_path / case
@@ -108,6 +121,8 @@ def test_rpc(tmp_path, monkeypatch, backend, case):
     events = []
     runner_cls = h.CodexHarnessRunner if codex else h.AntigravityHarnessRunner
     runner = runner_cls(None, WorkspaceManager(workspace), model="chosen",
+                        effort="high" if case.startswith("effort") else None,
+                        service_tier={"effort": "priority", "effort-fallback": "default"}.get(case) if codex else None,
                         timeout_seconds=.8 if case == "timeout" else 4,
                         event_sink=lambda _, actor, payload: events.append(payload))
     messages = [{"content": "a" * 70000}]
@@ -119,7 +134,7 @@ def test_rpc(tmp_path, monkeypatch, backend, case):
     else:
         with h.StagingWorkspace(runner.workspace) as stage:
             assert runner._invoke(stage.root, messages, Reply, case == "writable").ok
-        if case == "unavailable":
+        if case in ("unavailable", "effort-fallback"):
             expected.append("exec" if codex else "--input-format")
             assert events[0]["summary"] == "transport.fallback"
         else:

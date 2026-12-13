@@ -19,14 +19,17 @@ export function defaultHarness(data: HarnessesResponse | null): ProjectHarnessCo
 export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "") {
   const binding = config.role_bindings[instance] ?? config.role_bindings[role];
   const backend = binding?.backend ?? config.default_backend;
-  const model = (binding ? binding.model : config.default_model) ||
-    data?.harnesses.find(h => h.backend === backend)?.default_model;
-  return model ? `${engines[backend]} · ${model}` : engines[backend];
+  const engine = data?.harnesses.find(h => h.backend === backend);
+  const model = (binding ? binding.model : config.default_model) || engine?.default_model;
+  const effort = (binding ? binding.effort : config.default_effort) ?? engine?.default_effort;
+  const tier = (binding ? binding.service_tier : config.default_service_tier) ?? engine?.default_service_tier;
+  return [engines[backend], model, effort, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
 }
 
 const activity: Record<string, string> = {
   "transport.fallback": "已切换备用通道",
   init: "初始化", "turn.started": "开始执行", "turn.completed": "执行结束",
+  "turn.progress": "正在生成",
   "item.started": "开始处理", "item.completed": "处理完成", step_update: "更新进度",
   command_execution: "执行命令", run_command: "执行命令", file_change: "修改文件",
   read_file: "读取文件", view_file: "查看文件", write_file: "写入文件", write_to_file: "写入文件",
@@ -38,11 +41,23 @@ const channels: Record<string, string> = {
   app_server: "App Server", acp: "ACP", exec: "exec", headless: "Headless", sdk: "SDK",
 };
 
-export function activityLabel({payload}: ProjectEvent) {
+export function activityAction({payload}: ProjectEvent) {
+  if (payload.summary === "turn.timeout") {
+    if (payload.timeout_kind === "idle") return "长时间无响应，调用超时";
+    if (payload.timeout_kind === "total") return "已达单次调用时限";
+    return "调用超时";
+  }
   const action = activity[String(payload.tool_name)] || activity[String(payload.summary)] || "执行中";
   const done = payload.tool_name && payload.summary === "item.completed" ? "完成" : "";
-  const channel = channels[String(payload.transport)];
-  return [engines[payload.backend as HarnessBackend], channel, action + done].filter(Boolean).join(" · ");
+  return action + done;
+}
+
+export function activityLabel(event: ProjectEvent) {
+  const {payload} = event;
+  const timing = typeof payload.elapsed_seconds === "number" && typeof payload.total_timeout_seconds === "number"
+    ? `调用 ${payload.elapsed_seconds}s / 上限 ${payload.total_timeout_seconds}s` : null;
+  return [engines[payload.backend as HarnessBackend], channels[String(payload.transport)],
+    payload.effort, activityAction(event), timing].filter(Boolean).join(" · ");
 }
 
 export const STEP_LABELS = [
@@ -60,9 +75,9 @@ export function statusLabel(status: string): string {
     plan: "规划",
     stopped: "已停止",
     clarifying: "待需求澄清",
-    planning: "方案协商中",
+    planning: "准备中",
     waiting_user: "待用户拍板",
-    execution: "工单施工中",
+    execution: "执行中",
     waiting_approval: "待人工审批",
     reconciling_operation: "待核对外部操作",
     completed: "已完成交付",

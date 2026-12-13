@@ -2,6 +2,8 @@ import type {
   AuthStatusResponse,
   WorkspaceBrowseResponse,
   ConfigResponse,
+  ConcurrencyResponse,
+  ConcurrencySettings,
   HarnessesResponse,
   HarnessBackend,
   HarnessLogin,
@@ -71,8 +73,19 @@ export function getHarnesses() {
   return requestJson<HarnessesResponse>("/api/harnesses", { cache: "no-store" });
 }
 
+export function getConcurrency(signal?: AbortSignal) {
+  return requestJson<ConcurrencyResponse>("/api/concurrency", {cache: "no-store", signal});
+}
+
+export function saveConcurrency(settings: ConcurrencySettings) {
+  return requestJson<ConcurrencyResponse>("/api/concurrency", {
+    method: "PUT", body: JSON.stringify(settings),
+  });
+}
+
 export interface ModelCatalog {
   models: string[];
+  options?: Record<string, {efforts: import("../types/api").ReasoningEffort[]; fast: boolean | null}>;
   source?: "sub2api";
   stale?: boolean;
 }
@@ -118,8 +131,9 @@ export function switchWorkspace(workspace: string, createIfMissing = false) {
   });
 }
 
-export async function getRoles(): Promise<RoleManifest[]> {
-  const res = await requestJson<{ roles: RoleManifest[] }>("/api/roles");
+export async function getRoles(workspace?: string, signal?: AbortSignal): Promise<RoleManifest[]> {
+  const query = workspace ? "?workspace=" + encodeURIComponent(workspace) : "";
+  const res = await requestJson<{ roles: RoleManifest[] }>("/api/roles" + query, { signal });
   return res.roles;
 }
 
@@ -144,16 +158,16 @@ export async function createProject(
   });
 }
 
-export async function getProject(projectId: string): Promise<ProjectDetailResponse> {
+export async function getProject(projectId: string, signal?: AbortSignal): Promise<ProjectDetailResponse> {
   return requestJson<ProjectDetailResponse>(
-    `/api/projects/${encodeURIComponent(projectId)}`
+    `/api/projects/${encodeURIComponent(projectId)}`, { signal }
   );
 }
 
 export function sendDialog(projectId: string, action: import("../types/api").DialogAction) {
-  const route = "plan" in action ? "execute" : "turn";
+  const route = "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
   return requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
-    {method: "POST", body: JSON.stringify(action)});
+    {method: "POST", body: JSON.stringify("resume" in action ? {sync: false, extra_rework: action.extra_rework} : action)});
 }
 
 export function checkEngine(backend: string, model: string) {
@@ -161,8 +175,8 @@ export function checkEngine(backend: string, model: string) {
     `/api/harnesses/${backend}/check?model=${encodeURIComponent(model)}`, {method:"POST"});
 }
 
-export function stopProject(projectId: string) {
-  return requestJson<{stopping: boolean}>(`/api/projects/${encodeURIComponent(projectId)}/stop`, {method: "POST"});
+export function stopProject(projectId: string, lane: "discussion" | "execution") {
+  return requestJson<{stopping: boolean}>(`/api/projects/${encodeURIComponent(projectId)}/stop?lane=${lane}`, {method: "POST"});
 }
 
 export async function submitAnswer(
@@ -213,10 +227,12 @@ export interface StreamHandlers {
     project_id: string;
     status: string;
     running: boolean;
+    executing: boolean;
+    discussing: boolean;
     current_step: number;
   }) => void;
   onOpen?: () => void;
-  onError?: () => void;
+  onError?: (closed: boolean) => void;
 }
 
 export function subscribeProjectEvents(
@@ -246,12 +262,7 @@ export function subscribeProjectEvents(
 
   source.addEventListener("project_state", (raw) => {
     try {
-      const parsed = JSON.parse((raw as MessageEvent).data) as {
-        project_id: string;
-        status: string;
-        running: boolean;
-        current_step: number;
-      };
+      const parsed = JSON.parse((raw as MessageEvent).data) as Parameters<StreamHandlers["onState"]>[0];
       handlers.onState(parsed);
     } catch {
       // Ignore malformed chunk.
@@ -263,7 +274,7 @@ export function subscribeProjectEvents(
     void getAuthStatus().then(({ authenticated }) => {
       if (!authenticated) window.dispatchEvent(new Event("pm:unauthorized"));
     }).catch(() => {});
-    handlers.onError?.();
+    handlers.onError?.(source.readyState === EventSource.CLOSED);
   };
 
   return () => {

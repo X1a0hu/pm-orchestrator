@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, ExternalLink, LogIn } from "lucide-react";
+import { Copy, ExternalLink, LogIn, SlidersHorizontal, Waypoints } from "lucide-react";
 import { checkEngine, harnessLogin } from "../api/client";
 import type { HarnessLogin, HarnessesResponse, HarnessStatus, UpdateCustomAPIPayload } from "../types/api";
 import { CloseIcon, RefreshIcon } from "./Icons";
+import { ConcurrencyForm } from "./ConcurrencyForm";
 
 export function Readiness({ status }: { status?: HarnessStatus }) {
   if (!status) return <span className="chip">待检测</span>;
@@ -45,6 +46,7 @@ interface Props {
 export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh, onClose, onSave }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [saving, setSaving] = useState(false);
+  const [limits, setLimits] = useState(false);
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -56,6 +58,13 @@ export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh,
       <h2 className="ask-card-title" id="engine-title">引擎与第三方接口配置</h2>
       <button className="icon-btn" aria-label="关闭" disabled={saving} onClick={onClose}><CloseIcon /></button>
     </div>
+    <div className="segment-row engine-pages" role="group" aria-label="配置类别">
+      <button className="segment-btn" disabled={saving} aria-pressed={!limits} onClick={() => setLimits(false)}>
+        <Waypoints size={14}/>引擎与 API</button>
+      <button className="segment-btn" disabled={saving} aria-pressed={limits} onClick={() => setLimits(true)}>
+        <SlidersHorizontal size={14}/>并发设置</button>
+    </div>
+    <div hidden={limits}>
     <section className="dialog-body">
       <div className="engine-row">
         <strong className="field-label">本机 Sub-Agent 检测</strong>
@@ -78,6 +87,8 @@ export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh,
         </div>)}
     </section>
     {engines && <APIForm data={engines} {...{onSave, saving, setSaving, probing}} />}
+    </div>
+    <ConcurrencyForm active={limits} saving={saving} setSaving={setSaving}/>
   </dialog>;
 }
 

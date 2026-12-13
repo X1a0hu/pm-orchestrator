@@ -8,6 +8,7 @@ import {
   shortHash,
   statusLabel,
 } from "../utils/format";
+import { currentOrders } from "../utils/progress";
 import { BotAvatar } from "./BotAvatar";
 import { CloseIcon } from "./Icons";
 
@@ -25,9 +26,10 @@ export function RightDrawer({
   onClose,
   onSelectBot,
 }: RightDrawerProps) {
-  const [section, setSection] = useState<"overview" | "timeline">("timeline");
+  const [section, setSection] = useState<"overview" | "timeline">("overview");
 
   if (!open) return null;
+  const orders = detail ? currentOrders(detail) : [];
 
   return (
     <aside className="right-drawer" aria-label="项目实时检查器抽屉">
@@ -48,7 +50,7 @@ export function RightDrawer({
           <div className="drawer-card">
             <span className="drawer-section-label">等待任务启动</span>
             <span className="stage-subtitle">
-              启动或选择项目后，将在此实时展示交付双账本、活跃工单与持久化审计事件流。
+              启动或选择项目后，将在此实时展示交付状态、活跃工单与持久化审计事件流。
             </span>
           </div>
         ) : (
@@ -60,7 +62,7 @@ export function RightDrawer({
                 aria-pressed={section === "overview"}
                 onClick={() => setSection("overview")}
               >
-                总账与工单
+                交付与工单
               </button>
               <button
                 type="button"
@@ -103,7 +105,7 @@ export function RightDrawer({
             ) : (
               <>
                 <div className="drawer-card">
-                  <span className="drawer-section-label">交付双账本</span>
+                  <span className="drawer-section-label">交付状态</span>
                   <div className="activity-order-row">
                     <span>代码验收</span>
                     <span
@@ -146,14 +148,14 @@ export function RightDrawer({
 
                 <div className="drawer-card">
                   <span className="drawer-section-label">
-                    活跃工单 ({detail.view.work_orders.length})
+                    本轮工单 ({orders.length})
                   </span>
-                  {detail.view.work_orders.length === 0 ? (
+                  {orders.length === 0 ? (
                     <span className="stage-subtitle">
                       方案锁定后将按交付物自动派单。
                     </span>
                   ) : (
-                    detail.view.work_orders.map((order) => (
+                    orders.map((order) => (
                       <div key={order.order_id} className="activity-order-row">
                         <button
                           type="button"

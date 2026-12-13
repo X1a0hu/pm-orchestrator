@@ -1,18 +1,26 @@
 import { useEffect, useRef, useState } from "react";
 import { PathFields } from "./WorkspaceDialog";
-import type { ChangeIntent, ConfigResponse, CreateProjectPayload } from "../types/api";
+import type {
+  ChangeIntent, ConfigResponse, CreateProjectPayload, HarnessBackend, HarnessesResponse, ProjectHarnessConfig, RoleManifest,
+} from "../types/api";
 import { CloseIcon } from "./Icons";
 import { Readiness } from "./HarnessSettingsDialog";
 import { ModelPicker } from "./ModelPicker";
-import { defaultHarness } from "../utils/format";
-import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig } from "../types/api";
+import { roleTargets, updateModel, useWorkspaceRoles } from "../utils/modelConfig";
+import { defaultHarness, modelLabel, roleLabel } from "../utils/format";
 
 const backends = ["codex", "antigravity", "custom_api"] as const;
 const labels = {codex: "Codex", antigravity: "Antigravity", custom_api: "自定义接口"};
-const roles = {pm: "项目经理", architect: "架构师", implementer: "开发", ui: "界面设计",
-  qa: "测试", security: "安全", devops: "运维", docs: "文档"};
+
+const intents = {
+  auto: ["自动判断", "根据需求和目录现状判断变更范围。"],
+  greenfield: ["从 0 新建", "在目标目录创建新项目和初始结构。"],
+  modify: ["存量修改", "在已有代码上修复问题或增加功能。"],
+  refactor: ["代码重构", "保留对外行为，对照改动前基线验证重构结果。"],
+};
 
 interface NewProjectDialogProps {
+  roles: RoleManifest[];
   engines: HarnessesResponse | null;
   onSettings: () => void;
   open: boolean;
@@ -24,7 +32,7 @@ interface NewProjectDialogProps {
 }
 
 export function NewProjectDialog({
-  engines, onSettings,
+  roles, engines, onSettings,
   open,
   initialPath,
   initialDemo,
@@ -33,48 +41,48 @@ export function NewProjectDialog({
   onCreate,
 }: NewProjectDialogProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [mode, setMode] = useState<"demo" | "live">("demo");
+  const requestRef = useRef<HTMLTextAreaElement>(null);
+  const [modeChoice, setMode] = useState<"demo" | "live" | null>(null);
+  const ready = engines?.harnesses.some(h => h.authenticated);
+  const defaultDemo = initialDemo || (!initialPath && !ready && !engines?.defaults);
+  const mode = modeChoice ?? (defaultDemo ? "demo" : "live");
   const [scenario, setScenario] = useState<string>("full_team");
   const [userRequest, setUserRequest] = useState("");
   const [interactive, setInteractive] = useState(true);
-  const [workflow, setWorkflow] = useState<"chat" | "plan">("chat");
-  const [backend, setBackend] = useState<HarnessBackend>("custom_api");
-  const [model, setModel] = useState("");
-  const [bindings, setBindings] = useState<ProjectHarnessConfig["role_bindings"]>({});
+  const [workflow, setWorkflow] = useState<"chat" | "plan">("plan");
+  const [advanced, setAdvanced] = useState(false);
+  const [override, setOverride] = useState<ProjectHarnessConfig | null>(null);
+  const harness = override ?? defaultHarness(engines);
+  const {default_backend: backend, role_bindings: bindings} = harness;
   const status = (key: HarnessBackend) => engines?.harnesses.find(h => h.backend === key);
+  const roleCount = Object.keys(bindings).length;
+  const unready = backends.filter(key => key !== backend && !status(key)?.authenticated &&
+    Object.values(bindings).some(binding => binding.backend === key));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
-  const [path, setPath] = useState(config?.workspace ?? "");
+  const [path, setPath] = useState(initialPath ?? config?.workspace ?? "");
   const [create, setCreate] = useState(false);
   const [intent, setIntent] = useState<ChangeIntent>("auto");
-  const intents = {
-    auto: ["自动判断", "根据需求和目录现状判断变更范围。"],
-    greenfield: ["从 0 新建", "在目标目录创建新项目和初始结构。"],
-    modify: ["存量修改", "在已有代码上修复问题或增加功能。"],
-    refactor: ["代码重构", "保留对外行为，对照改动前基线验证重构结果。"],
-  };
   useEffect(() => {
     if (open) {
       setPath(initialPath ?? config?.workspace ?? "");
       setCreate(false);
       setIntent("auto");
+      setWorkflow("plan");
       setError("");
     }
   }, [open, config?.workspace, initialPath]);
-  const initialized = useRef(false);
   useEffect(() => {
-    if (!open) initialized.current = false;
-    if (open && engines && !initialized.current) {
-      initialized.current = true;
-      const ready = backends.find(key => engines.harnesses.find(h => h.backend === key)?.authenticated);
-      const defaults = defaultHarness(engines);
-      setMode(initialDemo || (!initialPath && !ready && !engines?.defaults) ? "demo" : "live");
-      setBackend(defaults.default_backend);
-      setModel(defaults.default_model ?? "");
-      setBindings(defaults.role_bindings);
+    if (!open) {
+      setMode(null);
+      setOverride(null);
+      setAdvanced(false);
+    } else if (engines && !modeChoice) {
+      // Refreshing credentials must not silently switch an offline draft to live.
+      setMode(mode);
     }
-  }, [open, initialPath, initialDemo, engines]);
+  }, [open, engines, modeChoice, mode]);
 
   const scenarios = config?.demo_scenarios ?? [
     {
@@ -112,6 +120,7 @@ export function NewProjectDialog({
     if (!dialog) return;
     if (open && !dialog.open) {
       dialog.showModal();
+      requestRef.current?.focus();
     } else if (!open && dialog.open) {
       dialog.close();
     }
@@ -123,7 +132,8 @@ export function NewProjectDialog({
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (mode === "live" && !userRequest.trim()) {
-      setError("真实模型模式必须输入需求描述。");
+      setError("请填写需求描述。");
+      requestRef.current?.focus();
       return;
     }
     setError("");
@@ -133,7 +143,7 @@ export function NewProjectDialog({
         mode,
         ...(mode === "live" && {
           workflow,
-          harness_config: {default_backend: backend, default_model: model.trim() || null, role_bindings: bindings},
+          harness_config: harness,
           workspace_path: path, create_workspace_if_missing: create, change_intent: intent,
         }),
         demo_scenario: mode === "demo" ? scenario : null,
@@ -156,7 +166,8 @@ export function NewProjectDialog({
   return (
     <dialog
       ref={dialogRef}
-      className="app-dialog"
+      className="app-dialog new-project-dialog"
+      aria-labelledby="new-project-title"
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -168,7 +179,13 @@ export function NewProjectDialog({
       }}
     >
       <div className="dialog-head">
-        <h2 className="ask-card-title">新建会话</h2>
+        <h2 id="new-project-title" className="ask-card-title">新建会话</h2>
+        <div className="dialog-modes" role="group" aria-label="运行模式">
+          <button type="button" aria-pressed={mode === "live"}
+            onClick={() => { setMode("live"); setError(""); }}>真实引擎</button>
+          <button type="button" aria-pressed={mode === "demo"}
+            onClick={() => { setMode("demo"); setError(""); }}>离线演练</button>
+        </div>
         <button
           type="button"
           className="icon-btn"
@@ -181,103 +198,13 @@ export function NewProjectDialog({
 
       <form onSubmit={handleSubmit}>
         <div className="dialog-body">
-          <div className="field">
-            <span className="field-label">运行模式</span>
-            <div className="segment-row" role="group" aria-label="选择运行模式">
-              <button
-                type="button"
-                className="segment-btn"
-                aria-pressed={mode === "demo"}
-                onClick={() => {
-                  setMode("demo");
-                  setError("");
-                }}
-              >
-                离线演练（免 Key）
-              </button>
-              <button
-                type="button"
-                className="segment-btn"
-                aria-pressed={mode === "live"}
-                onClick={() => {
-                  setMode("live");
-                  setError("");
-                }}
-              >
-                真实引擎
-              </button>
-            </div>
-            <span className="field-helper">
-              {mode === "demo"
-                ? "在隔离目录与真实 SQLite 中体验完整 5 步协作、问答卡片与审批门控。"
-                : "只读 · 执行前需确认计划与写入范围"}
-            </span>
-          </div>
-
-          {open && mode === "live" && <>
-            <div className="field">
-              <div className="engine-row">
-                <span className="field-label">主执行引擎</span>
-                <button type="button" className="btn" onClick={onSettings}>配置接口 / 检测本机引擎</button>
-              </div>
-              <div className="segment-row engine-selector" role="group" aria-label="主执行引擎">
-                {backends.map(key => <button key={key} className="segment-btn" type="button"
-                  aria-pressed={backend === key} onClick={() => {
-                    if (backend !== key) { setBackend(key); setModel(""); setError(""); }
-                  }}>
-                  {labels[key]}{key === "custom_api" ? " (DeepSeek 等)" : " (本机)"}
-                  <Readiness status={status(key)} />
-                </button>)}
-              </div>
-            </div>
-            <div className="field">
-              <span className="field-label">默认模型</span>
-              <ModelPicker engines={engines} key={backend} backend={backend} value={model} label="默认模型" onChange={setModel} />
-            </div>
-            <details className="role-engines">
-              <summary className="field-label">按角色混搭引擎（可选） · {Object.keys(bindings).length} 项覆盖</summary>
-              {Object.entries(roles).map(([role, title]) => {
-                const binding = bindings[role];
-                return <div key={role} className="role-engine">
-                  <label htmlFor={`engine-${role}`} className="field-label">{title}</label>
-                  <select id={`engine-${role}`} className="select" value={binding?.backend ?? ""}
-                    onChange={e => {
-                      const next = {...bindings};
-                      if (e.target.value) next[role] = {backend: e.target.value as HarnessBackend};
-                      else delete next[role];
-                      setBindings(next);
-                    }}>
-                    <option value="">跟随项目默认</option>
-                    {backends.map(k => <option key={k} value={k}>{labels[k]}</option>)}
-                  </select>
-                  <ModelPicker key={binding?.backend ?? "inherit"} label={title + "模型"} engines={engines}
-                    disabled={!binding} backend={binding?.backend ?? backend}
-                    placeholder={binding ? undefined : "跟随项目默认"}
-                    value={binding?.model ?? ""} onChange={v => setBindings({...bindings,
-                      [role]: {...binding, model: v || null}})} />
-                </div>;
-              })}
-            </details>
-            <div className="field">
-              <span className="field-label">变更意图</span>
-              <div className="segment-row" role="group" aria-label="变更意图">
-                {(Object.keys(intents) as ChangeIntent[]).map(key => (
-                  <button key={key} type="button" className="segment-btn"
-                    aria-pressed={intent === key} onClick={() => setIntent(key)}>
-                    {intents[key][0]}
-                  </button>
-                ))}
-              </div>
-              <span className="field-helper">{intents[intent][1]}</span>
-            </div>
-            <PathFields {...{ path, setPath, create, setCreate }} />
-          </>}
-
+          {open && mode === "live" && <PathFields {...{ path, setPath, create, setCreate }} />}
           {mode === "demo" ? (
             <div className="field">
-              <label htmlFor="demo-scenario-select" className="field-label">
-                演示场景
-              </label>
+              <div className="engine-row">
+                <label htmlFor="demo-scenario-select" className="field-label">演示场景</label>
+                {!ready && <button type="button" className="btn" onClick={onSettings}>配置真实引擎</button>}
+              </div>
               <select
                 id="demo-scenario-select"
                 className="select"
@@ -291,37 +218,34 @@ export function NewProjectDialog({
                 ))}
               </select>
               <span className="field-helper">
-                {activeScenario?.description ?? ""}
+                无需密钥，在隔离目录演练。{activeScenario?.description}
               </span>
             </div>
           ) : null}
 
           <div className="field">
             <label htmlFor="new-project-request" className="field-label">
-              {mode === "demo" ? "需求描述（留空采用默认）" : "简短需求描述"}
+              {mode === "demo" ? "需求描述（留空采用默认）" : "需求描述（必填）"}
             </label>
             <textarea
+              ref={requestRef}
               id="new-project-request"
               className="textarea"
               placeholder={
                 mode === "demo"
                   ? activeScenario?.request
-                  : "例如：给列表页增加按标签筛选的接口、前端页面与回归测试"
+                  : "例如：做一个能按天安排行程的旅行助手"
               }
               value={userRequest}
               onChange={(event) => {
+                setMode(mode);
                 setUserRequest(event.target.value);
                 if (error) setError("");
               }}
-              aria-required={mode === "live"}
+              required={mode === "live"}
+              aria-invalid={mode === "live" && !!error && !userRequest.trim()}
+              aria-describedby={error ? "new-project-error" : undefined}
             />
-            <span
-              className={
-                error ? "field-helper field-helper--error" : "field-helper"
-              }
-            >
-              {error || "主 Agent 会按交付物与风险精准选角，不拉无关成员。"}
-            </span>
           </div>
 
           {mode === "demo" ? <label className="checkbox-row">
@@ -331,10 +255,37 @@ export function NewProjectDialog({
               onChange={(event) => setInteractive(event.target.checked)}
             />
             <span>启用澄清提问</span>
-          </label> : <div className="dialog-modes">
-            <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>对话</button>
-            <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>规划</button>
-          </div>}
+          </label> : <>
+            <div className="engine-options">
+              <div className="dialog-modes" role="group" aria-label="会话方式">
+                <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>先规划</button>
+                <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>只对话</button>
+              </div>
+              <span className="field-helper">
+                {workflow === "plan" ? "确认计划后才会修改文件。" : "只读讨论，随时可以生成计划。"}
+              </span>
+            </div>
+            <div className="engine-row new-project-engine">
+              <div className="engine-options">
+                <span>{modelLabel(engines, harness)}</span>
+                <Readiness status={status(backend)} />
+                {roleCount > 0 && <span>{roleCount} 个角色单独配置</span>}
+                {intent !== "auto" && <span>{intents[intent][0]}</span>}
+              </div>
+              <button type="button" className="btn" onClick={onSettings}>引擎与 API</button>
+            </div>
+            {unready.length > 0 && <span role="status" className="field-helper field-helper--error">
+              部分角色使用的引擎尚未就绪，请检查{unready.map(key => labels[key]).join("、")}。
+            </span>}
+            <details className="new-project-advanced" open={advanced}
+              onToggle={event => setAdvanced(event.currentTarget.open)}>
+              <summary className="field-label">高级设置 · 引擎、模型、角色与变更意图</summary>
+              {open && advanced && <ProjectOptions engines={engines} harness={harness}
+                roles={roles} workspace={path === config?.workspace ? undefined : path}
+                onChange={next => { setOverride(next); setError(""); }} intent={intent} setIntent={setIntent} />}
+            </details>
+          </>}
+          {error && <span id="new-project-error" role="alert" className="field-helper field-helper--error">{error}</span>}
         </div>
 
         <div className="dialog-foot">
@@ -346,10 +297,78 @@ export function NewProjectDialog({
             className="btn btn--primary"
             disabled={submitting}
           >
-            {submitting ? "正在创建…" : mode === "demo" ? "启动演示" : "发送"}
+            {submitting ? "正在创建…" : mode === "demo" ? "启动演示" : workflow === "plan" ? "生成计划" : "发送"}
           </button>
         </div>
       </form>
     </dialog>
   );
+}
+
+function ProjectOptions({engines, harness, roles, workspace, onChange, intent, setIntent}: {
+  roles: RoleManifest[];
+  workspace?: string;
+  engines: HarnessesResponse | null;
+  harness: ProjectHarnessConfig;
+  onChange: (next: ProjectHarnessConfig) => void;
+  intent: ChangeIntent;
+  setIntent: (next: ChangeIntent) => void;
+}) {
+  const {default_backend: backend, role_bindings: bindings} = harness;
+  const available = useWorkspaceRoles(roles, workspace);
+  const tuning = {effort: harness.default_effort, service_tier: harness.default_service_tier};
+  return <div className="new-project-options">
+    <div className="field">
+      <span className="field-label">主执行引擎</span>
+      <div className="segment-row engine-selector" role="group" aria-label="主执行引擎">
+        {backends.map(key => <button key={key} className="segment-btn" type="button"
+          aria-pressed={backend === key} onClick={() => {
+            if (backend !== key) {
+              onChange(updateModel(harness, "", key));
+            }
+          }}>
+          {labels[key]}{key === "custom_api" ? " (DeepSeek 等)" : " (本机)"}
+          <Readiness status={engines?.harnesses.find(h => h.backend === key)} />
+        </button>)}
+      </div>
+    </div>
+    <div className="field">
+      <span className="field-label">默认模型</span>
+      <ModelPicker engines={engines} key={backend} backend={backend} value={harness.default_model ?? ""} label="默认模型"
+        tuning={tuning} onChange={(id, options) => onChange(updateModel(harness, "", backend, id, options))} />
+    </div>
+    <details className="role-engines">
+      <summary className="field-label">按角色混搭引擎（可选） · {Object.keys(bindings).length} 项覆盖</summary>
+      {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
+      {roleTargets(available.roles, harness).map(role => {
+        const title = roleLabel(role);
+        const binding = bindings[role];
+        return <div key={role} className="role-engine">
+          <label htmlFor={`engine-${role}`} className="field-label">{title}</label>
+          <select id={`engine-${role}`} className="select" value={binding?.backend ?? ""}
+            onChange={e => onChange(updateModel(harness, role, e.target.value as HarnessBackend | ""))}>
+            <option value="">跟随项目默认</option>
+            {backends.map(k => <option key={k} value={k}>{labels[k]}</option>)}
+          </select>
+          <ModelPicker key={binding?.backend ?? "inherit"} label={title + "模型"} engines={engines}
+            disabled={!binding} backend={binding?.backend ?? backend}
+            placeholder={binding ? undefined : "跟随项目默认"}
+            value={binding?.model ?? ""} tuning={binding ? {effort: binding.effort, service_tier: binding.service_tier} : tuning}
+            onChange={(v, options) => onChange(updateModel(harness, role, binding.backend, v, options))} />
+        </div>;
+      })}
+    </details>
+    <div className="field">
+      <span className="field-label">变更意图</span>
+      <div className="segment-row" role="group" aria-label="变更意图">
+        {(Object.keys(intents) as ChangeIntent[]).map(key => (
+          <button key={key} type="button" className="segment-btn"
+            aria-pressed={intent === key} onClick={() => setIntent(key)}>
+            {intents[key][0]}
+          </button>
+        ))}
+      </div>
+      <span className="field-helper">{intents[intent][1]}</span>
+    </div>
+  </div>;
 }

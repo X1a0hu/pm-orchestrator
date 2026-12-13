@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { RefreshCw, RotateCcw, X } from "lucide-react";
+import { RefreshCw, RotateCcw, X, Zap } from "lucide-react";
 import { getModels, type ModelCatalog } from "../api/client";
-import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, RoleManifest } from "../types/api";
+import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ReasoningEffort, RoleManifest } from "../types/api";
+import { roleTargets, updateModel, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
 import { modelLabel, roleLabel } from "../utils/format";
 
 // Pickers for the same engine share a pending request and update together.
@@ -42,18 +43,28 @@ function catalog(data: HarnessesResponse, backend: HarnessBackend) {
   return cache.get(backend)!;
 }
 
+const effortNames: Record<ReasoningEffort, string> = {
+  none: "关闭", minimal: "最低", low: "低", medium: "中", high: "高", xhigh: "很高", max: "极高", ultra: "超高",
+};
+const commonEfforts: Record<HarnessBackend, ReasoningEffort[]> = {
+  codex: ["low", "medium", "high", "xhigh"],
+  antigravity: ["none", "low", "medium", "high", "xhigh", "max"],
+  custom_api: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+};
+
 interface PickerProps {
   engines: HarnessesResponse | null;
   backend: HarnessBackend;
   label: string;
   value: string;
-  onChange: (model: string) => void;
+  onChange: (model: string, tuning: ModelTuning) => void;
+  tuning: ModelTuning;
   disabled?: boolean;
   placeholder?: string;
   inheritedModel?: string | null;
 }
 
-export function ModelPicker({ engines, backend, label, value, onChange, disabled, placeholder, inheritedModel }: PickerProps) {
+export function ModelPicker({ engines, backend, label, value, onChange, tuning, disabled, placeholder, inheritedModel }: PickerProps) {
   const [manual, setManual] = useState(false);
   const status = engines?.harnesses.find(h => h.backend === backend);
   const store = engines && !disabled && status?.authenticated ? catalog(engines, backend) : idle;
@@ -70,6 +81,20 @@ export function ModelPicker({ engines, backend, label, value, onChange, disabled
   const missingDefault = gateway && fallback && !options.has(fallback);
   const unavailable = !manual && !stale && (value ? missingValue : missingDefault);
   const defaultLabel = placeholder || (status?.default_model ? "引擎默认 · " + status.default_model : "引擎默认");
+  const capabilities = (id: string) => data?.options?.[id || fallback || ""];
+  const levels = (id: string) => {
+    const supported = capabilities(id)?.efforts;
+    return supported?.length ? supported : commonEfforts[backend];
+  };
+  const efforts = levels(value);
+  const fast = capabilities(value)?.fast !== false;
+  const {effort, service_tier: tier} = tuning;
+  function selectModel(id: string) {
+    onChange(id, {
+      effort: effort && levels(id).includes(effort) ? effort : null,
+      service_tier: tier === "priority" && capabilities(id)?.fast === false ? "default" : tier,
+    });
+  }
   return <div className="model-picker">
     <div className="model-picker-row">
     <select className="select" aria-label={label} disabled={disabled}
@@ -78,7 +103,7 @@ export function ModelPicker({ engines, backend, label, value, onChange, disabled
       value={manual ? ":manual:" : value} onChange={e => {
         const v = e.target.value;
         setManual(v === ":manual:");
-        if (v !== ":manual:") onChange(v);
+        if (v !== ":manual:") selectModel(v);
       }}>
       <option value="" disabled={!!missingDefault && !stale}>{defaultLabel}{missingDefault && !stale ? "（不可用）" : ""}</option>
       {missingValue && <option value={value} disabled>{value}{stale ? "（待确认）" : "（不可用）"}</option>}
@@ -97,7 +122,29 @@ export function ModelPicker({ engines, backend, label, value, onChange, disabled
       {value || fallback} 已不可用，请重新选择模型
     </span> : gateway && !options.size ? <span className="field-helper" role="status">上游未提供可用模型</span> : null}
     {manual && !disabled && <input className="input" aria-label={label + " ID"} placeholder="模型 ID"
-      autoFocus required maxLength={256} value={value} onChange={e => onChange(e.target.value.trim())} />}
+      autoFocus required maxLength={256} value={value} onChange={e => selectModel(e.target.value.trim())} />}
+    <div className="model-tuning">
+      <label className="field field-label">思考强度
+        <select className="select" aria-label={label + "思考强度"} disabled={disabled}
+          value={effort ?? ""} onChange={e => onChange(value, {...tuning, effort: (e.target.value as ReasoningEffort) || null})}>
+          <option value="">引擎默认{status?.default_effort ? " · " + status.default_effort : ""}</option>
+          {effort && !efforts.includes(effort) && <option value={effort} disabled>{effort}（未确认）</option>}
+          {efforts.map(id => <option key={id} value={id}>{effortNames[id]} · {id}</option>)}
+        </select>
+      </label>
+      {backend === "codex" && <div className="field">
+        <span className="field-label">速度</span>
+        <div className="speed-picker" role="group" aria-label={label + "速度"}>
+          {([null, "default", "priority"] as const).map(id =>
+            <button type="button" key={id ?? "auto"} disabled={disabled || (id === "priority" && !fast)}
+              aria-pressed={(tier ?? null) === id} onClick={() => onChange(value, {...tuning, service_tier: id})}
+              title={id === "priority" ? fast ? "Fast · 可能增加用量" : "当前模型不支持 Fast" : undefined}>
+              {id === "priority" ? <><Zap size={13}/>Fast</> : id === "default" ? "标准" :
+                status?.default_service_tier === "priority" ? "默认 · Fast" : "默认"}
+            </button>)}
+        </div>
+      </div>}
+    </div>
   </div>;
 }
 
@@ -105,6 +152,7 @@ interface DialogProps {
   engines: HarnessesResponse | null;
   config: ProjectHarnessConfig;
   roles: RoleManifest[];
+  workspace?: string;
   initialRole: string;
   session: boolean;
   running: boolean;
@@ -112,7 +160,7 @@ interface DialogProps {
   onSave: (config: ProjectHarnessConfig | null) => Promise<void>;
 }
 
-export function ModelDialog({ engines, config, roles, initialRole, session, running, onSave, onClose }: DialogProps) {
+export function ModelDialog({ engines, config, roles, workspace, initialRole, session, running, onSave, onClose }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const [target, setTarget] = useState(initialRole);
   const [edited, setDraft] = useState<ProjectHarnessConfig | null>(null);
@@ -122,23 +170,19 @@ export function ModelDialog({ engines, config, roles, initialRole, session, runn
   const binding = draft.role_bindings[target];
   const backend = binding?.backend ?? draft.default_backend;
   const model = (target ? binding?.model : draft.default_model) ?? "";
-  const targets = new Set([...roles.map(r => r.id), "pm", ...Object.keys(draft.role_bindings)]);
-  if (initialRole) targets.add(initialRole);
+  const available = useWorkspaceRoles(roles, workspace);
+  const targets = roleTargets(available.roles, draft, initialRole);
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     return () => dialog.close();
   }, []);
 
-  function update(engine: HarnessBackend | "", value = "") {
-    if (!target && engine) {
-      setDraft({...draft, default_backend: engine, default_model: value || null});
-      return;
-    }
-    const next = {...draft.role_bindings};
-    if (!engine) delete next[target];
-    else next[target] = {backend: engine, model: value || null};
-    setDraft({...draft, role_bindings: next});
+  const tuning = binding ? {effort: binding.effort, service_tier: binding.service_tier}
+    : {effort: draft.default_effort, service_tier: draft.default_service_tier};
+
+  function update(engine: HarnessBackend | "", value = "", options: ModelTuning = {}) {
+    setDraft(updateModel(draft, target, engine, value, options));
   }
   async function save(next: ProjectHarnessConfig | null) {
     setBusy(true);
@@ -161,9 +205,10 @@ export function ModelDialog({ engines, config, roles, initialRole, session, runn
         <label className="field field-label">应用范围
           <select className="select" value={target} disabled={!engines} onChange={e => setTarget(e.target.value)}>
             <option value="">默认模型</option>
-            {[...targets].map(id => <option key={id} value={id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
+            {targets.map(id => <option key={id} value={id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
           </select>
         </label>
+        {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
         <label className="field field-label">执行引擎
           <select className="select" disabled={running || !engines} value={target && !binding ? "" : backend}
             onChange={e => update(e.target.value as HarnessBackend | "")}>
@@ -179,7 +224,8 @@ export function ModelDialog({ engines, config, roles, initialRole, session, runn
             backend={backend} label="模型" value={model} disabled={running || !engines}
             inheritedModel={target && !binding ? draft.default_model : undefined}
             placeholder={target && !binding ? "跟随默认 · " + modelLabel(engines, draft) : undefined}
-            onChange={v => update(target && !binding && !v ? "" : backend, v)} />
+            tuning={tuning} onChange={(v, options) =>
+              update(backend, v || (target && !binding ? draft.default_model || "" : ""), options)} />
         </div>
         {!engines && <span className="field-helper" role="status">正在检测引擎…</span>}
         {running && <span className="field-helper">会话执行中，结束后可更改模型。</span>}
@@ -189,7 +235,7 @@ export function ModelDialog({ engines, config, roles, initialRole, session, runn
         {target ? <button type="button" className="btn" disabled={!binding || busy || running} onClick={() => update("")}>
           <RotateCcw size={14}/>跟随默认
         </button> : !session && engines?.defaults ? <button type="button" className="btn" disabled={busy}
-          onClick={() => setDraft({...draft, default_model: null})}>引擎默认</button> : null}
+          onClick={() => update(draft.default_backend)}>引擎默认</button> : null}
         <button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>
         <button className="btn btn--primary" disabled={busy || running || !engines}>{busy ? "保存中…" : "保存"}</button>
       </div>

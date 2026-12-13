@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from pm_orchestrator.harnesses import RoutingAgentRunner
 from pm_orchestrator.server import create_app
 from test_multi_harness_stage_a import fakes
 
@@ -26,6 +27,15 @@ def test_custom_api(fakes):
 
 def test_mixed_web(fakes, monkeypatch):
     monkeypatch.delenv("PM_AUTH_TOKEN")
+    intake = RoutingAgentRunner.run_pm_intake
+
+    def undecided_preferences(self, **kwargs):
+        brief = intake(self, **kwargs)
+        brief.open_questions = ["Button color?", "Spacing?"]
+        brief.selected_members = [a for a in brief.selected_members if a.role_id != "qa"]
+        return brief
+
+    monkeypatch.setattr(RoutingAgentRunner, "run_pm_intake", undecided_preferences)
     (fakes.parent / "skip-release").touch()
     cfg = {"default_backend": "codex", "default_model": None, "role_bindings": {
         name: {"backend": "antigravity", "model": None} for name in ("ui", "implementer-frontend")}}
@@ -40,12 +50,17 @@ def test_mixed_web(fakes, monkeypatch):
         assert client.post("/api/projects/p/execute", json=confirm).status_code == 409
         detail = response.json()
         assert detail["current_step"] == 5 and detail["view"]["status"] == "completed", detail["events"][-2:]
+        assert not detail["brief"]["open_questions"] and detail["workflow"]["mode"] == "execute"
+        assert sum(o["role_id"] == "qa" for o in detail["view"]["work_orders"]) == 1
+        assert (fakes / "backend/new").read_text() == "ok"
         assert client.get("/api/projects").json()["projects"][0]["harness_config"] == cfg
         assert client.get("/api/projects/p").json()["harness_config"] == cfg
         stream = client.get("/api/projects/p/events/stream?once=true").text
         assert "harness.activity" in stream and "write_to_file" in stream and "never-publish-secret" not in stream
         result = client.post("/api/projects/p/iterate", json=dict(feedback="check", sync=True))
-        assert result.status_code == 200 and result.json()["view"]["status"] == "chat", result.text[:500]
+        assert result.status_code == 200 and result.json()["view"]["status"] == "completed", result.text[:500]
+        assert result.json()["messages"][-1]["kind"] == "chat"
+        assert result.json()["workflow"]["plan"] == confirm["plan"]
 
 
 def test_preflight(fakes, monkeypatch):

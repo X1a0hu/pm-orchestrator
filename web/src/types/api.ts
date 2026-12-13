@@ -155,6 +155,7 @@ export interface SpecClause {
 }
 
 export interface Proposal {
+  iteration?: number;
   instance_id: string;
   role_id: string;
   round_number: number;
@@ -197,6 +198,7 @@ export interface UnifiedSpec {
 }
 
 export interface WorkOrder {
+  phase?: string | null;
   order_id: string;
   project_id: string;
   instance_id: string;
@@ -382,16 +384,38 @@ export interface ProjectSnapshotView {
 }
 
 export type HarnessBackend = "codex" | "antigravity" | "custom_api";
+
+type ConcurrencyLimits = Record<HarnessBackend | "global_limit", number>;
+type ConcurrencyCounts = Record<HarnessBackend | "total" | "chat", number>;
+export type ConcurrencySettings = ConcurrencyLimits & { adaptive: boolean };
+export interface ConcurrencyResponse {
+  settings: ConcurrencySettings;
+  status: {
+    active: ConcurrencyCounts;
+    waiting: ConcurrencyCounts;
+    effective: ConcurrencyLimits;
+    pressure: "cpu" | "memory" | null;
+    reserved_chat: 0 | 1;
+  };
+}
+export type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+export type ServiceTier = "default" | "priority";
 export interface RoleHarnessBinding {
   backend: HarnessBackend;
   model?: string | null;
+  effort?: ReasoningEffort | null;
+  service_tier?: ServiceTier | null;
 }
 export interface ProjectHarnessConfig {
   default_backend: HarnessBackend;
   default_model?: string | null;
+  default_effort?: ReasoningEffort | null;
+  default_service_tier?: ServiceTier | null;
   role_bindings: Record<string, RoleHarnessBinding>;
 }
 export interface HarnessStatus {
+  default_effort?: ReasoningEffort | null;
+  default_service_tier?: ServiceTier | null;
   backend: HarnessBackend;
   display_name: string;
   available: boolean;
@@ -468,10 +492,19 @@ export type DialogMode = "chat" | "plan";
 export type Attachment = { name: string; mime: string; data: string };
 export type Turn = { text: string; mode: DialogMode; attachments: Attachment[] };
 export type DraftPlan = { revision: number; token: string; snapshot: string; content: string; write_scope: string[] };
-export type DialogAction = Turn | { plan: DraftPlan };
+export interface ExtraRework {
+  review_id: string;
+  snapshot_hash: string;
+  order_ids: string[];
+  attempts: number;
+  note?: string;
+}
+export type DialogAction = Turn | { plan: DraftPlan; rework_limit?: number } | { resume: true; extra_rework?: ExtraRework };
 
 export interface ProjectDetailResponse {
-  workflow: { mode: DialogMode | "execute"; plan: DraftPlan | null; consultants: string[] };
+  extra_rework_order_ids?: string[];
+  current_order_ids?: string[];
+  workflow: { mode: DialogMode | "execute"; plan: DraftPlan | null; consultants: string[]; follow_up: string };
   title: string;
   session_state: ProjectSummary["session_state"];
   harness_config: ProjectHarnessConfig;
@@ -493,6 +526,9 @@ export interface ProjectDetailResponse {
   events: ProjectEvent[];
   messages: ConversationMessage[];
   running: boolean;
+  executing: boolean;
+  discussing: boolean;
+  resume_available?: boolean;
   current_step: number;
   awaiting_input: AwaitingInput | null;
 }

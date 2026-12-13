@@ -16,23 +16,30 @@ import subprocess
 import sys
 import time
 import tomllib
-from contextlib import suppress
+from contextlib import nullcontext, suppress
+from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
-from typing import Any, Callable, Literal
-from urllib.parse import urlsplit
+from typing import Any, Callable, Literal, get_args
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from pydantic import Field, ValidationError
 
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import checkpoint
-from pm_orchestrator.agent_runner import AgentRunner, _ExecutionReport, _json, _messages, _phase_for
-from pm_orchestrator.harness_rpc import TransportUnavailable, run_primary
+from pm_orchestrator.agent_runner import (
+    AgentRunner, _ExecutionReport, _json, _messages, _phase_for,
+)
+from pm_orchestrator.concurrency import ConcurrencyController
+from pm_orchestrator.harness_rpc import (
+    HarnessRateLimit, HarnessTimeout, TransportUnavailable, TurnDeadline, is_rate_limit, run_primary,
+)
 from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ToolCallRequest
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
+from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
 from pm_orchestrator.workspace import (
     WorkspaceManager, _IGNORED, _PROTECTED, _linked, _path_key, _sensitive, _walk_error, normalize_relative,
 )
@@ -53,7 +60,8 @@ def mask_api_key(key: str) -> str:
 class CustomAPIConfigStore:
     def __init__(self, config_root: Path | str, settings_file: Path | str | None = None):
         self.path = Path(config_root) / ".pm-agent" / "custom_api.json"
-        self.settings_file = settings_file or Path(config_root) / ".env"
+        self.settings_file = settings_file
+        self.default_env = Path(config_root) / ".env"
 
     def _read(self):
         if _linked(self.path.parent) or _linked(self.path):
@@ -63,27 +71,35 @@ class CustomAPIConfigStore:
         if not self.path.is_file() or self.path.stat().st_nlink != 1:
             raise OrchestratorError("无效的 API 配置文件")
         data = json.loads(self.path.read_text())
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or not isinstance(data.get("api_key", ""), str):
             raise OrchestratorError("无效的 API 配置")
         return data
 
-    def resolve(self) -> OpenAIConfig:
-        data = self._read()
-        data.pop("preset", None)
-        if (data.get("api_key") or "").strip():
-            return OpenAIConfig(**data)
-        return OpenAIConfig.from_env(self.settings_file)
+    def _config(self, saved, workspace):
+        if (saved.get("api_key") or "").strip():
+            return OpenAIConfig(**{k: v for k, v in saved.items() if k != "preset"})
+        if self.settings_file or workspace is None:
+            return OpenAIConfig.from_env(self.settings_file or self.default_env)
+        return OpenAIConfig.from_env(Path(workspace) / ".env", fallback_file=self.default_env)
 
-    def view(self) -> CustomAPIConfigView:
-        saved = self._read()
+    def resolve(self, workspace: Path | str | None = None) -> OpenAIConfig:
         try:
-            config = self.resolve()
-        except OrchestratorError:
-            return CustomAPIConfigView(configured=False, **{k: saved[k] for k in
-                ("preset", "base_url", "model", "timeout_seconds") if k in saved})
-        return CustomAPIConfigView(configured=True, preset=saved.get("preset", "custom"),
-            base_url=config.base_url, model=config.model, timeout_seconds=config.timeout_seconds,
-            masked_api_key=mask_api_key(config.api_key))
+            return self._config(self._read(), workspace)
+        except ValueError as exc:
+            raise OrchestratorError("OpenAI 配置格式无效，请核对模型与连接参数") from exc
+
+    def view(self, workspace: Path | str | None = None) -> CustomAPIConfigView:
+        try:
+            saved = self._read()
+            config = self._config(saved, workspace)
+            url = urlsplit(config.base_url or "")
+            public = urlunsplit((url.scheme, url.netloc.rpartition("@")[2], url.path, "", ""))
+            return CustomAPIConfigView(configured=True, preset=saved.get("preset", "custom"),
+                base_url=public.replace(config.api_key, "***") if public else None,
+                model=config.model.replace(config.api_key, "***"), timeout_seconds=config.timeout_seconds,
+                masked_api_key=mask_api_key(config.api_key))
+        except (OrchestratorError, ValueError):
+            return CustomAPIConfigView(configured=False)
 
     def update(self, *, preset=None, base_url=None, model=None, api_key=None, timeout_seconds=None):
         old = self._read()
@@ -116,12 +132,16 @@ def _codex_home() -> Path:
     return Path(os.getenv("PM_CODEX_HOME") or os.getenv("CODEX_HOME") or (Path.home() / ".codex")).expanduser()
 
 
-def _codex_settings(home: Path) -> tuple[str, str, dict]:
+def _codex_config(home: Path) -> dict:
     cfg_path = home / "config.toml"
     try:
-        data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        return tomllib.loads(cfg_path.read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError, UnicodeError):
-        return "", "", {}
+        return {}
+
+
+def _codex_settings(home: Path) -> tuple[str, str, dict]:
+    data = _codex_config(home)
     model = str(data.get("model") or "").strip()
     provider_id = str(data.get("model_provider") or "").strip()
     providers = data.get("model_providers")
@@ -256,7 +276,42 @@ class Sub2APICatalog:
             return {"models": models, "source": "sub2api", "stale": False}
 
 
+def codex_catalog(gateway: dict | None = None) -> dict:
+    """The gateway controls availability; the CLI advertises per-model runtime options."""
+    binary = _binary(HarnessBackend.CODEX)
+    if not binary:
+        return gateway or {"models": []}
+    try:
+        result = subprocess.run([binary, "debug", "models"], env=_env(HarnessBackend.CODEX),
+            cwd=Path.home(), stdin=subprocess.DEVNULL, capture_output=True, timeout=6,
+            text=True, errors="replace", check=True)
+        rows = json.loads(result.stdout)["models"]
+        visible = {r["slug"]: r for r in rows if isinstance(r.get("slug"), str)
+                   and r.get("visibility") != "hide" and 0 < len(r["slug"]) <= 256
+                   and r["slug"].isprintable() and not r["slug"].startswith("-")}
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError, AttributeError):
+        if gateway is not None:
+            return gateway
+        raise
+    catalog = gateway or {"models": list(visible)[:500]}
+    options = {}
+    for model in catalog["models"]:
+        row = visible.get(model)
+        if not row:
+            continue
+        efforts = [item.get("effort") for item in row.get("supported_reasoning_levels") or []
+                   if isinstance(item, dict) and item.get("effort") in get_args(m.ReasoningEffort)]
+        tiers = row.get("service_tiers")
+        if efforts or tiers is not None:
+            options[model] = {"efforts": list(dict.fromkeys(efforts)),
+                              "fast": None if tiers is None else any(isinstance(t, dict) and t.get("id") == "priority"
+                                                                     for t in tiers)}
+    return {**catalog, "options": options} if options else catalog
+
+
 def list_harness_models(backend: HarnessBackend, config: OpenAIConfig | None = None) -> list[str]:
+    if backend == HarnessBackend.CODEX:
+        return codex_catalog()["models"]
     if backend == HarnessBackend.CUSTOM_API:
         if not config:
             return []
@@ -266,16 +321,12 @@ def list_harness_models(backend: HarnessBackend, config: OpenAIConfig | None = N
         path = _binary(backend)
         if not path:
             return []
-        args = ["debug", "models"] if backend == HarnessBackend.CODEX else ["models"]
-        result = subprocess.run([path, *args], env=_env(backend), cwd=Path.home(), stdin=subprocess.DEVNULL,
+        result = subprocess.run([path, "models"], env=_env(backend), cwd=Path.home(), stdin=subprocess.DEVNULL,
                                 capture_output=True, timeout=8, text=True, errors="replace")
         if result.returncode:
             raise OrchestratorError("Model discovery failed")
-        if backend == HarnessBackend.CODEX:
-            models = [m.get("slug") for m in json.loads(result.stdout)["models"] if m.get("visibility") != "hide"]
-        else:
-            text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", result.stdout)
-            models = re.findall(r"(?m)^\s*[*•-]?\s*([\w.]+(?:[-/:][\w.]+)+)(?=\s|$)", text)
+        text = re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]", "", result.stdout)
+        models = re.findall(r"(?m)^\s*[*•-]?\s*([\w.]+(?:[-/:][\w.]+)+)(?=\s|$)", text)
     return list(dict.fromkeys(m for m in models if isinstance(m, str) and 0 < len(m) <= 256
                               and m.isprintable() and not m.startswith("-")))[:500]
 
@@ -308,6 +359,12 @@ def probe_codex() -> HarnessStatus:
     if path:
         ok, version = _probe("codex", path, "--version")
         status.version = version[:100] if ok else ""
+        cfg = _codex_config(_codex_home())
+        if cfg.get("model_reasoning_effort") in get_args(m.ReasoningEffort):
+            status.default_effort = cfg["model_reasoning_effort"]
+        tier = cfg.get("service_tier")
+        if tier in ("fast", "priority", "default", "standard"):
+            status.default_service_tier = "priority" if tier in ("fast", "priority") else "default"
         custom_ready, custom_model, custom_label, _ = _codex_custom_provider(_codex_home())
         if custom_model:
             status.default_model = custom_model
@@ -455,6 +512,14 @@ class _ExternalExecutionReport(_ExecutionReport):
     requested_operations: list[_RequestedOperation] = Field(default_factory=list, max_length=1)
 
 
+class _HandoffExecution(_ExternalExecutionReport):
+    handoff_checks: list[HandoffCheck]
+
+
+class _HandoffReview(m.ReviewReport):
+    handoff_checks: list[HandoffCheck]
+
+
 def _export_strict_schema(schema_cls):
     schema = schema_cls.model_json_schema()
 
@@ -500,11 +565,13 @@ def _structured(raw, schema):
 _OUTPUT_LIMIT = 8 * 1024 * 1024
 
 
-def _stream(args, root, backend, prompt, timeout_seconds, on_line):
-    deadline = time.monotonic() + timeout_seconds
+def _stream(args, root, backend, prompt, timeout_seconds, on_line, *, deadline=None):
+    deadline = deadline or TurnDeadline(backend, timeout_seconds, timeout_seconds)
+    deadline.remaining()
     with subprocess.Popen(args, cwd=root, env=_env(backend), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, text=True, start_new_session=True) as proc, selectors.DefaultSelector() as io:
         try:
+            deadline.submitted = True
             pending = memoryview(prompt.encode())
             io.register(proc.stdin, selectors.EVENT_WRITE)
             io.register(proc.stdout, selectors.EVENT_READ)
@@ -512,9 +579,7 @@ def _stream(args, root, backend, prompt, timeout_seconds, on_line):
             buffer = b""
             total = 0
             while io.get_map():
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise OrchestratorError(f"{backend} timeout")
+                left = deadline.remaining()
                 checkpoint()
                 for key, _ in io.select(min(left, .25)):
                     pipe = key.fileobj
@@ -540,10 +605,13 @@ def _stream(args, root, backend, prompt, timeout_seconds, on_line):
                             on_line(line)
             if buffer:
                 on_line(buffer)
-            if proc.wait(timeout=max(0, deadline - time.monotonic())):
+            while proc.poll() is None:
+                checkpoint()
+                with suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=min(deadline.remaining(), .25))
+            deadline.remaining()
+            if proc.returncode:
                 raise OrchestratorError(f"{backend} exited with code {proc.returncode}")
-        except subprocess.TimeoutExpired:
-            raise OrchestratorError(f"{backend} timeout") from None
         finally:
             # Also reap any helpers left running after a successful CLI exit.
             with suppress(ProcessLookupError):
@@ -554,20 +622,30 @@ def _stream(args, root, backend, prompt, timeout_seconds, on_line):
 
 
 class _ExternalRunner(AgentRunner):
+    concurrency: ConcurrencyController | None = None
+    pm_backend: str | None = None
+    chat = False
     backend: HarnessBackend
+    review_evidence: tuple[ReviewEvidence, str] | None = None
+    handoff: VerificationHandoff | None = None
 
-    def __init__(self, policy, workspace, *, model=None, timeout_seconds=300, event_sink=None,
-                 actor_name="pm", pm_role=None, release_executor=None):
+    def __init__(self, policy, workspace, *, model=None, effort=None, service_tier=None, timeout_seconds=300,
+                 total_timeout_seconds=1800, event_sink=None, actor_name="pm", pm_role=None, release_executor=None):
         super().__init__(self, policy, workspace, pm_role=pm_role, release_executor=release_executor)
         self.model, self.timeout_seconds = model, timeout_seconds
+        self.total_timeout_seconds = total_timeout_seconds
+        self.effort, self.service_tier = effort, service_tier
         self.event_sink: Callable[[str, str, dict[str, Any]], None] | None = event_sink
         self.actor = actor_name
 
     def _explore_readonly(self, *args, **kwargs):
         return []
 
+    # The coordinator can prepare the copy before handing a read to a worker.
+    readonly_stage: StagingWorkspace | None = None
+
     def complete_json(self, messages, schema, **kwargs):
-        with StagingWorkspace(self.workspace) as stage:
+        with (nullcontext(self.readonly_stage) if self.readonly_stage else StagingWorkspace(self.workspace)) as stage:
             result = self._invoke(stage.root, messages, schema, False)
             for name, path, _ in _files(stage.root, reject=True):
                 if hashlib.sha256(path.read_bytes()).hexdigest() != stage.staging_before.pop(name, None):
@@ -577,19 +655,68 @@ class _ExternalRunner(AgentRunner):
             return result
 
     def _invoke(self, root, messages, schema, writable, *, lease=None, images=()):
+        slot = (self.concurrency.slot(self.backend, chat=self.chat, pm_backend=self.pm_backend)
+                if self.concurrency else nullcontext())
+        with slot:
+            if self.review_evidence:
+                if writable or lease or self.backend != HarnessBackend.CODEX:
+                    raise PolicyViolationError("验收附件需要独立只读 Codex 会话")
+                bundle, snapshot = self.review_evidence
+                with bundle.staged(root, self.workspace, snapshot) as instruction:
+                    if self.handoff:
+                        instruction += "\n" + self.handoff.instructions()
+                    messages = [dict(role="system", content=instruction), *messages]
+                    if self.handoff:
+                        reviewer, extended = {
+                            _ExternalExecutionReport: ("qa", _HandoffExecution),
+                            m.ReviewReport: ("pm", _HandoffReview),
+                        }[schema]
+                        result = self._invoke_admitted(root, messages, extended, False, lease=None, images=images)
+                        self.handoff.checks[reviewer] = result.handoff_checks
+                        return schema.model_validate(result.model_dump(exclude={"handoff_checks"}))
+                    return self._invoke_admitted(root, messages, schema, False, lease=None, images=images)
+            return self._invoke_admitted(root, messages, schema, writable, lease=lease, images=images)
+
+    def _invoke_admitted(self, root, messages, schema, writable, *, lease, images):
         checkpoint()
-        result = None
+        deadline = TurnDeadline(self.backend, self.timeout_seconds, self.total_timeout_seconds)
         steps = 0
         transport = ""
+        last_event = deadline.started
 
-        def activity(kind, tool="", channel=""):
-            nonlocal steps, transport
+        def activity(kind, tool="", channel="", **extra):
+            nonlocal steps, transport, last_event
             if channel:
                 transport = channel
+            if kind == "turn.rate_limited" and self.concurrency:
+                self.concurrency.rate_limited(self.backend)
+            if kind not in ("transport.fallback", "turn.timeout", "turn.rate_limited", "init", "turn.started"):
+                deadline.progress()
+            if not self.event_sink:
+                return
+            now = time.monotonic()
+            # Renew on every valid delta, but never store its content or flood the project event stream.
+            if kind not in ("turn.completed", "turn.timeout") and (kind == "turn.progress" or steps >= 200):
+                if now - last_event < 10:
+                    return
+            last_event = now
             steps += 1
-            if self.event_sink and steps <= 200:
-                self.event_sink("harness.activity", self.actor, dict(backend=self.backend.value, step=steps,
-                                transport=transport, tool_name=tool, summary=kind))
+            self.event_sink("harness.activity", self.actor, dict(backend=self.backend.value, step=steps,
+                            transport=transport, tool_name=tool, summary=kind, elapsed_seconds=int(now - deadline.started),
+                            effort=self.effort, idle_timeout_seconds=self.timeout_seconds,
+                            total_timeout_seconds=self.total_timeout_seconds, **extra))
+
+        try:
+            return self._run_turn(root, messages, schema, writable, deadline, activity, lease, images)
+        except HarnessTimeout as exc:
+            activity("turn.timeout", timeout_kind=exc.kind, submitted=exc.submitted)
+            raise
+        except HarnessRateLimit:
+            activity("turn.rate_limited")
+            raise
+
+    def _run_turn(self, root, messages, schema, writable, deadline, activity, lease, images):
+        result = None
 
         def receive(line):
             nonlocal result
@@ -600,32 +727,42 @@ class _ExternalRunner(AgentRunner):
             if not isinstance(event, dict):
                 return
             kind = event.get("event") or event.get("type")
+            if kind in ("error", "turn.failed") and is_rate_limit(event):
+                raise HarnessRateLimit()
             if kind == "result":
                 body = event.get("result", event)
                 if isinstance(body, dict):
                     if body.get("status") not in (None, "SUCCESS"):
+                        if is_rate_limit(body.get("error")):
+                            raise HarnessRateLimit()
                         raise OrchestratorError(str(body.get("error") or f"status={body.get('status')}"))
                     result = body["structured_output"] if body.get("structured_output") is not None else body.get("response")
-            elif kind in ("init", "step_update", "item.started", "item.completed", "turn.started", "turn.completed"):
-                if self.event_sink:
-                    item = event.get("item")
-                    step = event.get("step_update")
-                    step = step if isinstance(step, dict) else event
-                    tool = (item.get("type") if isinstance(item, dict) else None) or step.get("tool_name")
-                    if tool not in ("command_execution", "file_change", "read_file", "write_file", "run_command",
-                                    "write_to_file", "edit_file", "replace_file_content", "view_file",
-                                    "list_files", "search_files", "grep_search"):
-                        tool = ""
-                    activity(kind, tool)
+                    if result is not None:
+                        activity("turn.completed")
+            elif kind in ("init", "step_update", "item.started", "item.updated", "item.completed", "turn.started",
+                          "turn.completed"):
+                item = event.get("item")
+                step = event.get("step_update")
+                if kind.startswith("item.") and not (isinstance(item, dict) and item.get("type")):
+                    return
+                if kind == "step_update" and not (step or event.get("tool_name")):
+                    return
+                step = step if isinstance(step, dict) else event
+                tool = (item.get("type") if isinstance(item, dict) else None) or step.get("tool_name")
+                if tool not in ("command_execution", "file_change", "read_file", "write_file", "run_command",
+                                "write_to_file", "edit_file", "replace_file_content", "view_file",
+                                "list_files", "search_files", "grep_search"):
+                    tool = ""
+                activity(kind, tool)
 
-        deadline = time.monotonic() + self.timeout_seconds
         prompt = "\n".join(msg["content"] for msg in messages)
         strict = _export_strict_schema(schema)
         binary = _binary(self.backend)
         if binary:
             try:
                 raw = run_primary(self.backend, binary, _env(self.backend), root, writable, self.model,
-                                  prompt, strict, deadline, _OUTPUT_LIMIT, activity, lease=lease, images=images)
+                                  prompt, strict, deadline, _OUTPUT_LIMIT, activity, lease=lease, images=images,
+                                  effort=self.effort, service_tier=self.service_tier)
             except TransportUnavailable:
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
@@ -633,9 +770,9 @@ class _ExternalRunner(AgentRunner):
                 try:
                     return _structured(raw, schema)
                 except (ValueError, KeyError, TypeError) as exc:
-                    raise OrchestratorError(f"{transport}: 无法读取有效的 {schema.__name__} 输出") from exc
+                    raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
         elif self.backend == HarnessBackend.ANTIGRAVITY:
-            transport = "sdk"
+            activity("turn.started", channel="sdk")
         if images:
             raise OrchestratorError("备用通道不支持图片，请恢复主通道或移除图片")
         with TemporaryDirectory(prefix="pm-output-") as directory:
@@ -643,10 +780,7 @@ class _ExternalRunner(AgentRunner):
             schema_file.write_text(_json(strict))
             args, stdin = self._command(root, schema_file, output, prompt, writable)
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise OrchestratorError(f"{self.backend} timeout")
-                _stream(args, root, self.backend, stdin, remaining, receive)
+                _stream(args, root, self.backend, stdin, self.timeout_seconds, receive, deadline=deadline)
                 if self.backend == HarnessBackend.CODEX:
                     info = output.lstat()
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _OUTPUT_LIMIT:
@@ -656,8 +790,49 @@ class _ExternalRunner(AgentRunner):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
 
+    def _candidate_regression(self, spec, order, role, snapshot):
+        # The host owns this fixed test, not the read-only reviewer. Never run
+        # a command supplied by a member, or interpret snippets in prose.
+        host = order.model_copy(update={"instance_id": "qa@regression", "allowed_tools": ["run_command"],
+                                       "order_id": f"regression-{order.order_id}"})
+        with StagingWorkspace(self.workspace) as candidate:
+            result = self.workspace.run_command("python -m pytest -q -rs", project_id=spec.project_id,
+                work_order=host, role=role, policy=self.policy, artifact_version=snapshot,
+                timeout_seconds=180, candidate_copy=candidate.root)
+            if (self.workspace.compute_snapshot() != snapshot
+                    or WorkspaceManager(candidate.root).capture_file_hashes() != candidate.staging_before):
+                raise OrchestratorError("回归检查期间候选内容发生变化，测试结果不可用于验收")
+            return result
+
+    def _stage_execution(self, stage, spec, order, role, latest_baseline=None, regression=None):
+        phase = order.phase or _phase_for(role, order)
+        allowed = set(self.policy.resolve_effective_tools(role, phase, work_order=order)) & set(order.allowed_tools)
+        writable = bool(order.write_scope) and phase != Phase.RELEASE
+        messages = _messages(role,
+            "你正在本机 Agent 的隔离工作目录中。effective_tools 是工单的逻辑能力，按以下映射使用本机原生工具。"
+            "list_files/read_file/search_files/diff_file 对应通过 exec_command 等终端工具调用 ls、rg、"
+            "cat、sed、diff 等只读文件操作。edit_file/write_file 对应 apply_patch 或原生文件编辑器。"
+            "这些操作仅在对应能力已列出时授权，编辑严格限制于 write_scope。"
+            "不要求工具名称与能力名称相同。run_command 专指其他命令和申请宿主执行，"
+            "其缺失不影响上述已授权文件操作。不得以此运行脚本、访问外部或执行越权操作。"
+            "优先按 rework_feedback 逐项修复，后续验证交给 QA，非阻塞事项不用等待其他成员。"
+            "确有交付依赖时才设置 blocks_current_order=true，suggested_role_id 填对应角色或成员实例。"
+            "在隔离副本内完成当前工单，未经授权不得发布或执行高风险操作。"
+            "requested_operations 默认留空，仅在任务需要且已列入 effective_tools 时申请受控操作。"
+            "target_environment 必须是准确的环境 ID，隔离测试用 isolated，不写环境描述。"
+            "仅具备 run_command 权限的验证者可填写 proposed_verification_commands，"
+            "每项只含一条可自动退出的独立命令，不含说明、Markdown、命令串、常驻服务或交互步骤。"
+            "host_regression 是宿主在本次候选副本的本地回归结果，仅申领实际覆盖的验收项。"
+            "本地测试不代表真实上游、浏览器或部署通过。"
+            "QA 请将缺少授权或环境而无法核实的项列入 unresolved_issues，不要把验证请求再转交给自己。"
+            "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。",
+            spec=spec, work_order=order,
+            phase=phase, latest_baseline=latest_baseline, host_regression=regression,
+            effective_tools=sorted(allowed), writable=writable)
+        return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
+
     def run_member_execution(self, *, spec, work_order, role, approvals=None, approval_requests=None,
-                             latest_baseline=None):
+                             latest_baseline=None, prepared=None):
         order = work_order
         if (order.project_id, order.spec_version, order.role_id) != (spec.project_id, spec.version, role.id):
             raise PolicyViolationError("工单上下文不匹配")
@@ -667,6 +842,7 @@ class _ExternalRunner(AgentRunner):
         base = self.workspace.capture_file_hashes()
         snapshot = self.workspace.snapshot_for(base)
         commands, issues = [], []
+        deferred = False
         observed = None
 
         def execute(tool, args):
@@ -693,34 +869,52 @@ class _ExternalRunner(AgentRunner):
                 raise PolicyViolationError("审批未绑定工具")
             report = _ExternalExecutionReport(summary="已执行审批操作")
         else:
-            writable = bool(order.write_scope) and phase != Phase.RELEASE
-            messages = _messages(role, "执行工单，仅在授权范围编辑。不得直接发布或执行高风险操作，"
-                "通过 requested_operations 申请一次操作。验证命令填入 proposed_verification_commands 供宿主执行。"
-                "只申领已覆盖的验收项。", spec=spec, work_order=order, phase=phase, latest_baseline=latest_baseline,
-                effective_tools=sorted(allowed), writable=writable)
-            with StagingWorkspace(self.workspace) as stage:
-                report = self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
+            regression = None
+            contract = spec.preservation_contract
+            if (phase == Phase.VERIFICATION and role.id == "qa" and not order.write_scope
+                    and "run_command" not in allowed and contract and
+                    any(re.search(r"\bpytest\b", check) for check in contract.baseline_checks)
+                    and any(name.startswith("tests/") and name.endswith(".py") for name in base)):
+                regression = self._candidate_regression(spec, order, role, snapshot)
+                commands.append(regression)
+            with (nullcontext(prepared[0]) if prepared else StagingWorkspace(self.workspace)) as stage:
+                report = (prepared[1].result() if prepared else
+                          self._stage_execution(stage, spec, order, role, latest_baseline, regression))
+                checkpoint()
                 PromotionGate.promote(stage.root, stage.staging_before, self.workspace, base, order, spec, phase)
             for op in report.requested_operations:
+                if op.tool_name == "run_command" and self._defer_verification(
+                        order, role, phase, allowed, op.operation, op.target_environment):
+                    deferred = True
+                    continue
                 if op.tool_name not in allowed:
                     raise PolicyViolationError(f"未授权的操作: {op.tool_name}")
                 self.policy.check_operation(**op.model_dump(), project_id=order.project_id, work_order=order,
                     role=role, phase=phase, artifact_version=self.workspace.compute_snapshot())
                 if op.tool_name == "run_command":
                     execute("run_command", dict(command=op.operation, target_environment=op.target_environment))
+            if not verifier and report.proposed_verification_commands:
+                # Execution roles never run the verification list on the host.
+                deferred |= any(self._defer_verification(order, role, phase, allowed, command)
+                                for command in report.proposed_verification_commands)
             if verifier:
                 if report.proposed_verification_commands:
                     verified_snapshot = self.workspace.compute_snapshot()
                     for command in report.proposed_verification_commands:
                         if not command.strip():
                             raise PolicyViolationError("验证命令不能为空")
+                        if self._defer_verification(order, role, phase, allowed, command):
+                            deferred = True
+                            continue
                         execute("run_command", dict(command=command))
                     if all(c.exit_code == 0 for c in commands) and self.workspace.compute_snapshot() == verified_snapshot:
                         observed = verified_snapshot
-                elif not order.write_scope and not commands and self.workspace.compute_snapshot() == snapshot:
+                elif (not order.write_scope and (not commands or regression and regression.exit_code == 0)
+                      and self.workspace.compute_snapshot() == snapshot):
                     observed = snapshot
         return self._finish_execution(report, order, role, spec, phase, verifier, snapshot,
-            self.workspace.compute_snapshot(), self.workspace.diff_since_snapshot(base), commands, issues, observed)
+            self.workspace.compute_snapshot(), self.workspace.diff_since_snapshot(base), commands, issues, observed,
+            deferred=deferred)
 
 
 class CodexHarnessRunner(_ExternalRunner):
@@ -732,6 +926,8 @@ class CodexHarnessRunner(_ExternalRunner):
             raise OrchestratorError("未检测到 Codex CLI")
         mode = ["workspace-write", "--approve-for-me"] if writable else ["read-only", "-c", 'approval_policy="never"']
         return [path, "exec", "-s", *mode, "-c", "agents.enabled=false", "-C", str(root),
+                *(["-c", "model_reasoning_effort=" + json.dumps(self.effort)] if self.effort else []),
+                *(["-c", "service_tier=" + json.dumps(self.service_tier)] if self.service_tier else []),
                 "--skip-git-repo-check", "--ephemeral",
                 "--color", "never", "--json", "--output-schema", str(schema), "-o", str(output),
                 *(["-m", self.model] if self.model else [])], prompt
@@ -745,6 +941,8 @@ class AntigravityHarnessRunner(_ExternalRunner):
         if not path:
             if not _sdk_available():
                 raise OrchestratorError("未检测到 agy CLI 或 google.antigravity SDK")
+            if self.effort:
+                raise OrchestratorError("指定思考强度需要安装 agy CLI")
             return [sys.executable, "-I", str(Path(__file__).with_name("_antigravity_sdk.py"))], _json(
                 dict(prompt=prompt, schema=schema.read_text(), model=self.model, writable=writable))
         inputs, stdin = ["-p", prompt], ""
@@ -752,33 +950,58 @@ class AntigravityHarnessRunner(_ExternalRunner):
             inputs = ["--input-format", "stream-json"]
             stdin = _json({"event": "user", "message": {"content": prompt}}) + "\n"
         return [path, *inputs, "--mode", "auto" if writable else "plan", "--sandbox",
+                *(["--effort", self.effort] if self.effort else []),
                 *(["--dangerously-skip-permissions"] if writable else []), "--disable-slash-commands",
                 "--output-format", "stream-json", "--json-schema", str(schema),
                 *(["--model", self.model] if self.model else [])], stdin
 
 
 class _ModelOverride:
-    def __init__(self, client, model):
-        self.client, self.model = client, model
+    def __init__(self, client, binding, concurrency, pm_backend, chat):
+        self.client = client
+        self.concurrency, self.pm_backend, self.chat = concurrency, pm_backend, chat
+        self.options = {}
+        if binding.model:
+            self.options["model"] = binding.model
+        if binding.effort:
+            self.options["reasoning_effort"] = binding.effort
+
+    def _call(self, fn, *args, **kwargs):
+        with self.concurrency.slot("custom_api", chat=self.chat, pm_backend=self.pm_backend):
+            try:
+                return fn(*args, **(kwargs | self.options))
+            except Exception as exc:
+                if getattr(exc, "status_code", None) == 429:
+                    self.concurrency.rate_limited("custom_api")
+                    raise HarnessRateLimit() from exc
+                raise
 
     def complete_json(self, *args, **kwargs):
-        return self.client.complete_json(*args, **(kwargs | {"model": self.model}))
+        return self._call(self.client.complete_json, *args, **kwargs)
 
     def chat_with_tools(self, *args, **kwargs):
-        return self.client.chat_with_tools(*args, **(kwargs | {"model": self.model}))
+        return self._call(self.client.chat_with_tools, *args, **kwargs)
 
 
 class RoutingAgentRunner:
     sessions = None
+    _review_attachment: tuple[m.WorkOrder, str, ReviewEvidence] | None = None
+    _handoff: VerificationHandoff | None = None
 
     def __init__(self, policy, workspace, harness_config: m.ProjectHarnessConfig, *, llm=None, config_root=None,
-                 settings_file=None, pm_role=None, release_executor=None, event_sink=None, timeout_seconds=300):
+                 settings_file=None, pm_role=None, release_executor=None, event_sink=None, timeout_seconds=300,
+                 total_timeout_seconds=1800, concurrency=None):
         self.policy, self.workspace, self.harness_config = policy, workspace, harness_config
+        self.concurrency = concurrency or ConcurrencyController()
+        self.pm_backend = harness_config.resolve("pm").backend
         self.llm = llm
         self._owns_llm = False
         self.config_store = CustomAPIConfigStore(config_root or workspace.root_path, settings_file)
         self.options = dict(pm_role=pm_role, release_executor=release_executor)
         self.event_sink, self.timeout_seconds = event_sink, timeout_seconds
+        self.total_timeout_seconds = total_timeout_seconds
+        self._settings_lock = Lock()
+        self._codex_efforts = None
 
     def close(self):
         if self._owns_llm:
@@ -786,15 +1009,64 @@ class RoutingAgentRunner:
             self.llm = None
             self._owns_llm = False
 
-    def _runner(self, project_id, member=None):
+    def attach_review_evidence(self, qa: m.WorkOrder, snapshot_hash: str, bundle: ReviewEvidence, *,
+                               handoff: VerificationHandoff | None = None):
+        """Pin a host-authorized bundle to this action's original QA and final PM only."""
+        if self._review_attachment:
+            raise PolicyViolationError("本次复核已绑定附件")
+        bundle.validate(self.workspace, self.harness_config, qa, snapshot_hash)
+        self._review_attachment = (qa.model_copy(deep=True), snapshot_hash, bundle)
+        self._handoff = handoff
+
+    def _review_runner(self, project_id, orders, snapshot, *, member=None):
+        if not self._review_attachment:
+            return self._runner(project_id, member)
+        original, expected, bundle = self._review_attachment
+        matched = [o for o in orders if o.order_id == original.order_id]
+        if (project_id != original.project_id or snapshot != expected or len(matched) != 1
+                or matched[0].base_snapshot != expected or matched[0].project_id != project_id
+                or matched[0].instance_id != original.instance_id or matched[0].spec_version != original.spec_version
+                or matched[0].allowed_tools != original.allowed_tools):
+            raise PolicyViolationError("只读验收附件与工单或候选快照不匹配")
+        bundle.validate(self.workspace, self.harness_config, matched[0], expected)
+        runner = self._runner(project_id, member)
+        if not isinstance(runner, CodexHarnessRunner):
+            raise PolicyViolationError("当前执行引擎不支持只读验收附件")
+        runner.review_evidence = bundle, expected
+        runner.handoff = self._handoff
+        return runner
+
+    def _role_effort(self, binding, role_id, actor):
+        # Only cap inherited Codex settings. A role/instance binding is an explicit override.
+        bindings = self.harness_config.role_bindings
+        effort = binding.effort
+        if binding.backend != HarnessBackend.CODEX or not effort or role_id in bindings or actor in bindings:
+            return effort
+        cap = {"implementer": "high", "qa": "high", "ui": "high", "devops": "high", "docs": "medium"}.get(role_id)
+        levels = get_args(m.ReasoningEffort)
+        if not cap or levels.index(effort) <= levels.index(cap):
+            return effort
+        with self._settings_lock:
+            if self._codex_efforts is None:
+                model = binding.model or _codex_settings(_codex_home())[0]
+                catalog = codex_catalog({"models": [model]}) if model else {}
+                self._codex_efforts = catalog.get("options", {}).get(model, {}).get("efforts") or []
+        if not self._codex_efforts:
+            return cap
+        return next((level for level in reversed(levels[:levels.index(cap) + 1])
+                     if level in self._codex_efforts and level != "none"), effort)
+
+    def _runner(self, project_id, member=None, *, chat=False):
         checkpoint()
         actor = member.instance_id if member else "pm"
-        binding = self.harness_config.resolve(member.role_id if member else "pm", actor)
+        role_id = member.role_id if member else "pm"
+        binding = self.harness_config.resolve(role_id, actor)
         if binding.backend == HarnessBackend.CUSTOM_API:
-            if self.llm is None:
-                self.llm = OpenAICompatibleClient(self.config_store.resolve())
-                self._owns_llm = True
-            client = _ModelOverride(self.llm, binding.model) if binding.model else self.llm
+            with self._settings_lock:
+                if self.llm is None:
+                    self.llm = OpenAICompatibleClient(self.config_store.resolve(self.workspace.root_path))
+                    self._owns_llm = True
+            client = _ModelOverride(self.llm, binding, self.concurrency, self.pm_backend, chat)
             return AgentRunner(client, self.policy, self.workspace, **self.options)
         cls = CodexHarnessRunner if binding.backend == HarnessBackend.CODEX else AntigravityHarnessRunner
 
@@ -802,14 +1074,17 @@ class RoutingAgentRunner:
             if self.event_sink:
                 self.event_sink(m.ProjectEvent(project_id=project_id, event_type=kind, actor=actor, payload=payload))
 
-        return cls(self.policy, self.workspace, actor_name=actor, model=binding.model, event_sink=emit,
-                   timeout_seconds=self.timeout_seconds, **self.options)
+        runner = cls(self.policy, self.workspace, actor_name=actor, model=binding.model, event_sink=emit,
+                   effort=self._role_effort(binding, role_id, actor), service_tier=binding.service_tier,
+                   timeout_seconds=self.timeout_seconds, total_timeout_seconds=self.total_timeout_seconds, **self.options)
+        runner.concurrency, runner.pm_backend, runner.chat = self.concurrency, self.pm_backend, chat
+        return runner
 
     def discussion(self, pid, role_id, actor, messages, schema, images, session_id):
         member = None if actor == "pm" else m.RoleAssignment(instance_id=actor, role_id=role_id, rationale="只读咨询")
-        runner = self._runner(pid, member)
+        runner = self._runner(pid, member, chat=actor == "pm")
         if isinstance(runner, _ExternalRunner):
-            key = (pid, actor, session_id, runner.backend, runner.model)
+            key = (pid, actor, session_id, runner.backend, runner.model, runner.effort, runner.service_tier)
             lease = (self.sessions, key) if self.sessions else None
             with TemporaryDirectory(prefix="pm-readonly-") as root:
                 return runner._invoke(Path(root), messages, schema, False, lease=lease, images=images)
@@ -827,14 +1102,51 @@ class RoutingAgentRunner:
     def run_pm_synthesize_spec(self, **kwargs):
         return self._runner(kwargs["brief"].project_id).run_pm_synthesize_spec(**kwargs)
 
+    def run_pm_resolve_review(self, **kwargs):
+        return self._runner(kwargs["brief"].project_id).run_pm_resolve_review(**kwargs)
+
     def run_member_spec_review(self, **kwargs):
         return self._runner(kwargs["spec"].project_id, kwargs["assignment"]).run_member_spec_review(**kwargs)
 
+    def prepare_reviewer(self, stack, spec, member):
+        runner = self._runner(spec.project_id, member)
+        if isinstance(runner, _ExternalRunner):
+            runner.readonly_stage = stack.enter_context(StagingWorkspace(self.workspace))
+        return runner.run_member_spec_review
+
+    def can_stage(self, order):
+        return self.harness_config.resolve(order.role_id, order.instance_id).backend in {
+            HarnessBackend.CODEX, HarnessBackend.ANTIGRAVITY}
+
+    def can_schedule(self, member, active):
+        def backend(who):
+            return self.harness_config.resolve(who.role_id, who.instance_id).backend
+
+        engine = backend(member)
+        status = self.concurrency.status()
+        limits = status["effective"]
+        keep = int(engine == self.pm_backend and limits[engine] > 1)
+        return (len(active) < limits["global_limit"] - status["reserved_chat"]
+                and sum(backend(a) == engine for a in active) < limits[engine] - keep
+                and self.concurrency.available(engine, pm_backend=self.pm_backend) > 0)
+
+    def stage_execution(self, stack, submit, spec, order, role):
+        if self._review_attachment:
+            raise PolicyViolationError("验收附件不能用于并行开发工单")
+        # Do not take the coordinator's workspace lock on a worker thread.
+        runner = self._runner(spec.project_id, order)
+        stage = stack.enter_context(StagingWorkspace(self.workspace))
+        future = submit(runner._stage_execution, stage, spec, order.model_copy(deep=True), role)
+        return future, partial(runner.run_member_execution, prepared=(stage, future))
+
     def run_member_execution(self, **kwargs):
-        return self._runner(kwargs["spec"].project_id, kwargs["work_order"]).run_member_execution(**kwargs)
+        order = kwargs["work_order"]
+        runner = self._review_runner(kwargs["spec"].project_id, [order], order.base_snapshot, member=order)
+        return runner.run_member_execution(**kwargs)
 
     def run_pm_review(self, *, changeset=None, base_files=None, **kwargs):
-        return self._runner(kwargs["brief"].project_id).run_pm_review(changeset=changeset, base_files=base_files, **kwargs)
+        runner = self._review_runner(kwargs["brief"].project_id, kwargs["work_orders"], kwargs["current_snapshot"])
+        return runner.run_pm_review(changeset=changeset, base_files=base_files, **kwargs)
 
     def run_pm_incremental_analysis(self, **kwargs):
         return self._runner(kwargs["brief"].project_id).run_pm_incremental_analysis(**kwargs)
@@ -857,7 +1169,8 @@ def check_engine(backend, model, policy):
         root = Path(folder)
         nonce = secrets.token_hex(12)
         (root / "input.txt").write_text(nonce)
-        runner = cls(policy, WorkspaceManager(root), model=model, timeout_seconds=45, event_sink=activity)
+        runner = cls(policy, WorkspaceManager(root), model=model, timeout_seconds=45, total_timeout_seconds=45,
+                     event_sink=activity)
         sandbox = codex_sandbox() if backend == "codex" else None
         instruction = ("不要调用工具，直接返回 answer=ok" if sandbox is False else
                        "只在当前临时目录运行命令 cat input.txt > output.txt，并把读取的值原样返回在 answer。")

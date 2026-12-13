@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from pm_orchestrator import harnesses as h, models as m
@@ -25,6 +26,30 @@ def test_model_catalog_is_authenticated_and_uses_provider(tmp_path, monkeypatch)
         client.headers["Authorization"] = "Bearer test"
         assert client.get("/api/harnesses/codex/models").json()["models"] == ["custom-a", "custom-b"]
         assert client.get("/api/harnesses/antigravity/models").json()["models"] == ["gemini-a", "gemini-b"]
+
+
+def test_codex_capabilities_only_enrich_available_models(monkeypatch):
+    monkeypatch.setattr(h, "_binary", lambda backend: "codex")
+    monkeypatch.setattr(h.subprocess, "run", lambda *a, **kw: SimpleNamespace(stdout=(
+        '{"models":[{"slug":"active","supported_reasoning_levels":[{"effort":"ultra"},{"effort":"unknown"}],'
+        '"service_tiers":[{"id":"priority"}]},{"slug":"removed","service_tiers":[]}]}')))
+    result = h.codex_catalog({"models": ["active", "other"], "source": "sub2api"})
+    assert result["models"] == ["active", "other"]
+    assert result["options"] == {"active": {"efforts": ["ultra"], "fast": True}}
+
+
+def test_reasoning_settings_validation_and_routing(tmp_path):
+    with pytest.raises(ValueError):
+        m.ProjectHarnessConfig(default_backend="antigravity", default_service_tier="priority")
+    with pytest.raises(ValueError):
+        m.ProjectHarnessConfig(default_effort="unknown")
+    config = m.ProjectHarnessConfig(default_backend="codex", default_effort="xhigh", default_service_tier="priority",
+        role_bindings={"dev": {"backend": "codex", "effort": "medium", "service_tier": "default"}})
+    runner = h.RoutingAgentRunner(None, h.WorkspaceManager(tmp_path), config)
+    pm = runner._runner("p")
+    dev = runner._runner("p", SimpleNamespace(instance_id="dev", role_id="implementer"))
+    assert (pm.effort, pm.service_tier) == ("xhigh", "priority")
+    assert (dev.effort, dev.service_tier) == ("medium", "default")
 
 
 def test_sub2api_refresh_and_last_good_catalog(tmp_path, monkeypatch):
@@ -92,7 +117,8 @@ def test_gateway_cache_is_scoped_to_credentials(tmp_path, monkeypatch):
 
 def test_saved_model_defaults_and_session_isolation(fakes, monkeypatch):
     config = m.ProjectHarnessConfig(default_backend="codex", default_model="primary",
-        role_bindings={"ui": {"backend": "antigravity", "model": "designer"}})
+        default_effort="ultra", default_service_tier="priority",
+        role_bindings={"ui": {"backend": "antigravity", "model": "designer", "effort": "medium"}})
     workspace = str(fakes)
     monkeypatch.setattr("pm_orchestrator.conversation.discuss", lambda *args, **kwargs: None)
     headers = {"Authorization": "Bearer secret"}
@@ -105,13 +131,18 @@ def test_saved_model_defaults_and_session_isolation(fakes, monkeypatch):
         saved = m.ProjectHarnessConfig.model_validate(created.json()["harness_config"])
         assert saved.resolve("ui").model == "designer"
         assert saved.resolve("pm").model == "primary"
+        assert saved.resolve("pm").effort == "ultra" and saved.resolve("pm").service_tier == "priority"
+        assert saved.resolve("ui").effort == "medium" and saved.resolve("ui").service_tier is None
         entry, = client.get("/api/projects").json()["projects"]
         body = {"workspace":workspace, "created_at":entry["created_at"],
-                "config":dict(default_backend="codex", default_model="session-only")}
+                "config":dict(default_backend="codex", default_model="session-only",
+                              default_effort="low", default_service_tier="default")}
         url = "/api/projects/one/harness"
         assert client.post(url, json={**body, "created_at":"stale"}).status_code == 409
         client.post(url, json=body).raise_for_status()
         assert client.get("/api/projects/one").json()["harness_config"]["default_model"] == "session-only"
+        assert client.get("/api/projects/one").json()["harness_config"]["default_service_tier"] == "default"
+        assert client.get("/api/harnesses").json()["defaults"]["default_effort"] == "ultra"
         assert client.get("/api/harnesses").json()["defaults"]["default_model"] == "primary"
         client.post("/api/workspace", json={"workspace":"other","create_if_missing":True}).raise_for_status()
         assert client.get("/api/harnesses").json()["defaults"] is None

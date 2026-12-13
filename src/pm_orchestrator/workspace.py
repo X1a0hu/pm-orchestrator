@@ -6,10 +6,12 @@ import difflib
 import fnmatch
 import hashlib
 import os
+import shlex
 import shutil
 import signal
 import stat
 import subprocess
+import sys
 import time
 from contextlib import suppress
 from functools import cache, wraps
@@ -94,6 +96,51 @@ def foreign_owned(path: str, owners: dict[str, str], instance_id: str | None) ->
 
 def _linked(path: Path) -> bool:
     return path.is_symlink() or path.is_junction()
+
+
+def _check_argv(command: str) -> list[str]:
+    """A baseline entry must be one command. Never extract snippets from prose."""
+    invalid = PolicyViolationError('基线检查需要单条可执行命令，不支持说明文字、反引号或 Shell 命令串')
+    if any(c in command for c in ('\n', '\r', '\0', '`', '$(')):
+        raise invalid
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ''
+    try:
+        argv = list(lexer)
+    except ValueError as exc:
+        raise invalid from exc
+    if (not argv or not re2.fullmatch(r'[a-zA-Z0-9_./+-]+', argv[0])
+            or any(a.startswith('#') or a and all(c in lexer.punctuation_chars for c in a) for a in argv)
+            or Path(argv[0]).stem.lower() in {'bash', 'sh', 'dash', 'zsh', 'cmd', 'powershell', 'pwsh'}):
+        raise invalid
+    return argv
+
+
+def _qa_argv(command: str, root: Path, env: dict[str, str]) -> list[str]:
+    """Resolve only the requested Python tool, without adding repository directories to PATH."""
+    argv = _check_argv(command)
+    tool = argv[0]
+    search = os.pathsep.join(p for p in env.get('PATH', os.defpath).split(os.pathsep) if os.path.isabs(p))
+    if os.name == 'posix' and tool == 'uv':
+        binary = Path.home() / '.local/bin/uv'
+        if (not shutil.which(tool, path=search) and not binary.resolve().is_relative_to(root)
+                and binary.is_file() and os.access(binary, os.X_OK)):
+            return [str(binary), *argv[1:]]
+    # A venv can be repository-controlled. Only use its interpreter when the
+    # executable is the host Python, and never invoke its pytest shim.
+    venv = root / '.venv'
+    python = venv / 'bin/python'
+    if (tool in {'python', 'python3', 'pytest'} and os.name == 'posix'
+            and not _linked(venv) and not _linked(python.parent) and (venv / 'pyvenv.cfg').is_file()
+            and python.is_file() and python.samefile(sys.executable)):
+        return [str(python), *(['-m', 'pytest'] if tool == 'pytest' else []), *argv[1:]]
+    binary = shutil.which(str(root / tool) if '/' in tool else tool, path=search)
+    if not binary and tool == 'python':
+        binary = shutil.which('python3', path=search)
+    if not binary:
+        raise OrchestratorError(f'检查命令不可用：{tool}。请核对命令格式或宿主工具配置')
+    return [binary, *argv[1:]]
 
 
 def _walk_error(error: OSError) -> None:
@@ -509,7 +556,8 @@ class WorkspaceManager:
     def run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
                     timeout_seconds: int = 30, approvals: list[ApprovalDecision] | None = None,
-                    approval_requests: list[ApprovalRequest] | None = None) -> CommandExecutionRecord:
+                    approval_requests: list[ApprovalRequest] | None = None,
+                    candidate_copy: Path | None = None) -> CommandExecutionRecord:
         checkpoint()
         policy.check_operation(project_id=project_id, work_order=work_order, role=role, tool_name='run_command',
                                operation=command, target_environment=target_environment,
@@ -520,13 +568,37 @@ class WorkspaceManager:
         # Target labels never grant access to the orchestrator process's credentials.
         clean_env = {k: v for k, v in os.environ.items() if k.upper() in _BASE_ENV
                      and not k.upper().startswith(prefixes)}
+        invocation: list[str] | str = command
+        first = command.strip().split(maxsplit=1)
+        if work_order.instance_id == 'qa@baseline' or (
+                role.id == 'qa' and first and first[0] in {'python', 'python3', 'pytest', 'uv'}):
+            invocation = _qa_argv(command, self._root, clean_env)
+            # Candidate tests run with a temporary HOME. Resolve the browser
+            # cache before changing it, without inheriting credentials or ports.
+            cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+            if cache and (cache == "0" or os.path.isabs(cache)):
+                clean_env["PLAYWRIGHT_BROWSERS_PATH"] = cache
+            elif sys.platform.startswith("linux"):
+                base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
+                if base.is_absolute() and (base / "ms-playwright").is_dir():
+                    clean_env["PLAYWRIGHT_BROWSERS_PATH"] = str(base / "ms-playwright")
+        shell = isinstance(invocation, str)
+        cwd = self._root
+        if candidate_copy is not None:
+            if (shell or role.id != "qa" or work_order.instance_id != "qa@regression"
+                    or command not in {"python -m pytest -q", "python -m pytest -q -rs"}
+                    or target_environment != "isolated"):
+                raise PolicyViolationError("候选副本仅允许宿主固定的回归检查")
+            cwd = candidate_copy
+            clean_env.update(HOME=str(cwd), PYTHONPATH=str(cwd / "src"),
+                             PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
         try:
             if stop_signal.get() is None or os.name != 'posix':
-                result = subprocess.run(command, shell=True, cwd=self._root, env=clean_env, capture_output=True,
+                result = subprocess.run(invocation, shell=shell, cwd=cwd, env=clean_env, capture_output=True,
                                         text=True, errors='replace', timeout=timeout_seconds)
             else:
                 deadline = time.monotonic() + timeout_seconds
-                with subprocess.Popen(command, shell=True, cwd=self._root, env=clean_env, stdout=subprocess.PIPE,
+                with subprocess.Popen(invocation, shell=shell, cwd=cwd, env=clean_env, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, text=True, errors='replace', start_new_session=True) as proc:
                     try:
                         while True:

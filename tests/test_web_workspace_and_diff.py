@@ -165,3 +165,22 @@ def test_fixed_store_and_meta_update(tmp_path):
         assert len(cfg['recent_workspaces']) == 10
         assert client.get('/api/projects').json()['projects'][0]['workspace_path'] == str(tmp_path)
         assert client.get('/api/projects/legacy').json()['workspace_path'] == str(tmp_path)
+
+
+def test_target_roles_do_not_activate_or_create_a_workspace(tmp_path):
+    initial, target = tmp_path / 'initial', tmp_path / 'target'
+    initial.mkdir()
+    add_role(target)
+    with TestClient(create_app(initial, allowed_workspace_roots=[tmp_path])) as client:
+        def roles(path):
+            response = client.get('/api/roles', params={'workspace': str(path)})
+            response.raise_for_status()
+            return {r['id'] for r in response.json()['roles']}
+
+        assert 'custom' in roles(target)
+        assert 'custom' not in roles(initial)
+        missing = tmp_path / 'new-project'
+        assert roles(missing) == roles(initial) and not missing.exists()
+        assert client.get('/api/roles', params={'workspace': str(tmp_path.parent)}).status_code == 403
+        assert client.get('/api/health').json()['workspace'] == str(initial)
+        assert not (target / '.pm-agent/state.db').exists()

@@ -18,8 +18,10 @@ from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, Deliverable, DiffRoutingFinding,
     BaselineRun, criterion_fingerprint,
     HelpRequest, IncrementalPlan, Phase, Proposal, RequirementBrief, ReviewReport, RoleAssignment,
-    RoleManifest, SpecClause, SpecReview, StrictModel, UnifiedSpec, VerificationEvidence, WorkOrder,
+    ReviewDecision, RoleManifest, SpecClause, SpecReview, SpecStatus, StrictModel, UnifiedSpec,
+    VerificationEvidence, WorkOrder,
 )
+from pm_orchestrator.resolution import RESOLUTION_INSTRUCTION, Resolution, related_contract_ids
 
 
 class _ListFiles(StrictModel):
@@ -104,6 +106,13 @@ class _DeployRelease(StrictModel):
 
 
 _READ_TOOLS = {"list_files", "read_file", "diff_file", "search_files"}
+_EXECUTION_GUIDANCE = (
+    "只使用 effective_tools 明列的工具，在 write_scope 内交付。优先按 rework_feedback 逐项修复已指出的缺陷。"
+    "支援请求的 suggested_role_id 填已知角色 ID，未确定时留空。仅当前工单确实无法交付时才设置 "
+    "blocks_current_order=true。后续集成、独立验收与环境验证由 QA 处理，不等待下游签核。"
+    "未授权 run_command 时不得发命令，需实测时用不阻塞的 HelpRequest 请求 qa 独立验证，"
+    "needed_capability 填 independent_verification。禁止转发原命令或把未执行的检查报告为通过。"
+)
 _TOOL_ARGUMENTS = {
     "move_file": _MoveFile, "delete_file": _DeleteFile,
     "edit_file": _EditFile, "search_files": _SearchFiles, "diff_file": _DiffFile,
@@ -251,7 +260,7 @@ class AgentRunner:
     ) -> RequirementBrief:
         pm = self._pm(project_id, available_roles)
         messages = _messages(
-            pm, "将需求拆成带稳定 ID 和验证方式的验收项。一交付物一负责人，按风险信号选角，"
+            pm, "将需求拆成有稳定 ID 的可测验收项，verifiable_by 填验证人的角色或实例 ID。按风险选角，一项交付一名负责人，"
             "不拉无关角色。为每个成员分配唯一 instance_id、交付物和最小写入范围。"
             "修改代码须有能写入的开发成员；高风险另配独立验证者。已确认的范围不要重复询问。",
             project_id=project_id, user_request=user_request, available_roles=_role_catalog(available_roles),
@@ -284,16 +293,39 @@ class AgentRunner:
     ) -> UnifiedSpec:
         pm = self._pm_roles.get(brief.project_id, self.default_pm_role)
         messages = _messages(
-            pm, "整合方案，保留验收项 ID，形成指定版本的统一规格。每条条款指定唯一 owner 和必要的"
+            pm, ("用户已确认 MVP，直接根据 brief 拆解可执行工单，不需要成员重复提案。"
+                 "只安排必要的定向签核，优先让独立验证者覆盖验收项，不做全员会签。" if not proposals else "")
+            + "整合方案，保留验收项 ID，形成指定版本的统一规格。每条条款指定唯一 owner 和必要的"
             "定向评审者，在条款中注明关联 contract_id。契约含正常与异常样例，共享文件指定唯一写入人。"
             "按当前 brief 同步验收项，移除已废弃项。列明 contract_paths。change_intent 为 refactor 时必须生成"
             " preservation_contract，说明保留的接口或行为、允许的改动、基线与回归命令。"
+            "baseline_checks 和 regression_checks 每项只能是一条可独立执行、自动退出、非交互的测试命令。"
+            "禁止混入说明文字、Markdown、命令串、常驻服务或交互步骤。需人工执行的条件写入条款。"
             "仅使用 brief.selected_members 的 instance_id 指定负责人、评审和契约双方，禁止 pm 或虚构成员。"
             "单人任务无需跨角色契约。修复 prior_spec.blocked_reason 中的内部问题，不让用户处理内部签核。"
-            "逐项回应上一轮异议，user_decisions_needed 只列真正需要用户确认的产品问题。",
+            "逐项回应上一轮异议，以最新确认的计划为准。可逆细节按项目惯例决定，非必要扩展推迟。"
+            "user_decisions_needed 一次列齐所有无法安全默认的阻塞决策，不重问已确认事项，不推定额外权限。",
             brief=brief, proposals=proposals, prior_spec=prior_spec, prior_reviews=prior_reviews or [], version=version,
         )
         return self.llm.complete_json(messages, UnifiedSpec, model=pm.recommended_model if pm else None)
+
+    def run_pm_resolve_review(
+        self, *, brief: RequirementBrief, spec: UnifiedSpec, reviews: list[SpecReview],
+    ) -> Resolution:
+        pm = self._pm_roles.get(brief.project_id, self.default_pm_role)
+        objections = [dict(reviewer=r.reviewer_instance_id, feedback=f) for r in reviews
+                      for f in r.clause_feedbacks if f.decision == ReviewDecision.OBJECT]
+        disputed = {item["feedback"].clause_id for item in objections}
+        if (brief.project_id != spec.project_id or spec.user_decisions_needed or not disputed
+                or any(r.spec_version != spec.version for r in reviews)):
+            raise OrchestratorError("缺少适用当前规格的内部异议")
+        linked = related_contract_ids(spec, disputed)
+        messages = _messages(
+            pm, RESOLUTION_INSTRUCTION, brief=brief, spec_version=spec.version, clauses=spec.clauses,
+            disputed=sorted(disputed), objections=objections, preservation_contract=spec.preservation_contract,
+            editable_contracts=[c for c in spec.contracts if c.contract_id in linked],
+        )
+        return self.llm.complete_json(messages, Resolution, model=pm.recommended_model if pm else None)
 
     def run_member_spec_review(
         self, *, spec: UnifiedSpec, assignment: RoleAssignment, role: RoleManifest, round_number: int,
@@ -307,12 +339,18 @@ class AgentRunner:
                      or instance_id in c.consumer_instance_ids
                      or re.search(rf"(?<![\w-]){re.escape(c.contract_id)}(?![\w-])", clause_text, re.ASCII)]
         criteria_ids = {cid for clause in clauses for cid in clause.related_criteria_ids}
+        targeted = spec.status == SpecStatus.REVIEWING and spec.revision_reason.startswith("PM 定向修订")
+        instruction = "逐条签核给出的条款，每条恰好一次。approve 给出依据，object 写明冲突、后果及可验证的解除条件。"
+        if targeted:
+            instruction += ("仅复审本次指定条款，结合修订内容、关联样例核对上轮异议的解除条件，已解决则签核。"
+                            "其余条款沿用既有签核，不重开无关议题。PM 的裁决不替代你的独立判断。")
         messages = _messages(
-            role, "逐条签核给出的条款，每条恰好一次。approve 给出依据，object 写明冲突、后果及可验证的解除条件。",
+            role, instruction,
             reviewer_instance_id=instance_id, role_id=role.id, spec_version=spec.version,
             round_number=round_number, clauses=clauses, contracts=contracts,
             preservation_contract=spec.preservation_contract, contract_paths=spec.contract_paths,
             acceptance_criteria=[c for c in spec.acceptance_criteria if c.id in criteria_ids],
+            **({"revision_reason": spec.revision_reason} if targeted else {}),
         )
         review = self.llm.complete_json(messages, SpecReview, model=role.recommended_model)
         assigned = {clause.clause_id for clause in clauses}
@@ -352,6 +390,17 @@ class AgentRunner:
                     "artifact_version": args["artifact_version"], "message": "授权已确认，外部发布结果由调度层记录。"}
         raise PolicyViolationError(f"未注册的工具 {call.name}。")
 
+    def _defer_verification(self, order, role, phase, allowed, command, target_environment="isolated"):
+        # Only the verification need can move to QA. Never change a command's
+        # requested target or convert an approval-sensitive action into a test.
+        sensitive = getattr(self.policy, "is_sensitive_command", None)
+        if (phase not in (Phase.EXECUTION, Phase.VERIFICATION) or not sensitive
+                or not isinstance(command, str) or not command.strip()
+                or not isinstance(target_environment, str) or sensitive(command, target_environment)):
+            return False
+        return ("run_command" not in allowed or "run_command" not in
+                self.policy.resolve_effective_tools(role, phase, work_order=order, environment=target_environment))
+
     def run_member_execution(
         self, *, spec: UnifiedSpec, work_order: WorkOrder, role: RoleManifest,
         approvals: list[ApprovalDecision] | None = None, approval_requests: list[ApprovalRequest] | None = None,
@@ -371,8 +420,9 @@ class AgentRunner:
         messages = _messages(
             role, "执行当前工单。通过授权工具取得真实结果，遵守共享文件归属。恢复已审批操作时使用原始操作、"
             "环境与制品版本，再次通过受控工具校验。在本轮结束时报告完成情况和阻塞。"
-            "基线仅供比较，重构 QA 必须实际运行回归命令。",
+            "基线仅供比较，具备命令权限的重构 QA 必须实际运行回归命令。" + _EXECUTION_GUIDANCE,
             phase=phase, work_order=work_order, base_snapshot=base_snapshot,
+            effective_tools=sorted(allowed),
             latest_baseline=latest_baseline, preservation_contract=spec.preservation_contract,
             approved_operations=[r for r in bound_requests if r.approval_id in approved_ids],
             clauses=_clauses_for(spec, work_order.instance_id, role.id),
@@ -383,6 +433,7 @@ class AgentRunner:
         policy_issues: list[str] = []
         verifier = Phase.VERIFICATION in role.phases or role.id == "devops"
         observed_snapshot: str | None = None
+        deferred = False
         for _ in range(self.max_tool_steps):
             response = self.llm.chat_with_tools(messages, tools, model=role.recommended_model)
             assistant: dict[str, Any] = {"role": "assistant", "content": response.content or None}
@@ -394,6 +445,13 @@ class AgentRunner:
                 for call in response.tool_calls
             ]
             for call in response.tool_calls:
+                if call.name == "run_command" and self._defer_verification(
+                        work_order, role, phase, allowed, call.arguments.get("command"),
+                        call.arguments.get("target_environment", "isolated")):
+                    deferred = True
+                    messages.append({"role": "tool", "tool_call_id": call.id,
+                                     "content": _json({"error": "未授权，命令未执行。已记录独立验证需求，无需重复申请。"})})
+                    continue
                 try:
                     result = self._execute_tool(call, allowed, spec, work_order, role, approvals, approval_requests,
                                                 base_files)
@@ -423,11 +481,12 @@ class AgentRunner:
             policy_issues=policy_issues,
         ), _ExecutionReport, model=role.recommended_model)
         return self._finish_execution(report, work_order, role, spec, phase, verifier, base_snapshot,
-                                      result_snapshot, changed_files, commands, policy_issues, observed_snapshot)
+                                      result_snapshot, changed_files, commands, policy_issues, observed_snapshot,
+                                      deferred=deferred)
 
     @staticmethod
     def _finish_execution(report, work_order, role, spec, phase, verifier, base_snapshot,
-                          result_snapshot, changed_files, commands, policy_issues, observed_snapshot):
+                          result_snapshot, changed_files, commands, policy_issues, observed_snapshot, *, deferred=False):
         claimed = list(dict.fromkeys(c for c in report.criteria_claimed if c in work_order.criteria_ids))
         deliverable = Deliverable(
             order_id=work_order.order_id, instance_id=work_order.instance_id, role_id=role.id,
@@ -438,6 +497,18 @@ class AgentRunner:
             unresolved_issues=list(dict.fromkeys([*policy_issues, *report.unresolved_issues])),
         )
         evidence = []
+        handoffs = [h for h in deliverable.help_requests if h.needed_capability == "independent_verification"]
+        if deferred or handoffs:
+            # A model may repeat the same request in its final report. Bind
+            # the handoff to this order and keep untrusted shell text out of it.
+            deliverable.help_requests = [h for h in deliverable.help_requests if h not in handoffs]
+            deliverable.help_requests.append(HelpRequest(
+                request_id=f"verify-{uuid4().hex}", from_instance_id=work_order.instance_id,
+                work_order_id=work_order.order_id, needed_capability="independent_verification",
+                discovered_dependency=("原验证命令未获授权，未执行。" if deferred else "")
+                                      + "请独立选择合规方法核验本工单关联的验收项。",
+                suggested_role_id="qa", blocks_current_order=False))
+            return deliverable, evidence
         verification_reported = report.test_cases or report.expected_vs_actual or report.verification_passed
         if verifier and work_order.criteria_ids and (phase == Phase.VERIFICATION or commands or verification_reported):
             passed = bool(claimed) and report.verification_passed and observed_snapshot == result_snapshot
@@ -474,7 +545,9 @@ class AgentRunner:
         messages = _messages(
             pm, "按验收项审核用户意图、实际 diff 与当前快照。stale 证据只供追溯，verified 必须引用当前有效证据。"
             "比较 latest_baseline 区分既有失败与回归，基线本身不是验收证据。"
-            "区分未验证与失败，定向打回有问题的工单。代码验收与实际生产发布分别判断。",
+            "逐项填写 criteria_statuses。QA 总报告未通过时，明确发现缺陷的项标为 failed，"
+            "因条件不足而跳过或未测的项标为 unverified，分别说明原因。"
+            "定向打回有问题的工单。代码验收与实际生产发布分别判断。",
             brief=brief, spec=spec, work_orders=work_orders, deliverables=deliverables, evidence=audit_evidence,
             diff_findings=diff_findings, current_snapshot=current_snapshot, latest_baseline=latest_baseline, **review,
         )

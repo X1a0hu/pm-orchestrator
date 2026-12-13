@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { SlidersHorizontal } from "lucide-react";
+import { Network, SlidersHorizontal } from "lucide-react";
 import type {
   ConfigResponse,
   HarnessesResponse,
@@ -9,6 +9,7 @@ import type {
   RoleManifest,
 } from "../types/api";
 import { defaultHarness, engineLabel, formatTime, memberLabel, modelLabel, roleLabel } from "../utils/format";
+import { currentOrders } from "../utils/progress";
 import { SessionTree } from "./SessionTree";
 import { BotAvatar, type BotMood } from "./BotAvatar";
 import {
@@ -22,7 +23,7 @@ import {
   TasksIcon,
 } from "./Icons";
 
-export type ActiveView = "home" | "chat" | "tasks" | "spec" | "evidence";
+export type ActiveView = "home" | "chat" | "board" | "tasks" | "spec" | "evidence";
 
 
 interface SidebarProps {
@@ -119,7 +120,8 @@ export function Sidebar({
           instanceId: roleId, roleId, label: roleLabel(roleId), status: detail.running ? "in_progress" : "idle"
         }));
       }
-      for (const order of detail.view.work_orders) {
+      const orders = currentOrders(detail);
+      for (const order of orders) {
         orderStatusByInstance.set(order.instance_id, order.status);
       }
       const members = detail.brief?.selected_members ?? [];
@@ -143,7 +145,7 @@ export function Sidebar({
       }
 
       // Include dynamically added support orders (e.g., mid-run DevOps or Security review)
-      for (const order of detail.view.work_orders) {
+      for (const order of orders) {
         if (seen.has(order.instance_id)) continue;
         seen.add(order.instance_id);
         rows.push({
@@ -405,13 +407,17 @@ export function Sidebar({
         />
       </div>
 
-      {/* Bottom Utility Navigation (mirroring OpenMausBot's Tasks / Plugins / Account) */}
       <nav className="sidebar-nav" aria-label="视图切换">
         <button type="button" className="nav-row" onClick={() => onModels("")}>
           <SlidersHorizontal size={15} /><span>模型选择</span>
         </button>
         <button type="button" className="nav-row" onClick={onSettings}>
           <SparkIcon size={15} /><span>引擎与 API</span>
+        </button>
+        <button type="button" className={activeView === "board" ? "nav-row is-active" : "nav-row"}
+          aria-current={activeView === "board" ? "page" : undefined}
+          onClick={() => { onSelectView("board"); onCloseMobile(); }}>
+          <Network size={15} /><span>智能看板</span>
         </button>
         <button
           type="button"

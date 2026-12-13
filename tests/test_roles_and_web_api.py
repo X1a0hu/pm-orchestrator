@@ -250,7 +250,9 @@ def test_http_persistence_answer_approval_iteration_and_sse_replay(tmp_path):
         for frame, event in zip(frames[:-1], events[-3:], strict=True):
             tag, seq, data = frame.splitlines()
             assert tag == 'event: project_event' and seq == f"id: {event['seq']}" and json.loads(data[6:]) == event
-        assert json.loads(frames[-1].splitlines()[1][6:]) == {'project_id': 'release', 'status': 'completed', 'running': False, 'current_step': 5}
+        assert json.loads(frames[-1].splitlines()[1][6:]) == {
+            'project_id': 'release', 'status': 'completed', 'running': False, 'current_step': 5,
+            'executing': False, 'discussing': False}
         resumed = client.get('/api/projects/release/events/stream?once=true', headers={'Last-Event-ID': str(events[-1]['seq'])})
         assert resumed.text.startswith('event: project_state')
     assert (tmp_path / '.pm-agent/demos/team/frontend/matrix.json').is_file()
@@ -311,7 +313,7 @@ def test_serve_static_assets_and_spa_fallback(tmp_path, monkeypatch):
     (dist / 'index.html').write_text('<main>PM</main>')
     (dist / 'assets/main.js').write_text('const ready = true')
 
-    def run(app, host, port):
+    def run(app, host, port, *, timeout_graceful_shutdown):
         assert (host, port) == ('127.0.0.1', 8765)
         with TestClient(app) as client:
             assert client.get('/').text == client.get('/projects/deep/link').text == '<main>PM</main>'
@@ -418,7 +420,8 @@ def test_live_mode_uses_workspace_and_openai_configuration(tmp_path, monkeypatch
 
     monkeypatch.setattr(web_api.OpenAICompatibleClient, 'complete_json', intake)
     with TestClient(create_app(tmp_path)) as client:
-        response = client.post('/api/projects', json={'mode': 'live', 'user_request': '工作区权限重构', 'sync': True})
+        response = client.post('/api/projects', json={'mode': 'live', 'workflow': 'chat',
+                                                       'user_request': '工作区权限重构', 'sync': True})
         assert response.status_code == 201
         detail = response.json()
         assert detail['view']['status'] == 'chat' and detail['mode'] == 'live' and detail['demo_scenario'] is None

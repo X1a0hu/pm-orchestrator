@@ -1,0 +1,470 @@
+"""Resume a confirmed batch only at a known, locally committed checkpoint."""
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+
+from pm_orchestrator import models as m
+from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.harness_rpc import HarnessTimeout
+from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
+from pm_orchestrator.spec_review import review_targets, saved_disputes
+from pm_orchestrator.qa_recheck import QARecheck, ValidatedRecheck, _ReviewIdentity, validate_recheck
+from pm_orchestrator.rework import ReworkPlan, plan_rework, qa_rework, repair_progress, rework_limit_reason
+from pm_orchestrator.workspace import WorkspaceManager
+
+
+class ExtraRework(m.StrictModel):
+    """Explicit, bounded extension on named orders in one saved review."""
+    review_id: str
+    snapshot_hash: str
+    order_ids: list[str]
+    attempts: int = Field(default=1, ge=1, le=5, strict=True)
+    note: str = Field(default="", max_length=1200)
+
+
+_HOST_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _resumable_spec(detail: m.ProjectDetailResponse, snapshot: str, status: m.SpecStatus, *,
+                    allow_stopped: bool = False) -> m.UnifiedSpec | None:
+    """All checkpoints require an idle authorized session and a matching specification."""
+    view, flow, brief = detail.view, detail.workflow, detail.brief
+    plan = flow.plan
+    if (detail.mode != "live" or detail.session_state != "active" or detail.running
+            or detail.discussing or detail.executing or detail.awaiting_input or view.pending_approvals
+            or not (view.status == "blocked" or allow_stopped and view.status == "stopped")
+            or flow.mode != "execute" or not plan or not plan.write_scope or plan.revision != flow.revision
+            or not snapshot or snapshot != view.current_snapshot
+            or not brief or brief.project_id != view.project_id or not detail.specs):
+        return None
+    spec = detail.specs[-1]
+    if (spec.status != status or spec.project_id != view.project_id or spec.version != view.current_spec_version
+            or spec.user_decisions_needed or (status != m.SpecStatus.LOCKED and snapshot != plan.snapshot)
+            or any(op.status in {m.ExternalOpStatus.PENDING_DISPATCH, m.ExternalOpStatus.DISPATCHED_UNKNOWN}
+                   for op in detail.external_operations)):
+        return None
+    return spec
+
+
+def _matches_plan(event: m.ProjectEvent, plan: m.DraftPlan) -> bool:
+    return (event.payload.get("revision") == plan.revision and event.payload.get("scope") == plan.write_scope
+            and event.payload.get("snapshot") == plan.snapshot)
+
+
+def can_resume_review(detail: m.ProjectDetailResponse, snapshot: str) -> bool:
+    """Match a signed, blocked review to the exact draft the user confirmed."""
+    spec = _resumable_spec(detail, snapshot, m.SpecStatus.BLOCKED)
+    if not spec or any(o.spec_version == spec.version for o in detail.view.work_orders):
+        return False
+    confirmed = next((e for e in reversed(detail.events) if e.event_type == "plan.confirmed"), None)
+    if not confirmed or not _matches_plan(confirmed, detail.workflow.plan):
+        return False
+    events = [e for e in detail.events if e.seq > confirmed.seq]
+    if any(e.event_type in {"batch.started", "spec.locked", "approval.requested", "project.stopped"} for e in events):
+        return False
+    blocked = next((e for e in reversed(events) if e.event_type == "spec.blocked"), None)
+    return bool(blocked and saved_disputes(detail, blocked))
+
+
+def can_resume_planning(detail: m.ProjectDetailResponse, snapshot: str) -> bool:
+    """Only reopen the interrupted PM synthesis after a fully recorded first review."""
+    spec = _resumable_spec(detail, snapshot, m.SpecStatus.REVIEWING)
+    view, brief = detail.view, detail.brief
+    if (not spec or spec.version != 1 or len(detail.specs) != 1 or brief.open_questions
+            or view.work_orders or detail.baseline_runs or detail.deliverables or detail.evidence
+            or detail.approval_requests or detail.approval_decisions or detail.external_operations
+            or view.code_accepted or view.deployed_to_production):
+        return False
+
+    backend = detail.harness_config.resolve("pm").backend
+    if backend not in {m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
+        return False
+    failure = next((e for e in reversed(detail.events) if e.event_type == "project.error"), None)
+    if not failure or failure.actor != "system":
+        return False
+    if "interruption" in failure.payload:
+        if (failure.payload.get("backend") != backend or failure.payload.get("submitted") is not True
+                or failure.payload["interruption"] not in ("channel_closed", "idle", "total")):
+            return False
+    # Existing sessions only persisted human-readable transport errors.
+    elif failure.payload.get("error") not in {
+        f"{backend} 主通道中断或超时，任务已发送，未自动重试",
+        f"{backend} 主通道中断，任务已发送，未自动重试",
+        str(HarnessTimeout(backend, "idle", True)), str(HarnessTimeout(backend, "total", True)),
+    }:
+        return False
+
+    confirmed = [e for e in detail.events if e.event_type == "plan.confirmed"]
+    reviewing = [e for e in detail.events if e.event_type == "spec.reviewing"]
+    if len(confirmed) != 1 or len(reviewing) != 1:
+        return False
+    auth, review = confirmed[0], reviewing[0]
+    if (not _matches_plan(auth, detail.workflow.plan) or review.payload.get("round") != 1
+            or review.payload.get("version") != 1 or not auth.seq < review.seq < failure.seq):
+        return False
+    if any(e.event_type in {"batch.started", "spec.locked", "spec.blocked", "project.stopped", "iteration.planned"}
+           or e.seq > failure.seq and e.event_type in {"project.resumed", "project.planning", "spec.synthesizing"}
+           for e in detail.events):
+        return False
+
+    # Legacy sessions have no spec.synthesizing marker. Require evidence that
+    # *PM*, not a member reviewer, started a turn after every saved signature.
+    started = next((e for e in reversed(detail.events) if e.event_type == "harness.activity"
+                    and e.payload.get("lane") != "discussion" and e.payload.get("summary") == "turn.started"
+                    and e.seq < failure.seq), None)
+    if not started or started.actor != "pm" or started.payload.get("backend") != backend:
+        return False
+    try:
+        targets = review_targets(spec, brief.selected_members)
+    except OrchestratorError:
+        return False
+    expected = {name for name, clauses in targets.items() if clauses}
+    roles = {member.instance_id: member.role_id for member in brief.selected_members}
+    reviews = detail.spec_reviews.get("1", [])
+    signed = [e.actor for e in detail.events if e.event_type == "spec.feedback"
+              and e.payload.get("version") == 1 and review.seq < e.seq < started.seq]
+    return (bool(expected) and len(reviews) == len(signed) == len(expected)
+            and {r.reviewer_instance_id for r in reviews} == set(signed) == expected
+            and all(r.spec_version == 1 and r.round_number == 1 and r.role_id == roles[r.reviewer_instance_id]
+                    for r in reviews)
+            and any(f.decision == m.ReviewDecision.OBJECT for r in reviews for f in r.clause_feedbacks))
+
+
+def _confirmed_batch(detail: m.ProjectDetailResponse, plan: m.DraftPlan):
+    """Recheck persisted authorization and batch boundaries before any retry."""
+    batch, orders = detail.view.current_batch(detail.events)
+    auth = next((e for e in reversed(detail.events) if e.event_type == "plan.confirmed"), None)
+    if (not batch or not auth or auth.seq >= batch.seq or not _matches_plan(auth, plan)
+            or batch.payload.get("batch_base_snapshot") != plan.snapshot):
+        return None, []
+    ids = {order.order_id for order in orders}
+    if (any(a.work_order_id in ids for a in detail.approval_requests)
+            or any(op.work_order_id in ids for op in detail.external_operations)):
+        return None, []
+    return batch, orders
+
+
+def _before_limit_block(order, events, batch, review, report):
+    """Reconstruct a submitted order for planning only. The grant still selects who may edit."""
+    if (order.status != m.WorkOrderStatus.BLOCKED or order.phase != m.Phase.EXECUTION
+            or not order.max_reworks or order.rework_count > order.max_reworks):
+        return order
+    stalled = order.rework_count < order.max_reworks
+    if stalled and repair_progress(order, report, events)["streak"] < 2:
+        return order
+    changes = [text for item in report.rework_instructions if item.order_id == order.order_id
+               for text in (item.reason, *item.required_changes)]
+    if not changes or order.blocked_reason != rework_limit_reason(changes, stalled=stalled):
+        return order
+    history = [e for e in events if e.seq > batch.seq and e.payload.get("order_id") == order.order_id
+               and e.event_type.startswith("work.") and e.event_type != "work.rework_limit"]
+    if len(history) < 2:
+        return order
+    finished, block = history[-2:]
+    if (not finished.seq < review.seq < block.seq
+            or any(e.project_id != order.project_id or e.actor != order.instance_id for e in (finished, block))
+            or finished.event_type != "work.finished"
+            or finished.payload.get("status") != m.WorkOrderStatus.AWAITING_REVIEW
+            or block.event_type != "work.blocked" or block.payload.get("transient") is not False
+            or block.payload.get("reason") != order.blocked_reason):
+        return order
+    return order.model_copy(update={"status": m.WorkOrderStatus.AWAITING_REVIEW, "blocked_reason": ""})
+
+
+def _reviewed_batch(detail: m.ProjectDetailResponse, snapshot: str):
+    spec = _resumable_spec(detail, snapshot, m.SpecStatus.LOCKED)
+    report = detail.view.latest_review
+    if (not spec or detail.view.code_accepted or not report or snapshot != report.snapshot_hash
+            or report.project_id != detail.view.project_id or spec.version != report.spec_version):
+        return None
+    batch, active = _confirmed_batch(detail, detail.workflow.plan)
+    review = next((e for e in reversed(detail.events) if e.event_type == "project.reviewed"), None)
+    if (not batch or not review or batch.seq >= review.seq
+            or review.payload.get("snapshot") != snapshot or review.payload.get("verdict") != report.verdict
+            or any(e.seq > review.seq and e.event_type in {"project.resumed", "work.started", "work.rework",
+                   "project.stopped", "project.error", "approval.requested"} for e in detail.events)):
+        return None
+    if any(o.spec_version != spec.version or o.phase == m.Phase.RELEASE or
+           o.status == m.WorkOrderStatus.IN_PROGRESS for o in active):
+        return None
+    return batch, active, review
+
+
+def _validate_qa_recheck(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, grant: QARecheck):
+    report = detail.view.latest_review
+    same = grant.evidence_approval and report and report.verdict == m.AuditVerdict.BLOCKED
+    saved = _reviewed_batch(detail, grant.snapshot_hash if same else grant.previous_snapshot)
+    return validate_recheck(detail, workspace, grant, saved, _HOST_ROOT)
+
+
+def pending_qa_recheck(detail: m.ProjectDetailResponse, workspace: WorkspaceManager,
+                       grant: QARecheck) -> m.WorkOrder | None:
+    validated = _validate_qa_recheck(detail, workspace, grant)
+    return validated.order if validated else None
+
+
+def pending_rework(detail: m.ProjectDetailResponse, snapshot: str,
+                   extra: ExtraRework | None = None) -> ReworkPlan | None:
+    saved = _reviewed_batch(detail, snapshot)
+    if not saved:
+        return None
+    batch, active, review = saved
+    report = detail.view.latest_review
+    selected = set(extra.order_ids) if extra else set()
+    if not extra and any(e.seq > batch.seq and e.event_type == "project.resumed"
+                         and e.payload.get("phase") == "qa_recheck" for e in detail.events):
+        # A negative recheck is a decision point, not an ordinary repair checkpoint.
+        return None
+    if extra and report.verdict == m.AuditVerdict.BLOCKED:
+        result = qa_rework(active, report, detail.events, detail.deliverables, detail.evidence, selected)
+        if not result:
+            return None
+    else:
+        if extra and report.verdict == m.AuditVerdict.CHANGES_REQUESTED:
+            active = [_before_limit_block(o, detail.events, batch, review, report) for o in active]
+        result = plan_rework(active, report, detail.events, detail.deliverables, detail.evidence, extra_ids=selected)
+    if extra is not None:
+        if (extra.review_id != report.review_id or extra.snapshot_hash != snapshot
+                or not selected or len(selected) != len(extra.order_ids) or not selected <= result.exhausted.keys()
+                or any(selected.intersection(e.payload.get("extra_rework_ids", []))
+                       and (e.payload.get("review_id") == report.review_id or e.payload.get("snapshot") == snapshot)
+                       for e in detail.events if e.event_type == "project.resumed")):
+            return None
+        members = {a.instance_id: a for a in detail.brief.selected_members}
+        for order in active:
+            if order.order_id not in selected and order.order_id not in result.held_docs:
+                continue
+            member = members.get(order.instance_id)
+            if (not member or member.role_id != order.role_id or member.read_only or not order.write_scope
+                    or not set(order.write_scope) <= set(member.write_scope)
+                    or order.phase != m.Phase.EXECUTION):
+                return None
+            if order.order_id in result.held_docs:
+                continue
+            if (order.status != m.WorkOrderStatus.AWAITING_REVIEW
+                    or (order.rework_count != order.max_reworks and order.order_id not in result.stalled)
+                    or not order.max_reworks):
+                return None
+            result.repairs[order.order_id] = result.exhausted.pop(order.order_id)
+            result.progress[order.order_id] = repair_progress(order, report, [])
+    return result if result.repairs else None
+
+
+def available_rework(detail: m.ProjectDetailResponse, snapshot: str) -> list[str]:
+    """Advertise only grants that the resume endpoint would admit right now."""
+    saved = _reviewed_batch(detail, snapshot)
+    if not saved:
+        return []
+    _, orders, _ = saved
+    report = detail.view.latest_review
+    targets = {r.order_id for r in report.rework_instructions}
+    ids = [o.order_id for o in orders if o.order_id in targets and o.phase == m.Phase.EXECUTION
+           and o.write_scope and (o.rework_count == o.max_reworks or
+                                  repair_progress(o, report, detail.events)["streak"] >= 2)]
+    def valid(selected):
+        grant = ExtraRework(review_id=report.review_id, snapshot_hash=snapshot, order_ids=selected)
+        return pending_rework(detail, snapshot, grant) is not None
+    if not ids or valid(ids):
+        return ids
+    if report.verdict == m.AuditVerdict.BLOCKED:
+        return []
+    return [oid for oid in ids if valid([oid])]
+
+
+def _unstarted_repairs(detail, snapshot, active, batch):
+    """Resume a failed capability negotiation before any tool or file operation ran."""
+    marker = next((e for e in reversed(detail.events) if e.event_type == "project.resumed"), None)
+    if (not marker or marker.seq < batch.seq or marker.payload.get("phase") != "rework"
+            or marker.payload.get("snapshot") != snapshot or detail.view.status != "blocked"):
+        return []
+    events = [e for e in detail.events if e.seq > marker.seq]
+    repairs = {e.payload["order_id"] for e in events if e.event_type == "work.rework"}
+    if (not repairs or repairs != set(marker.payload.get("order_ids", [])) or not repairs <= active.keys()
+            or not any(e.event_type == "project.reviewed" and e.payload.get("snapshot") == snapshot for e in events)):
+        return []
+    retry = []
+    for oid, order in active.items():
+        if (order.project_id != detail.view.project_id or order.spec_version != detail.view.current_spec_version
+                or order.phase not in {m.Phase.EXECUTION, m.Phase.VERIFICATION}):
+            return []
+        if order.status == m.WorkOrderStatus.PENDING or (
+                order.status == m.WorkOrderStatus.REWORK and oid in repairs):
+            continue
+        if order.status != m.WorkOrderStatus.BLOCKED or oid not in repairs:
+            return []
+        if detail.harness_config.resolve(order.role_id, order.instance_id).backend not in {
+                m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
+            return []
+        attempt = [e for e in events if e.actor == order.instance_id]
+        starts = [e for e in attempt if e.event_type == "work.started"]
+        failures = [e for e in attempt if e.event_type == "work.blocked"]
+        if (len(starts) != 1 or starts[0].payload.get("order_id") != oid
+                or starts[0].payload.get("snapshot") != snapshot or len(failures) != 1
+                or failures[0].payload.get("reason") != order.blocked_reason
+                or not any(e.event_type == "help.unresolved" and e.payload.get("blocking") for e in attempt)
+                or any(e.payload.get("tool_name") for e in attempt if e.event_type == "harness.activity")):
+            return []
+        last = next((d for d in reversed(detail.deliverables) if d.order_id == oid), None)
+        if (not last or last.result_snapshot != snapshot or last.self_check_commands
+                or not any(h.blocks_current_order and any(key in h.needed_capability + h.discovered_dependency
+                           for key in ("文件工具", "文件读取", "文件访问", "read_file", "effective_tools",
+                                       "workspace_file_access")) for h in last.help_requests)):
+            return []
+        retry.append(order)
+    return retry
+
+
+def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.WorkOrder]:
+    spec = _resumable_spec(detail, snapshot, m.SpecStatus.LOCKED, allow_stopped=True)
+    if not spec:
+        return []
+    view, plan = detail.view, detail.workflow.plan
+    batch, orders = _confirmed_batch(detail, plan)
+    if not batch:
+        return []
+    active = {o.order_id: o for o in orders}
+    retry = _unstarted_repairs(detail, snapshot, active, batch)
+    if retry:
+        return retry
+    # An interrupted worker may have touched files before returning a delivery.
+    # Never treat a new snapshot recorded by an exception handler as a checkpoint.
+    deliveries = {d.order_id for d in detail.deliverables if d.order_id in active}
+    last = next((d for d in reversed(detail.deliverables) if d.order_id in active), None)
+    if snapshot != (last.result_snapshot if last else plan.snapshot):
+        return []
+    started, blocked = {}, {}
+    stopped = False
+    for event in detail.events:
+        if event.seq <= batch.seq:
+            continue
+        if event.event_type == "work.started":
+            started[event.payload.get("order_id")] = event
+        elif event.event_type == "work.blocked":
+            blocked[event.payload.get("order_id")] = event
+        elif event.event_type == "project.stopped":
+            stopped = True
+        elif event.event_type == "review.invalidated":
+            return []
+    if view.status == "stopped" and not stopped:
+        return []
+    pending = []
+    for oid, order in active.items():
+        if (order.project_id != view.project_id or order.spec_version != spec.version
+                or order.phase not in {m.Phase.EXECUTION, m.Phase.VERIFICATION}):
+            return []
+        if order.status in {m.WorkOrderStatus.ACCEPTED, m.WorkOrderStatus.AWAITING_REVIEW}:
+            if oid not in deliveries:
+                return []
+            continue
+        if oid in deliveries:
+            return []
+        if order.status == m.WorkOrderStatus.PENDING and oid not in started:
+            pending.append(order)
+            continue
+        start, failure = started.get(oid), blocked.get(oid)
+        if (order.status != m.WorkOrderStatus.BLOCKED or not failure or not start or failure.seq <= start.seq
+                or start.actor != order.instance_id or failure.actor != order.instance_id
+                or start.payload.get("version") != spec.version or failure.payload.get("reason") != order.blocked_reason):
+            return []
+        backend = detail.harness_config.resolve(order.role_id, order.instance_id).backend
+        if backend not in {m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
+            return []
+        # Earlier releases did not record a typed timeout. Only accept the exact
+        # staging-runner interruption, never a partial match on user or tool text.
+        if failure.payload.get("transient") is not True and order.blocked_reason not in {
+            f"{backend} 主通道中断或超时，任务已发送，未自动重试",
+            f"{backend} 主通道中断，任务已发送，未自动重试",
+        }:
+            return []
+        pending.append(order)
+    if view.status == "blocked" and not any(o.status == m.WorkOrderStatus.BLOCKED for o in pending):
+        return []
+    return pending
+
+
+@dataclass(frozen=True)
+class ResumePlan:
+    phase: Literal["review", "planning", "rework", "orders", "qa_recheck"]
+    members: list[m.RoleAssignment] | list[m.WorkOrder]
+    repair: ReworkPlan | None = None
+    recheck: ValidatedRecheck | None = None
+
+
+def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, *, snapshot: str | None = None,
+                   review_command: str = "", extra: ExtraRework | None = None,
+                   qa_recheck: QARecheck | None = None) -> ResumePlan | None:
+    """Select the same checkpoint for display, request admission and execution under the lock."""
+    if qa_recheck:
+        check = _validate_qa_recheck(detail, workspace, qa_recheck)
+        if not check or extra or review_command:
+            raise WorkspaceChangedError("只读补验必须匹配原 QA 工单、终审、授权清单及候选快照")
+        return ResumePlan("qa_recheck", [check.order], recheck=check)
+
+    if snapshot is None:
+        snapshot = workspace.compute_snapshot()
+    if not extra and can_resume_review(detail, snapshot):
+        return ResumePlan("review", detail.brief.selected_members)
+    if review_command:
+        raise WorkspaceChangedError("当前没有可直接恢复的技术评审，请核对工作区与待决事项")
+    if not extra and can_resume_planning(detail, snapshot):
+        return ResumePlan("planning", detail.brief.selected_members)
+    if repair := pending_rework(detail, snapshot, extra):
+        _, active = detail.view.current_batch(detail.events)
+        return ResumePlan("rework", active, repair=repair)
+    if extra:
+        raise WorkspaceChangedError("请核对当前终审、候选快照和已暂停的原工单。QA 要求同时修复的依赖需一起选择。")
+    orders = resume_orders(detail, snapshot)
+    return ResumePlan("orders", orders) if orders else None
+
+
+def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None = None,
+           qa_recheck: QARecheck | None = None):
+    # Re-read after acquiring the workspace lock: another project may have
+    # changed the files while this request was waiting for its execution lane.
+    detail = pm.store.get_project_detail(pid)
+    decision = resolve_resume(detail, pm.workspace, review_command=review_command, extra=extra, qa_recheck=qa_recheck)
+    if not decision:
+        raise WorkspaceChangedError("没有可安全恢复的断点，或工作区已变更")
+    if decision.recheck:
+        return decision.recheck.run(pm)
+    checkpoint()
+    snapshot = detail.view.current_snapshot
+    plan = detail.workflow.plan
+    pm.workspace.authorized_scope = plan.write_scope
+    if decision.phase in {"review", "planning"}:
+        if review_command:
+            pm._message(pid, "answer", review_command, role="user", actor="user", mode="review")
+        pm._event(pid, "project.resumed", phase=decision.phase,
+                  snapshot=snapshot, version=detail.view.current_spec_version)
+        brief = detail.brief.model_copy(update={"user_request": (
+            f"仅执行以下已确认计划，不扩大范围：\n{plan.content}\n写入范围：{plan.write_scope}\n"
+            "按当前签核意见修正规格，保留条款 ID，逐项处理异议。")})
+        pm._plan_and_execute(brief, confirmed=True, resume_review=detail)
+        return
+    brief, spec = pm._context(pid)
+    orders = decision.members
+    if repair := decision.repair:
+        pm._event(pid, "project.resumed", phase="rework", snapshot=snapshot, version=spec.version,
+                  order_ids=list(repair.repairs), review_id=detail.view.latest_review.review_id,
+                  extra_rework_ids=extra.order_ids if extra else [], attempts=extra.attempts if extra else 0)
+        if extra:
+            for order in orders:
+                if order.order_id in extra.order_ids:
+                    order.max_reworks = order.rework_count + extra.attempts
+                    order.rework_feedback.append(f"用户仅授权本次追加修复，最多 {extra.attempts} 次。按最新审查逐项修改和补测，"
+                                                 "不扩大文件范围，不访问外部服务，不发布。")
+                    if extra.note.strip():
+                        order.rework_feedback.append("补充复现信息（仅限已确认范围）：" + extra.note.strip())
+        if not pm._schedule_rework(pid, orders, repair):
+            raise OrchestratorError("没有可安全派发的返工单")
+        pm._advance(brief, spec)
+        return
+    for order in orders:
+        if order.status == m.WorkOrderStatus.BLOCKED:
+            order.status, order.blocked_reason = m.WorkOrderStatus.PENDING, ""
+            pm.store.save_work_order(order)
+    pm._event(pid, "project.resumed", order_ids=[o.order_id for o in orders], snapshot=detail.view.current_snapshot)
+    pm._advance(brief, spec)

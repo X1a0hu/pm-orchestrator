@@ -1,18 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Paperclip, Square, X } from "lucide-react";
+import { Network, Paperclip, Play, Square, X } from "lucide-react";
 import { stopProject } from "../api/client";
+import { currentOrders, resumeLabel } from "../utils/progress";
+import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
+import { InlineApprovalCard } from "./InlineApprovalCard";
+import { MemberThread } from "./MemberThread";
+import { ReworkCard } from "./ReworkCard";
+import { AgentMessage } from "./AgentMessage";
 import type {
   Attachment, DialogAction, DialogMode, Turn,
-  ApprovalRequest,
   ConfigResponse,
   CreateProjectPayload,
   HarnessesResponse,
   ProjectDetailResponse,
-  RoleManifest,
 } from "../types/api";
 import {
   STEP_LABELS,
-  activityLabel,
   defaultHarness,
   modelLabel,
   formatTime,
@@ -25,16 +28,20 @@ import {
 import { BotAvatar, type BotMood } from "./BotAvatar";
 import {
   ArrowUpIcon,
-  CheckIcon,
   ChevronDownIcon,
   FolderIcon,
   MenuIcon,
   PanelRightIcon,
   PlusIcon,
   RefreshIcon,
-  ShieldIcon,
   SparkIcon,
 } from "./Icons";
+
+const LIVE_STEPS = [
+  {step: 3, title: "准备"},
+  {step: 4, title: "执行"},
+  {step: 5, title: "验收"},
+];
 
 function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -44,7 +51,6 @@ interface ChatStageProps {
   config: ConfigResponse | null;
   engines: HarnessesResponse | null;
   detail: ProjectDetailResponse | null;
-  roles: RoleManifest[];
   activeBotId: string;
   drawerOpen: boolean;
   streamConnected: boolean;
@@ -52,7 +58,10 @@ interface ChatStageProps {
   switchDisabled: boolean;
   onSwitchWorkspace: () => void;
   onOpenSettings: (role: string) => void;
+  onConfigureEngines: () => void;
   onOpenMobileSidebar: () => void;
+  onOpenBoard: () => void;
+  hidden: boolean;
   onToggleDrawer: () => void;
   onOpenNewDialog: () => void;
   onRefresh: () => void;
@@ -67,43 +76,6 @@ interface ChatStageProps {
   ) => Promise<void>;
 }
 
-function TurnActivity({ detail }: { detail: ProjectDetailResponse }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    if (!detail.running) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [detail.running]);
-  let start = detail.events.length - 1;
-  while (start >= 0 && !["conversation.started", "plan.confirmed", "project.started"].includes(detail.events[start].event_type)) start--;
-  if (start < 0) return detail.running ? <div className="turn-progress">正在连接…</div> : null;
-  const events = detail.events.slice(start);
-  const end = detail.running ? now : Date.parse(events[events.length - 1].created_at);
-  const elapsed = Math.max(0, Math.round((end - Date.parse(events[0].created_at)) / 1000));
-  const lines = events.map(e => {
-    switch (e.event_type) {
-      case "conversation.started": return "PM 收到消息";
-      case "conversation.indexed": return "已查看项目目录 · " + e.payload.count + " 个文件";
-      case "conversation.read": return "已读取 " + e.payload.path;
-      case "consult.started": return "正在咨询" + roleLabel(e.actor);
-      case "consult.completed": return roleLabel(e.actor) + "已回复";
-      case "consult.failed": return roleLabel(e.actor) + "暂时不可用";
-      case "conversation.synthesizing": return "正在汇总建议";
-      case "harness.activity": return activityLabel(e);
-      case "team.selected": return "已组建团队";
-      case "project.stopped": return "已停止";
-      case "project.error": return "本轮未完成";
-      case "work.created": return "已分派工单 · " + e.actor;
-      default: return "";
-    }
-  }).filter(Boolean);
-  if (!lines.length) return null;
-  return <details className="turn-progress">
-    <summary>{detail.running ? lines[lines.length - 1] : "本轮活动"} · {elapsed}s</summary>
-    {lines.map((line, i) => <div key={i}>{line}</div>)}
-  </details>;
-}
-
 async function attachment(file: File): Promise<Attachment> {
   const image = ["image/jpeg", "image/png", "image/webp"].includes(file.type);
   if (file.size > (image ? 2097152 : 32768)) throw Error("图片上限 2 MB，文本文件上限 32 KB");
@@ -114,206 +86,10 @@ async function attachment(file: File): Promise<Attachment> {
   return {name: file.name, mime: image ? file.type : "text/plain", data: btoa(content)};
 }
 
-function InlineApprovalCard({
-  approval,
-  disabled,
-  onSubmit,
-}: {
-  approval: ApprovalRequest;
-  disabled: boolean;
-  onSubmit: (payload: {
-    approved: boolean;
-    approver: string;
-    reason: string;
-  }) => Promise<void>;
-}) {
-  const [approver, setApprover] = useState("release-owner");
-  const [reason, setReason] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-
-  async function decide(approved: boolean) {
-    if (!approver.trim()) {
-      setError("请填写审批人名称。");
-      return;
-    }
-    setError("");
-    setSubmitting(true);
-    try {
-      await onSubmit({
-        approved,
-        approver: approver.trim(),
-        reason: reason.trim(),
-      });
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "提交审批失败");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return (
-    <div className="ask-card" role="group" aria-label="高危操作人工审批卡片">
-      <div className="ask-card-kicker">
-        <span className="ask-card-kicker-left">
-          <ShieldIcon size={15} />
-          <span>受控高危操作门控</span>
-        </span>
-        <span className="chip chip--warn">{approval.target_environment}</span>
-      </div>
-
-      <div>
-        <h3 className="ask-card-title">{approval.operation}</h3>
-        <p className="ask-card-subtitle">
-          由 {approval.requested_by} 发起，绑定当前代码快照，批准前不会执行任何生产动作。
-        </p>
-      </div>
-
-      <dl className="approval-detail-box">
-        <div className="approval-kv">
-          <dt>绑定制品版本</dt>
-          <dd className="mono">{shortHash(approval.artifact_version)}</dd>
-        </div>
-        <div className="approval-kv">
-          <dt>过期时间</dt>
-          <dd className="mono-xs">{formatTime(approval.expires_at)}</dd>
-        </div>
-        <div className="approval-kv">
-          <dt>影响说明</dt>
-          <dd>{approval.impact}</dd>
-        </div>
-        <div className="approval-kv">
-          <dt>回滚预案</dt>
-          <dd>{approval.rollback_plan}</dd>
-        </div>
-      </dl>
-
-      <div className="approval-inputs">
-        <input
-          type="text"
-          className="input"
-          aria-label="审批人"
-          placeholder="审批人"
-          value={approver}
-          onChange={(event) => setApprover(event.target.value)}
-          disabled={disabled || submitting}
-        />
-        <input
-          type="text"
-          className="input"
-          aria-label="审批备注"
-          placeholder="审批备注（可选）"
-          value={reason}
-          onChange={(event) => setReason(event.target.value)}
-          disabled={disabled || submitting}
-        />
-      </div>
-
-      {error ? (
-        <span className="field-helper field-helper--error">{error}</span>
-      ) : null}
-
-      <div className="card-actions">
-        <button
-          type="button"
-          className="btn btn--danger"
-          disabled={disabled || submitting}
-          onClick={() => void decide(false)}
-        >
-          拒绝
-        </button>
-        <button
-          type="button"
-          className="btn btn--primary"
-          disabled={disabled || submitting}
-          onClick={() => void decide(true)}
-        >
-          <CheckIcon size={14} />
-          <span>{submitting ? "正在执行…" : "批准并恢复"}</span>
-        </button>
-      </div>
-    </div>
-  );
-}
-
-function ActivitySummaryCard({
-  detail,
-  onSelectBot,
-}: {
-  detail: ProjectDetailResponse;
-  onSelectBot: (instanceId: string) => void;
-}) {
-  const [expanded, setExpanded] = useState(false);
-  const orders = detail.view.work_orders;
-  if (orders.length === 0 && detail.specs.length === 0) return null;
-
-  const acceptedCount = orders.filter((o) => o.status === "accepted").length;
-  const freshEvidence = detail.evidence.filter(
-    (e) => !e.stale && e.snapshot_hash === detail.view.current_snapshot
-  );
-
-  return (
-    <div className="activity-run">
-      <button
-        type="button"
-        className="activity-run-toggle"
-        aria-expanded={expanded}
-        onClick={() => setExpanded((prev) => !prev)}
-      >
-        <span className="activity-run-left">
-          <SparkIcon size={14} />
-          <span>
-            协作执行摘要：规格 v{detail.view.current_spec_version}，
-            {acceptedCount}/{orders.length} 工单已接受，
-            {freshEvidence.length} 条有效快照证据
-          </span>
-        </span>
-        <ChevronDownIcon size={14} />
-      </button>
-
-      {expanded ? (
-        <div className="activity-run-body">
-          {orders.map((order) => (
-            <div key={order.order_id} className="activity-order-row">
-              <div className="activity-order-main">
-                <BotAvatar
-                  roleId={order.role_id}
-                  instanceId={order.instance_id}
-                  size={20}
-                />
-                <button
-                  type="button"
-                  className="header-pill"
-                  onClick={() => onSelectBot(order.instance_id)}
-                >
-                  {order.instance_id}
-                </button>
-                <span className="roster-preview">{order.goal}</span>
-              </div>
-              <span
-                className={
-                  order.status === "accepted"
-                    ? "chip chip--ok"
-                    : order.status === "blocked"
-                    ? "chip chip--bad"
-                    : "chip chip--accent"
-                }
-              >
-                {statusLabel(order.status)}
-              </span>
-            </div>
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
 export function ChatStage({
   config,
   engines,
   detail,
-  roles,
   activeBotId,
   drawerOpen,
   streamConnected,
@@ -321,7 +97,10 @@ export function ChatStage({
   switchDisabled,
   onSwitchWorkspace,
   onOpenSettings,
+  onConfigureEngines,
   onOpenMobileSidebar,
+  onOpenBoard,
+  hidden,
   onToggleDrawer,
   onOpenNewDialog,
   onRefresh,
@@ -344,17 +123,16 @@ export function ChatStage({
     const fromBrief = detail.brief?.selected_members.find(
       (m) => m.instance_id === activeBotId
     );
-    const fromOrder = detail.view.work_orders.find(
+    const fromOrder = currentOrders(detail).find(
       (o) => o.instance_id === activeBotId
     );
     const roleId = fromBrief?.role_id ?? fromOrder?.role_id ?? activeBotId;
-    const manifest = roles.find((r) => r.id === roleId) ?? null;
-    return { instanceId: activeBotId, roleId, fromBrief, fromOrder, manifest };
-  }, [detail, isPmChannel, activeBotId, roles]);
+    return { roleId, fromBrief };
+  }, [detail, isPmChannel, activeBotId]);
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) {
+    if (el && !hidden) {
       el.scrollTop = el.scrollHeight;
     }
   }, [
@@ -362,6 +140,7 @@ export function ChatStage({
     detail?.view.pending_approvals.length,
     detail?.view.status,
     activeBotId,
+    hidden,
   ]);
 
   const status = detail?.view.status ?? "empty";
@@ -369,83 +148,109 @@ export function ChatStage({
   const canIterate = status === "completed";
   const live = detail?.mode !== "demo";
   const [selectedMode, setSelectedMode] = useState<DialogMode | null>(null);
-  const mode = selectedMode ?? (detail?.workflow.mode === "plan" ? "plan" : "chat");
-  const executing = detail?.workflow.mode === "execute";
+  const [reworkLimit, setReworkLimit] = useState(5);
+  const executing = !!detail?.executing;
+  const resumePhase = detail?.resume_available ? resumeLabel(detail) : "";
+  const discussing = !!detail?.discussing;
+  const approvalPending = !!detail?.view.pending_approvals.length || ["waiting_approval", "reconciling_operation"].includes(status);
+  const scopeLocked = live && (executing || approvalPending);
+  const executionView = detail?.workflow.mode === "execute" || scopeLocked;
+  const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
+  const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
+  const mode = scopeLocked ? "chat" : selectedMode ?? (!detail || detail.workflow.mode === "plan" ? "plan" : "chat");
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
-  const [confirming, setConfirming] = useState("");
+  const confirmationRef = useRef<HTMLDivElement>(null);
   const [files, setFiles] = useState<Attachment[]>([]);
+  const [readingFiles, setReadingFiles] = useState(false);
   const [queue, setQueue] = useState<Turn[]>([]);
-  const [stopping, setStopping] = useState(false);
+  const [stoppingExecution, setStoppingExecution] = useState(false);
+  const [stoppingDiscussion, setStoppingDiscussion] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  const composerEnabled = !busy && !submitting && isPmChannel &&
-    (!detail ? !!engines : live ? !["waiting_approval","reconciling_operation"].includes(status)
-      : !detail.running && (canAnswer || canIterate));
+  const composerEnabled = !busy && !submitting && !readingFiles && !stoppingDiscussion && isPmChannel &&
+    (!detail ? !!engines : live || (!detail.running && (canAnswer || canIterate)));
+  const hasDraft = !!composerText.trim() || !!files.length;
+  const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queue.length;
+  const canExecute = canManagePlan && !!plan && !hasDraft;
 
+  useEffect(() => { if (!executing) setStoppingExecution(false); }, [executing]);
+  useEffect(() => { if (!discussing) setStoppingDiscussion(false); }, [discussing]);
   useEffect(() => {
-    if (detail?.running) return;
-    setStopping(false);
+    if (discussing) return;
     if (!detail || !composerEnabled || !queue.length || composerError) return;
     const next = queue[0];
+    if (scopeLocked && next.mode === "plan") return;
     setSubmitting(true);
-    void onDialog(next).then(() => setQueue(items => items.slice(1)))
+    void onDialog(next).then(() => setQueue(items => items.filter(item => item !== next)))
       .catch(err => setComposerError(err.message)).finally(() => setSubmitting(false));
-  }, [detail?.running, composerEnabled, queue, composerError]);
+  }, [discussing, scopeLocked, composerEnabled, queue, composerError]);
 
-  async function stop() {
+  async function stop(lane: "execution" | "discussion") {
     if (!detail) return;
+    const setStopping = lane === "execution" ? setStoppingExecution : setStoppingDiscussion;
     setStopping(true);
-    setQueue([]);
-    try { await stopProject(detail.view.project_id); }
+    if (lane === "discussion") setQueue([]);
+    try {
+      const result = await stopProject(detail.view.project_id, lane);
+      if (!result.stopping) { setStopping(false); onRefresh(); }
+    }
     catch (err) { setComposerError(String(err)); setStopping(false); }
   }
 
   async function confirmPlan() {
-    if (!plan || detail?.running || confirming !== plan.token) return;
+    if (!plan || !canExecute) return;
     setSubmitting(true);
     setComposerError("");
-    try { await onDialog({plan}); setSelectedMode("chat"); }
+    try { await onDialog({plan, rework_limit: reworkLimit}); setSelectedMode("chat"); }
     catch (err) { setComposerError(String(err)); }
-    finally { setSubmitting(false); setConfirming(""); }
+    finally { setSubmitting(false); }
+  }
+
+  async function resumeExecution() {
+    if (!detail?.resume_available || !canManagePlan) return;
+    setSubmitting(true);
+    setComposerError("");
+    try { await onDialog({resume: true}); setSelectedMode("chat"); }
+    catch (err) { setComposerError(String(err)); }
+    finally { setSubmitting(false); }
   }
 
   const defaults = defaultHarness(engines);
   const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
+  const needsSetup = !detail && !!engines && !canStartLive;
 
-  const composerPlaceholder = !isPmChannel ? "回到 PM 继续对话" :
-    status === "waiting_approval" ? "等待审批" : detail?.running ? "补充消息，排队发送…" :
-    live ? (mode === "plan" ? "描述目标或调整计划…" : "和 PM 聊聊你的想法…") : "回复 PM…";
+  const composerPlaceholder = needsSetup ? "输入需求，配置引擎后发送，或选择上方离线演练…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
+    discussing ? "补充消息，排队发送…" : mode === "plan" ?
+      plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
+    hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
 
-  async function handleComposerSubmit(event: React.FormEvent) {
-    event.preventDefault();
-    const text = composerText.trim() || (files.length ? "请查看附件" : "");
+  async function sendMessage(generatePlan = false) {
+    if (generatePlan && !canManagePlan) return;
+    const text = composerText.trim() || (generatePlan
+      ? hasConfirmedPlan ? "请根据后续讨论和补充需求，整理下一版方案。" : "请根据已有讨论生成最小可行计划。"
+      : files.length ? "请查看附件" : "");
     if (!text || !composerEnabled) return;
     setComposerError("");
     setSubmitting(true);
     try {
       if (!detail) {
-        if (canStartLive) {
-          await onQuickCreate({
-            mode: "live",
-            workflow: mode, attachments: files,
-            harness_config: defaults,
-            workspace_path: config?.workspace,
-            user_request: text,
-            interactive: true,
-            sync: false,
-          });
-        } else {
-          await onQuickCreate({
-            mode: "demo",
-            demo_scenario: "full_team",
-            user_request: text,
-            interactive: true,
-            sync: false,
-          });
+        if (needsSetup) {
+          onConfigureEngines();
+          return;
         }
+        await onQuickCreate({
+          mode: "live",
+          workflow: mode, attachments: files,
+          harness_config: defaults,
+          workspace_path: config?.workspace,
+          user_request: text,
+          interactive: true,
+          sync: false,
+        });
       } else if (live) {
-        const turn = {text, mode, attachments: files};
-        if (detail.running) setQueue(items => [...items, turn]);
+        const turn: Turn = {text, mode: generatePlan ? "plan" : mode, attachments: files};
+        if (discussing) setQueue(items => [...items, turn]);
         else await onDialog(turn);
+        if (generatePlan) setSelectedMode("plan");
       } else if (canAnswer) {
         await onAnswer(text);
       } else if (canIterate) {
@@ -453,7 +258,6 @@ export function ChatStage({
       }
       setComposerText("");
       setFiles([]);
-      setConfirming("");
     } catch (err) {
       setComposerError(err instanceof Error ? err.message : "发送失败，请重试");
     } finally {
@@ -474,14 +278,14 @@ export function ChatStage({
     ? "alert"
     : "idle";
 
-  const currentActivity = detail?.running && [...detail.events].reverse().find(ev => ev.event_type === "harness.activity");
   const modelPillText =
     detail?.mode === "demo"
       ? `演示 · ${detail.demo_scenario ?? "demo"}`
       : detail || canStartLive
       ? modelLabel(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId)
-      : "离线演示可用";
+      : "配置引擎";
   const chooseModel = () => {
+    if (needsSetup) return onConfigureEngines();
     if (detail?.mode === "demo") return onOpenNewDialog();
     const bindings = (detail?.harness_config ?? defaults).role_bindings;
     onOpenSettings(bindings[activeBotId] ? activeBotId : activeMember?.roleId ?? "");
@@ -491,7 +295,7 @@ export function ChatStage({
   const demoScenarios = config?.demo_scenarios ?? [];
 
   return (
-    <section className="main-stage" aria-label="主协作对话画布">
+    <section className="main-stage" aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
       {/* Grok Bot Top Bar */}
       <header className="stage-header">
         <div className="stage-header-left">
@@ -514,27 +318,29 @@ export function ChatStage({
               {isPmChannel
                 ? detail
                   ? detail.title || "PM 主控室"
-                  : "开始新的多角色研发协作"
+                  : "新会话"
                 : memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
             </span>
             <span className="stage-subtitle">
               {isPmChannel
                 ? detail
-                  ? executing ? statusLabel(status) : mode === "chat" ? "对话" : "规划"
-                  : "像发消息一样指挥 PM 与多角色研发团队协同交付"
+                  ? executionView ? statusLabel(status) : mode === "chat" ? "对话" : planLabel
+                  : mode === "plan" ? planLabel : "对话"
                 : roleLabel(activeMember?.roleId ?? activeBotId)}
             </span>
           </div>
         </div>
 
         <div className="stage-header-right">
+          {detail && <button type="button" className="icon-btn" aria-label="打开智能看板"
+            title="智能看板" onClick={onOpenBoard}><Network size={16} /></button>}
           {!isPmChannel && detail ? (
             <button
               type="button"
               className="header-pill"
               onClick={() => onSelectBot("pm")}
             >
-              回到 PM 群聊
+              回到 PM 对话
             </button>
           ) : null}
 
@@ -581,17 +387,13 @@ export function ChatStage({
         </div>
       </header>
 
-      {/* Compact 5-step progress rail + separated Code/Prod accounting */}
-      {detail && executing ? (
-        <div className="step-rail" aria-label="五步研发进度与双账本状态">
+      {/* Keep the five internal stages visible in the teaching scenarios. */}
+      {detail && executionView ? (
+        <div className="step-rail" aria-label="研发进度与交付状态">
           <ol className="step-rail-steps">
-            {STEP_LABELS.map((item) => {
-              const done =
-                detail.view.status === "completed" ||
-                item.step < detail.current_step;
-              const current =
-                detail.view.status !== "completed" &&
-                item.step === detail.current_step;
+            {(live ? LIVE_STEPS : STEP_LABELS).map((item, index) => {
+              const done = status === "completed" || item.step < detail.current_step;
+              const current = !done && (index === 0 || item.step === detail.current_step);
               const warn =
                 current &&
                 (detail.view.status === "clarifying" ||
@@ -611,8 +413,8 @@ export function ChatStage({
                 ? "step-pill step-pill--done"
                 : "step-pill";
               return (
-                <li key={item.step} className={cls}>
-                  <span className="mono-xs">0{item.step}</span>
+                <li key={item.step} className={cls} aria-current={current ? "step" : undefined}>
+                  <span className="mono-xs">0{index + 1}</span>
                   <span>{item.title}</span>
                 </li>
               );
@@ -620,7 +422,6 @@ export function ChatStage({
           </ol>
 
           <div className="step-rail-right">
-            {currentActivity && <span className="chip chip--accent">{activityLabel(currentActivity)}</span>}
             <span
               className={
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
@@ -636,7 +437,7 @@ export function ChatStage({
               生产部署：{detail.view.deployed_to_production ? "已发布" : "未部署"}
             </span>
             <span className={streamConnected ? "chip chip--accent" : "chip"}>
-              {streamConnected ? "SSE 实时" : "同步中"}
+              {streamConnected ? "已同步" : "同步中"}
             </span>
           </div>
         </div>
@@ -646,7 +447,7 @@ export function ChatStage({
       {!detail ? (
         <div className="welcome-stage">
           <BotAvatar roleId="pm" size={62} mood="idle" />
-          <h1 className="welcome-title">你好，我是 PM 主协调官</h1>
+          <h1 className="welcome-title">想让项目经理帮你做什么？</h1>
 
           <div className="starter-grid" aria-label="快捷离线体验场景">
             {demoScenarios.map((item) => (
@@ -674,7 +475,7 @@ export function ChatStage({
                         : "chip"
                     }
                   >
-                    {item.supports_interactive ? "交互问答" : item.id}
+                    离线演练
                   </span>
                 </div>
                 <span className="starter-card-desc">{item.description}</span>
@@ -729,13 +530,12 @@ export function ChatStage({
                         : "bubble bubble--bot"
                     }
                   >
-                    <div>{isError ? "本轮未完成，详情见右侧执行日志。" : msg.kind === "decision_needed"
-                      ? questions[0] || "团队未能完成评审，已暂停执行。" : msg.content}</div>
+                    {human || isError ? <div>{msg.content}</div> : <AgentMessage text={msg.content || questions.join("\n")} />}
                     {Array.isArray(msg.metadata.attachments) && <small>{msg.metadata.attachments.join(" · ")}</small>}
-                    {msg.kind === "plan" && <div className="plan-scope">
-                      计划 v{String(msg.metadata.revision)} · 写入范围：{String(msg.metadata.scope)}
+                    {msg.kind === "plan" && msg.metadata.revision !== plan?.revision && Array.isArray(msg.metadata.scope) && <div className="plan-scope">
+                      方案 v{String(msg.metadata.revision)} · 写入范围：{msg.metadata.scope.join("、")}
                     </div>}
-                    {!detail.running && msg === detail.messages[detail.messages.length - 1] &&
+                    {!discussing && msg === detail.messages[detail.messages.length - 1] &&
                       Array.isArray(msg.metadata.choices) && <div className="dialog-options">
                         {msg.metadata.choices.map((option: string) =>
                           <button type="button" className="btn" key={option} onClick={() => setComposerText(option)}>{option}</button>)}
@@ -745,21 +545,37 @@ export function ChatStage({
               );
             })}
 
-            {(executing || detail.events.some(e => e.event_type === "conversation.started")) && <TurnActivity detail={detail} />}
-            {executing && detail.view.work_orders.length > 0 && <ActivitySummaryCard detail={detail} onSelectBot={onSelectBot} />}
-            {plan && !detail.running && <div className="dialog-options">
-              <button className="btn" onClick={() => {
-                setSelectedMode("plan"); setComposerText(plan.content); setConfirming("");
-              }}>编辑计划</button>
-              <button className="btn btn--primary" disabled={!!composerText || !!files.length || submitting}
-                onClick={() => setConfirming(plan.token)}>执行计划 v{plan.revision}</button>
+            {(executionView || detail.events.some(e => e.event_type === "conversation.started")) && <TurnActivity detail={detail} />}
+            {executionView && detail.view.work_orders.length > 0 && <ActivitySummaryCard detail={detail} onSelectBot={onSelectBot} />}
+            {detail.workflow.follow_up && <details className="next-ideas">
+              <summary>下一版备忘</summary>
+              <AgentMessage text={detail.workflow.follow_up} />
+            </details>}
+            {plan && !detail.running && <div key={plan.token} ref={confirmationRef} className="execution-confirm">
+              <strong>{planLabel} v{plan.revision} · 快照 {shortHash(plan.snapshot)}</strong>
+              <div>允许写入：{plan.write_scope.join("、")}</div>
+              <label className="rework-row">每单自动返工上限
+                <select className="select" value={reworkLimit} disabled={submitting}
+                  onChange={e => setReworkLimit(Number(e.target.value))}>
+                  {Array.from({length: 20}, (_, i) => <option key={i} value={i+1}>{i+1} 次</option>)}
+                </select>
+                <span>连续两次验收无改善会提前暂停</span>
+              </label>
+              <div className="dialog-options">
+                <button type="button" className="btn" disabled={!canExecute} onClick={() => {
+                  setSelectedMode("plan"); setComposerText(plan.content);
+                }}>编辑计划</button>
+                <button type="button" className="btn btn--primary" disabled={!canExecute} onClick={confirmPlan}>确认并开工</button>
+              </div>
             </div>}
 
+            {live && <ReworkCard detail={detail} disabled={!canManagePlan}
+              onGrant={extra_rework => onDialog({resume: true, extra_rework})} />}
             {detail.view.pending_approvals.map((approval) => (
               <InlineApprovalCard
                 key={approval.approval_id}
                 approval={approval}
-                disabled={detail.running || busy}
+                disabled={executing || busy || submitting}
                 onSubmit={(payload) =>
                   onDecideApproval(approval.approval_id, payload)
                 }
@@ -768,165 +584,14 @@ export function ChatStage({
           </div>
         </div>
       ) : (
-        /* Dedicated Member Bot Thread View (when user clicks a teammate in the left roster!) */
         <div className="chat-scroll" ref={scrollRef}>
-          <div className="chat-column">
-            <div className="chat-day-stamp">
-              成员工作轨迹 · {memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
-            </div>
-
-            {activeMember?.fromBrief ? (
-              <div className="bubble-row bubble-row--bot">
-                <div className="bubble-author-row">
-                  <BotAvatar
-                    roleId={activeMember.roleId}
-                    instanceId={activeBotId}
-                    size={16}
-                  />
-                  <span>分工职责</span>
-                </div>
-                <div className="bubble bubble--bot">
-                  <div>{activeMember.fromBrief.rationale}</div>
-                  {activeMember.fromBrief.write_scope.length > 0 ? (
-                    <div className="mono-xs">
-                      写入范围：{activeMember.fromBrief.write_scope.join(", ")}
-                    </div>
-                  ) : (
-                    <div className="mono-xs">写入范围：严格只读</div>
-                  )}
-                </div>
-              </div>
-            ) : null}
-
-            {detail.proposals
-              .filter((p) => p.instance_id === activeBotId)
-              .map((proposal, idx) => (
-                <div key={idx} className="bubble-row bubble-row--bot">
-                  <div className="bubble-author-row">
-                    <span>方案草案 · 第 {proposal.round_number} 轮</span>
-                  </div>
-                  <div className="bubble bubble--bot">
-                    {proposal.design_summary}
-                  </div>
-                </div>
-              ))}
-
-            {Object.entries(detail.spec_reviews).flatMap(([version, reviews]) =>
-              reviews
-                .filter((r) => r.reviewer_instance_id === activeBotId)
-                .flatMap((r) =>
-                  r.clause_feedbacks.map((fb, idx) => (
-                    <div
-                      key={`${version}-${fb.clause_id}-${idx}`}
-                      className="bubble-row bubble-row--bot"
-                    >
-                      <div className="bubble-author-row">
-                        <span>
-                          规格 v{version} 签核 · 条款 {fb.clause_id}
-                        </span>
-                        <span
-                          className={
-                            fb.decision === "approve"
-                              ? "chip chip--ok"
-                              : "chip chip--bad"
-                          }
-                        >
-                          {fb.decision === "approve" ? "同意签核" : "提出异议"}
-                        </span>
-                      </div>
-                      <div className="bubble bubble--bot">
-                        <div>{fb.basis_or_conflict}</div>
-                        {fb.resolution_condition ? (
-                          <div className="ask-card-subtitle">
-                            解除条件：{fb.resolution_condition}
-                          </div>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))
-                )
-            )}
-
-            {detail.view.work_orders
-              .filter((o) => o.instance_id === activeBotId)
-              .map((order) => {
-                const deliv = [...detail.deliverables]
-                  .reverse()
-                  .find((d) => d.order_id === order.order_id);
-                return (
-                  <div key={order.order_id} className="ask-card">
-                    <div className="ask-card-kicker">
-                      <span className="mono-xs">{order.order_id}</span>
-                      <span
-                        className={
-                          order.status === "accepted"
-                            ? "chip chip--ok"
-                            : order.status === "blocked"
-                            ? "chip chip--bad"
-                            : "chip chip--accent"
-                        }
-                      >
-                        {statusLabel(order.status)}
-                      </span>
-                    </div>
-                    <h3 className="ask-card-title">{order.goal}</h3>
-                    {order.blocked_reason ? (
-                      <p className="ask-card-subtitle">
-                        阻断原因：{order.blocked_reason}
-                      </p>
-                    ) : null}
-                    {deliv ? (
-                      <>
-                        <div className="ask-card-subtitle">
-                          改动文件：
-                          <span className="mono-xs">
-                            {deliv.changed_files.join(", ") || "无文件改动（只读）"}
-                          </span>
-                        </div>
-                        {deliv.self_check_commands.map((cmd, i) => (
-                          <pre key={i} className="code-block">
-                            {`$ ${cmd.command}\n[exit=${cmd.exit_code} env=${cmd.environment}] ${cmd.stdout_excerpt || cmd.stderr_excerpt}`}
-                          </pre>
-                        ))}
-                      </>
-                    ) : null}
-                  </div>
-                );
-              })}
-
-            {detail.evidence
-              .filter((e) => e.produced_by === activeBotId)
-              .map((ev) => (
-                <div key={ev.evidence_id} className="ask-card">
-                  <div className="ask-card-kicker">
-                    <span className="mono-xs">
-                      验证证据 · {shortHash(ev.snapshot_hash)}
-                    </span>
-                    <span
-                      className={
-                        ev.stale
-                          ? "chip"
-                          : ev.passed
-                          ? "chip chip--ok"
-                          : "chip chip--bad"
-                      }
-                    >
-                      {ev.stale ? "旧快照已失效" : ev.passed ? "验证通过" : "验证失败"}
-                    </span>
-                  </div>
-                  <h3 className="ask-card-title">{ev.summary}</h3>
-                  {ev.expected_vs_actual ? (
-                    <p className="ask-card-subtitle">{ev.expected_vs_actual}</p>
-                  ) : null}
-                </div>
-              ))}
-          </div>
+          <MemberThread detail={detail} activeBotId={activeBotId} activeMember={activeMember} />
         </div>
       )}
 
       {/* Grok Bot Floating Bottom Pill Composer */}
       <div className="composer-dock">
-        <form className="composer-shell" onSubmit={handleComposerSubmit}>
+        <form className="composer-shell" onSubmit={event => { event.preventDefault(); void sendMessage(); }}>
           {activeWorkspacePath ? (
             <div className="composer-context-bar" aria-label="当前工作区与引擎快捷切换">
               <button
@@ -949,7 +614,7 @@ export function ChatStage({
               <button
                 type="button"
                 className="composer-engine-pill"
-                title={detail?.mode === "demo" ? "新建任务" : "选择模型"}
+                title={detail?.mode === "demo" ? "新建任务" : "选择模型 · " + modelPillText}
                 onClick={chooseModel}
               >
                 <SparkIcon size={12} />
@@ -958,18 +623,23 @@ export function ChatStage({
             </div>
           ) : null}
 
+          {detail && scopeLocked && isPmChannel && <div className="execution-strip">
+            {executing ? <ExecutionProgress detail={detail}/> : <span>{statusLabel(status)}</span>}
+            {executing && <button type="button" title="停止施工，保留对话" aria-label="停止施工"
+              disabled={stoppingExecution} onClick={() => void stop("execution")}>
+              <Square size={12} fill="currentColor"/>{stoppingExecution ? "正在停止" : "停止施工"}
+            </button>}
+          </div>}
+          {isPmChannel && live && detail?.resume_available && !approvalPending && !detail.running &&
+            <div className="execution-strip">
+              <span>{resumePhase}已暂停 · 可从断点继续</span>
+              <button type="button" className="resume-execution" disabled={!canManagePlan}
+                onClick={() => void resumeExecution()}><Play size={13} />继续{resumePhase}</button>
+            </div>}
           {queue.map((item,i) => <div className="pending-turn" key={i}>
             <span>排队中 · {item.text}</span>
             <button type="button" className="icon-btn" title="取消排队" onClick={() => setQueue(items => items.filter((_,n) => i !== n))}><X size={14}/></button>
           </div>)}
-          {plan && confirming === plan.token && !detail?.running && <div className="execution-confirm">
-            <strong>确认执行计划 v{plan.revision}？</strong>
-            <div>允许写入：{plan.write_scope.join("、")} · 快照 {shortHash(plan.snapshot)}</div>
-            <div className="dialog-options">
-              <button type="button" className="btn" onClick={() => setConfirming("")}>取消</button>
-              <button type="button" className="btn btn--primary" disabled={submitting || !!composerText || !!files.length} onClick={confirmPlan}>确认执行</button>
-            </div>
-          </div>}
           <div className="composer-pill">
             {files.map((file,i) => <button type="button" className="btn" key={i}
               onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>{file.name}<X size={14}/></button>)}
@@ -1001,31 +671,44 @@ export function ChatStage({
                   const added = Array.from(e.target.files ?? []);
                   e.target.value = "";
                   if (added.length + files.length > 3) return setComposerError("最多添加 3 个附件");
+                  setReadingFiles(true);
                   try {
                     const loaded = await Promise.all(added.map(attachment));
                     setFiles(items => [...items, ...loaded]); setComposerError("");
                   } catch (err) { setComposerError(String(err)); }
+                  finally { setReadingFiles(false); }
                 }}/>
               <button type="button" className="icon-btn" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={16}/></button>
               <div className="dialog-modes" aria-label="工作模式">
-                {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id && !(executing && detail?.running)}
-                  onClick={() => {setSelectedMode(id); setConfirming("");}}>{id === "chat" ? "对话" : "规划"}</button>)}
-                <button type="button" aria-pressed={!!executing && !!detail?.running} disabled={!plan || !!detail?.running || !!composerText || !!files.length}
-                  title={plan ? "确认计划与写入范围" : "需要可执行的计划"} onClick={() => plan && setConfirming(plan.token)}>执行</button>
+                {scopeLocked ? <span className="next-discussion">讨论下一版</span> : <>
+                {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id}
+                  onClick={() => setSelectedMode(id)}>{id === "chat" ? "对话" : "规划"}</button>)}
+                {detail && !(mode === "plan" && hasDraft) && (plan && !hasDraft ? (
+                  <button type="button" disabled={!canExecute}
+                    onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>查看计划</button>
+                ) : (
+                  <button type="button" disabled={!canManagePlan} onClick={() => void sendMessage(true)}>
+                    {plan ? "更新计划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}
+                  </button>
+                ))}
+                </>}
               </div>
             </>}
             <div className="toolbar-spacer"/>
-            {detail?.running && live && <button type="button" className="icon-btn" title="停止并清空排队消息" aria-label="停止执行" disabled={stopping} onClick={stop}>
+            {discussing && live && <button type="button" className="icon-btn" title="停止回复并清空排队消息"
+              aria-label="停止回复" disabled={stoppingDiscussion} onClick={() => void stop("discussion")}>
               <Square size={15} fill="currentColor"/>
             </button>}
-            <button
+            {needsSetup ? (
+              <button type="button" className="btn btn--primary" onClick={onConfigureEngines}>配置引擎</button>
+            ) : <button
               type="submit"
               className="send-circle-btn"
-              aria-label={detail?.running ? "排队发送" : "发送消息"}
-              disabled={!composerEnabled || (!composerText.trim() && !files.length)}
+              aria-label={discussing ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}
+              disabled={!composerEnabled || !hasDraft}
             >
               <ArrowUpIcon size={16} />
-            </button>
+            </button>}
             </div>
           </div>
           {composerError && <div role="alert" className="composer-hint composer-hint--error">{composerError}</div>}

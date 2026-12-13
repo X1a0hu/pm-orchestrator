@@ -45,7 +45,7 @@ def test_read_only_even_with_noninteractive_and_legacy_answer(tmp_path, history)
     (tmp_path / "src.txt").write_text("example")
     (tmp_path / "alias").symlink_to(tmp_path / ".env")
     with TestClient(create_app(tmp_path)) as client:
-        result = start(client, "read", interactive=False, project_id="one",
+        result = start(client, "read", interactive=False, project_id="one", workflow="chat",
             attachments=[dict(name="notes.md", mime="text/plain", data=base64.b64encode(b"note").decode())])
         assert result["workflow"]["mode"] == "chat" and not result["workflow"]["plan"]
         assert not result["specs"] and not result["brief"] and not result["view"]["work_orders"]
@@ -59,12 +59,37 @@ def test_read_only_even_with_noninteractive_and_legacy_answer(tmp_path, history)
             assert r.json()["view"]["status"] == "chat" and not r.json()["view"]["work_orders"]
 
 
+def test_consultation_excerpts_exclude_private_context(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+
+    def reply(self, pid, role, actor, messages, schema, images, session):
+        if role == "pm":
+            return schema(reply="check token=private123", consult=["ui"], memory="private notes")
+        return schema(reply="password=hidden " + "x" * 1300, memory="private notes")
+
+    monkeypatch.setattr(RoutingAgentRunner, "discussion", reply)
+    with TestClient(create_app(tmp_path)) as client:
+        first = start(client, project_id="one")
+        question, answer = [e["payload"] for e in first["events"] if e["event_type"].startswith("consult.")]
+        assert question == {"excerpt": "check [已隐藏]"}
+        assert answer == {"excerpt": ("[已隐藏] " + "x" * 1300)[:1200] + "…"}
+        attached = start(client, project_id="two", attachments=[
+            dict(name="note", mime="text/plain", data=base64.b64encode(b"private").decode())])
+        assert [e["payload"] for e in attached["events"] if e["event_type"].startswith("consult.")] == [
+            {"excerpt_omitted": "attachments"}] * 2
+
+
 def test_consultation_isolation_restart_and_model_handoff(tmp_path, history):
     with TestClient(create_app(tmp_path)) as client:
         first = start(client, "consult", project_id="one")
         assert set(first["workflow"]["consultants"]) == {"ui", "implementer"}
         assert len({c[3] for c in history}) == 3
         assert history[-1][2]["advice"]["ui"] == "ui suggestion"
+        exchanges = {(e["event_type"], e["actor"]): e["payload"] for e in first["events"]
+                     if e["event_type"].startswith("consult.")}
+        for role in ("ui", "implementer"):
+            assert exchanges["consult.started", role] == {"excerpt": "check layout"}
+            assert exchanges["consult.completed", role] == {"excerpt": f"{role} suggestion"}
         start(client, project_id="two")
         assert history[-1][2]["memory"] == "" and history[-1][3] != history[0][3]
     with TestClient(create_app(tmp_path)) as client:
@@ -99,6 +124,42 @@ def test_plan_stale_scope_and_revision(tmp_path, history):
         workspace.authorized_scope = first["write_scope"]
         with pytest.raises(PolicyViolationError):
             workspace.write_file("other", "forbidden", write_scope=["."])
+
+
+def test_plan_from_chat_repairs_prose_without_another_user_turn(tmp_path, history, monkeypatch):
+    with TestClient(create_app(tmp_path)) as client:
+        start(client, "build the smallest version", project_id="p", workflow="chat")
+        calls = []
+
+        def reply(self, pid, role, actor, messages, schema, images, session):
+            data = json.loads(messages[-1]["content"])
+            calls.append(data)
+            if "incomplete_reply" not in data:
+                return schema(reply="Let's build the skeleton.")
+            return schema(reply="Ready", plan="Add entry point", write_scope=["src/main.py"],
+                          choices=["More options?"])
+
+        monkeypatch.setattr(RoutingAgentRunner, "discussion", reply)
+        result = client.post("/api/projects/p/turn", json=dict(text="plan", mode="plan", sync=True)).json()
+        assert len(calls) == 2 and calls[1]["original_request"] == "build the smallest version"
+        assert calls[1]["incomplete_reply"] == "Let's build the skeleton."
+        assert result["workflow"]["plan"]["write_scope"] == ["src/main.py"]
+        assert len(result["messages"]) == 4 and not result["messages"][-1]["metadata"]["choices"]
+        assert not result["view"]["work_orders"] and not (tmp_path / "src").exists()
+
+
+def test_blockers_shown_together_prevent_authorization(tmp_path, history, monkeypatch):
+    def reply(self, pid, role, actor, messages, schema, images, session):
+        history.append(session)
+        return schema(reply="Missing information", blocking_questions=["Which source?", "Which target?"],
+                      plan="Incomplete", write_scope=["src"], choices=["A", "B"])
+
+    monkeypatch.setattr(RoutingAgentRunner, "discussion", reply)
+    with TestClient(create_app(tmp_path)) as client:
+        result = start(client, workflow="plan")
+        assert len(history) == 1 and result["workflow"]["plan"] is None
+        msg = result["messages"][-1]
+        assert "1. Which source?\n2. Which target?" in msg["content"] and not msg["metadata"]["choices"]
 
 
 def test_stop_discards_result(tmp_path, monkeypatch, history):

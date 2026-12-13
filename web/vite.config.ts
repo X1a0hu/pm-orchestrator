@@ -13,6 +13,9 @@ export default defineConfig({
     },
   },
   build: {
+    rollupOptions: {
+      output: { manualChunks: { markdown: ["react-markdown", "remark-gfm"] } },
+    },
     outDir: "dist",
     emptyOutDir: true,
   },

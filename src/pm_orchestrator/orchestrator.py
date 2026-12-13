@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import ExitStack
+from contextvars import copy_context
 from inspect import signature
 from pathlib import Path
 from typing import Callable, Protocol, cast
@@ -10,11 +13,22 @@ from uuid import uuid4
 
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessTimeout
 from pm_orchestrator.interfaces import (
     AgentRunnerProtocol, ApprovalRequiredError, LLMClientProtocol, OrchestratorError,
-    PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceManagerProtocol,
+    PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceChangedError, WorkspaceManagerProtocol,
 )
 from pm_orchestrator.registry import RoleRegistry
+from pm_orchestrator.resolution import apply_resolution
+from pm_orchestrator.spec_review import (
+    ReviewRound, focused_reviews, participants, saved_disputes, signed_content,
+)
+from pm_orchestrator.review_evidence import ReviewEvidence, VerificationHandoff
+from pm_orchestrator.rework import (
+    READ_ONLY_TOOLS, ReworkPlan, independent_checks, plan_rework, restore_rechecked_order, rework_limit_reason,
+    safe_dependencies,
+)
+from pm_orchestrator.workspace import normalize_relative
 
 
 class _ApprovalPolicy(Protocol):
@@ -28,6 +42,53 @@ def _id(prefix: str) -> str:
 
 def _is_verifier(role: m.RoleManifest) -> bool:
     return m.Phase.VERIFICATION in role.phases and m.Phase.EXECUTION not in role.phases
+
+
+def _reassessed_qa_batches(previous, report, evidence, order, prior_ids, before):
+    """Retain the original findings, but resolve an inconclusive aggregate after a full reinspection."""
+    if (not previous or previous.verdict != m.AuditVerdict.BLOCKED or len(previous.rework_instructions) != 1
+            or report.verdict != m.AuditVerdict.ACCEPTED or report.blocking_reasons or report.rework_instructions
+            or order.role_id != "qa" or order.write_scope or order.status != m.WorkOrderStatus.AWAITING_REVIEW
+            or (previous.project_id, previous.spec_version, previous.snapshot_hash) !=
+               (report.project_id, report.spec_version, report.snapshot_hash)):
+        return set()
+    instruction = previous.rework_instructions[0]
+    if (instruction.order_id != order.order_id or instruction.instance_id != order.instance_id
+            or set(instruction.evidence_ids) != prior_ids or not prior_ids <= before):
+        return set()
+    required = set(order.criteria_ids)
+    if not required or not required <= {s.criterion_id for s in report.criteria_statuses if s.status == "verified"}:
+        return set()
+    checks = [e for e in evidence if not e.stale and e.check_kind == "static_inspection" and not e.commands
+              and (e.project_id, e.spec_version, e.snapshot_hash, e.role_id, e.produced_by) ==
+              (report.project_id, report.spec_version, report.snapshot_hash, "qa", order.instance_id)]
+    fresh = [e for e in checks if e.evidence_id not in before and e.passed and required <= set(e.criteria_ids)]
+    if len(fresh) != 1:
+        return set()
+    prior = {s.criterion_id: s for s in previous.criteria_statuses}
+    return {e.evidence_id for e in checks if e.evidence_id in prior_ids and not e.passed
+            and len(set(e.criteria_ids)) > 1 and set(e.criteria_ids) <= required
+            and all(cid in prior and prior[cid].status == "unverified" and e.evidence_id in prior[cid].evidence_ids
+                    and e.criterion_fingerprints.get(cid) and
+                    e.criterion_fingerprints[cid] == fresh[0].criterion_fingerprints.get(cid)
+                    for cid in e.criteria_ids)}
+
+
+def _scope_roots(order: m.WorkOrder | m.RoleAssignment) -> list[tuple[str, ...]]:
+    """Use the literal prefix of each glob; uncertain overlaps stay serial."""
+    roots = []
+    for scope in order.write_scope:
+        parts = []
+        for part in Path(normalize_relative(scope, pattern=True)).parts:
+            if any(c in part for c in '*?['):
+                break
+            parts.append(part.casefold())
+        roots.append(tuple(parts))
+    return roots
+
+
+def _overlaps(roots, occupied) -> bool:
+    return any(a[:len(b)] == b or b[:len(a)] == a for a in roots for b in occupied)
 
 
 def _criterion_ids(spec: m.UnifiedSpec | m.RequirementBrief) -> list[str]:
@@ -53,50 +114,6 @@ def _apply_delta(brief: m.RequirementBrief, plan: m.IncrementalPlan) -> set[str]
         brief.acceptance_criteria = list(criteria.values())
         plan.needs_spec_revision = True
     return set(changed)
-
-
-def _participants(contract: m.InterfaceContract) -> list[str]:
-    return [contract.provider_instance_id, *contract.consumer_instance_ids]
-
-
-def _review_targets(spec: m.UnifiedSpec, members: list[m.RoleAssignment]) -> dict[str, set[str]]:
-    """Return the exact clauses each named instance must sign on this revision."""
-    targets = {member.instance_id: set() for member in members}
-    for clause in spec.clauses:
-        if clause.owner_instance_id not in targets:
-            raise OrchestratorError(f"条款 {clause.clause_id} 缺少负责人 {clause.owner_instance_id}")
-        for name in clause.required_reviewers:
-            matches = [x for x in members if x.instance_id == name]
-            if not matches:
-                matches = [x for x in members if x.role_id == name]
-            if not matches:
-                raise OrchestratorError(f"条款 {clause.clause_id} 缺少评审者 {name}")
-            for member in matches:
-                targets[member.instance_id].add(clause.clause_id)
-    for contract in spec.contracts:
-        parties = _participants(contract)
-        related = [c for c in spec.clauses if contract.contract_id == c.clause_id
-                   or contract.contract_id in c.details or c.owner_instance_id == parties[0]]
-        for name in parties:
-            if name not in targets:
-                raise OrchestratorError(f"契约 {contract.contract_id} 缺少签核者 {name}")
-            targets[name].update(c.clause_id for c in related or spec.clauses)
-    for member in members:
-        if member.review_focus:
-            matched = [c.clause_id for c in spec.clauses if c.clause_id in member.review_focus
-                       or set(c.related_criteria_ids).intersection(member.review_focus)]
-            if matched or not targets[member.instance_id]:
-                targets[member.instance_id].update(matched or [c.clause_id for c in spec.clauses])
-    return targets
-
-
-def _signed_content(spec: m.UnifiedSpec, instance_id: str, clause_ids: set[str]) -> tuple:
-    clauses = [c for c in spec.clauses if c.clause_id in clause_ids]
-    criteria = {i for c in clauses for i in c.related_criteria_ids}
-    contracts = [c for c in spec.contracts if instance_id in _participants(c)
-                 or any(c.contract_id in clause.details or c.contract_id == clause.clause_id for clause in clauses)]
-    return (clauses, contracts, [c for c in spec.acceptance_criteria if c.id in criteria],
-            spec.shared_file_owners, spec.contract_paths, spec.preservation_contract)
 
 
 class PMOrchestrator:
@@ -171,18 +188,37 @@ class PMOrchestrator:
             self._plan_and_execute(brief)
         return self.get_status(pid)
 
-    def _plan_and_execute(self, brief: m.RequirementBrief, *, prior: m.UnifiedSpec | None = None, feedback: str = '') -> None:
-        if self._check_members(brief, brief.selected_members):
-            spec = self._negotiate(brief, brief.selected_members, prior=prior, feedback=feedback)
-            if spec.status == m.SpecStatus.LOCKED:
-                checkpoint()
-                if getattr(self.workspace, "authorized_scope", None) is not None and (
-                        self.workspace.compute_snapshot() != self.get_status(brief.project_id).current_snapshot):
-                    raise OrchestratorError("工作区已变更，请重新规划")
-                if not self._run_baseline(spec):
-                    return
-                self._create_orders(brief, spec, brief.selected_members)
-                self._advance(brief, spec)
+    def _plan_and_execute(self, brief: m.RequirementBrief, *, prior: m.UnifiedSpec | None = None,
+                          feedback: str = '', confirmed: bool = False,
+                          direct_spec: m.UnifiedSpec | None = None,
+                          resume_review: m.ProjectDetailResponse | None = None) -> None:
+        if not self._check_members(brief, brief.selected_members):
+            return
+        if direct_spec is not None:
+            spec = self._lock_spec(direct_spec, direct=True)
+        else:
+            spec = self._negotiate(brief, brief.selected_members, prior=prior, feedback=feedback, confirmed=confirmed,
+                                   resume_review=resume_review)
+        if spec.status != m.SpecStatus.LOCKED:
+            return
+        checkpoint()
+        if getattr(self.workspace, "authorized_scope", None) is not None and (
+                self.workspace.compute_snapshot() != self.get_status(brief.project_id).current_snapshot):
+            raise WorkspaceChangedError("工作区已变更，请重新规划")
+        if self._run_baseline(spec):
+            if confirmed:
+                self._expire_evidence(brief.project_id, set(_criterion_ids(spec)))
+            self._create_orders(brief, spec, brief.selected_members)
+            self._advance(brief, spec)
+
+    def _lock_spec(self, spec: m.UnifiedSpec, *, direct: bool = False) -> m.UnifiedSpec:
+        spec.status = m.SpecStatus.LOCKED
+        self.store.save_spec(spec)
+        if not direct:
+            self._message(spec.project_id, 'spec_update', f'方案 v{spec.version} 已锁定：{spec.summary}',
+                          version=spec.version)
+        self._event(spec.project_id, "spec.locked", version=spec.version, direct=direct)
+        return spec
 
     def answer_and_resume(self, project_id: str, answer: str, *, responder: str = 'user') -> m.ProjectSnapshotView:
         answer = answer.strip()
@@ -207,16 +243,20 @@ class PMOrchestrator:
         return self.get_status(project_id)
 
     def _negotiate(self, brief: m.RequirementBrief, members: list[m.RoleAssignment], *,
-                   prior: m.UnifiedSpec | None = None, feedback: str = "") -> m.UnifiedSpec:
+                   prior: m.UnifiedSpec | None = None, feedback: str = "", confirmed: bool = False,
+                   resume_review: m.ProjectDetailResponse | None = None) -> m.UnifiedSpec:
         pid = brief.project_id
         self.store.update_project_status(pid, status="planning")
         self._event(pid, 'project.planning')
-        proposals = []
+        proposals = resume_review.proposals if resume_review else []
         plans = [e.payload["plan"] for e in self.store.list_events(pid) if e.event_type == "iteration.planned"]
         iteration = 1 + len(plans)
         sync_criteria = plans and any(plans[-1].get(key) for key in (
             "added_criteria", "updated_criteria", "deprecated_criteria_ids"))
-        for member in members:
+        # The confirmed draft already contains the design. Only request the PM's
+        # work breakdown and the signatures required by the resulting contracts.
+        for member in ([] if confirmed else members):
+            self._event(pid, "proposal.requested", member.instance_id, iteration=iteration, round=1)
             proposal = self.runner.run_member_proposal(brief=brief, assignment=member,
                 role=self.registry.get(member.role_id), round_number=1,
                 prior_notes=[feedback] if feedback else None)
@@ -224,106 +264,223 @@ class PMOrchestrator:
                 raise OrchestratorError("方案草案署名与工单成员不匹配")
             proposal.iteration = iteration
             self.store.save_proposal(pid, proposal)
+            self._event(pid, "proposal.submitted", member.instance_id, iteration=iteration,
+                        round=proposal.round_number)
             proposals.append(proposal)
         previous_reviews: list[m.SpecReview] = []
         outstanding: dict[str, set[str]] = {}
         baseline = prior
         previous_signatures = {r.reviewer_instance_id: r for r in self.store.list_spec_reviews(pid, prior.version)} if prior else {}
         affected = {member.instance_id for member in members}
-        for turn in range(1, self.max_negotiation_rounds + 1):
+        repair = set()
+        repairs = turn = 0
+        if resume_review and resume_review.specs[-1].status == m.SpecStatus.BLOCKED:
+            prior = resume_review.specs[-1]
+            previous_reviews = resume_review.spec_reviews[str(prior.version)]
+            blocked = next((e for e in reversed(resume_review.events) if e.event_type == "spec.blocked"), None)
+            repair = saved_disputes(resume_review, blocked) if blocked else set()
+            if not repair:
+                raise OrchestratorError("未找到可定向复审的技术异议")
+            turn = max(r.round_number for r in previous_reviews)
+        while turn < self.max_negotiation_rounds or repair:
+            checkpoint()
+            turn += 1
             version = prior.version + 1 if prior else 1
-            spec = self.runner.run_pm_synthesize_spec(brief=brief, proposals=proposals,
-                prior_spec=prior, prior_reviews=previous_reviews, version=version)
+            # Rebuild the exact outstanding clauses with the normal review logic.
+            # Never re-run or re-save the interrupted revision's signed feedback.
+            replay = resume_review is not None and turn == 1
+            carry = {}
+            if replay:
+                spec = resume_review.specs[-1].model_copy(deep=True)
+            elif repair:
+                repairs += 1
+                self._event(pid, "spec.resolving", version=prior.version, clauses=sorted(repair))
+                self._message(pid, "status", f"规格 v{prior.version} 的 {len(repair)} 条技术异议待协调。"
+                              f"正在核对 {', '.join(sorted(repair))} 的复审要求。")
+                decision = self.runner.run_pm_resolve_review(brief=brief, spec=prior, reviews=previous_reviews)
+                if decision.user_decisions_needed:
+                    spec = prior.model_copy(deep=True)
+                    spec.user_decisions_needed = decision.user_decisions_needed
+                    issues = decision.user_decisions_needed
+                    disputed = set()
+                    break
+                spec = apply_resolution(prior, decision, repair)
+                carry, focused = focused_reviews(spec, brief.selected_members, previous_reviews, repair, prior)
+                if not focused:
+                    raise OrchestratorError("定向修订缺少复审者")
+                self._event(pid, "spec.resolved", version=version, clauses=sorted(repair),
+                            reviewers=[a.instance_id for a, _, _ in focused])
+                self._message(pid, "spec_update", f"规格 v{version} 定向修订：{decision.summary}\n\n"
+                              f"已提交 {len(focused)} 名相关成员复审。", version=version)
+            else:
+                self._event(pid, "spec.synthesizing", version=version, round=turn)
+                spec = self.runner.run_pm_synthesize_spec(brief=brief, proposals=proposals,
+                    prior_spec=prior, prior_reviews=previous_reviews, version=version)
             if spec.project_id != pid or spec.version != version:
                 raise OrchestratorError("方案的项目或版本不匹配")
-            issues = [*spec.user_decisions_needed]
             if sync_criteria:
                 spec.acceptance_criteria = [c.model_copy() for c in brief.acceptance_criteria]
-            if brief.change_intent == m.ChangeIntent.REFACTOR:
-                contract = spec.preservation_contract
-                if not contract or not any(s.strip() for s in (
-                        *contract.preserved_interfaces, *contract.preserved_behaviors, *contract.regression_checks)):
-                    issues.append("重构必须提供 preservation_contract，列出保留的行为、接口或回归检查")
-            if spec.status == m.SpecStatus.BLOCKED or spec.blocked_reason:
-                issues.append(spec.blocked_reason or "方案仍有阻塞")
-            required = {c.id for c in brief.acceptance_criteria if c.mandatory}
-            missing = required - {c.id for c in spec.acceptance_criteria if c.mandatory}
-            if missing:
-                issues.append(f"方案缺少强制验收项 {sorted(missing)}")
-            if m.RiskCategory.SHARED_CONTRACT in brief.risk_signals and not spec.contracts:
-                issues.append("跨角色接口缺少提供方、消费方及正常和异常样例")
+            current = ReviewRound.prepare(brief, spec, turn)
             spec.status = m.SpecStatus.REVIEWING
-            self.store.save_spec(spec)
-            self._event(pid, "spec.reviewing", version=version, round=turn)
-            previous_reviews = []
-            try:
-                targets = _review_targets(spec, brief.selected_members)
-                if len(brief.selected_members) > 1 and not any(targets.values()):
-                    issues.append("多成员方案缺少必需条款的定向签核者")
-            except OrchestratorError as exc:
-                targets = {}
-                issues.append(str(exc))
-            for member in brief.selected_members:
-                needed = targets.get(member.instance_id, set()) | outstanding.get(member.instance_id, set())
-                if not needed:
-                    continue
-                signature = previous_signatures.get(member.instance_id)
-                if (baseline and signature and signature.role_id == member.role_id and member.instance_id not in affected
-                        and not outstanding.get(member.instance_id)
-                        and {f.clause_id for f in signature.clause_feedbacks if f.decision == m.ReviewDecision.APPROVE} == needed
-                        and _signed_content(baseline, member.instance_id, needed) == _signed_content(spec, member.instance_id, needed)):
-                    reused = signature.model_copy(update={"spec_version": version, "round_number": turn}, deep=True)
-                    self.store.save_spec_review(pid, reused)
-                    self._event(pid, "spec.signature_reused", member.instance_id, from_version=baseline.version,
-                                version=version, clauses=sorted(needed))
-                    continue
-                # Give the runner explicit clause IDs also for implicit contract/focus reviewers.
-                projection = spec.model_copy(deep=True)
-                for clause in projection.clauses:
-                    if clause.clause_id in needed and member.instance_id not in clause.required_reviewers:
-                        clause.required_reviewers.append(member.instance_id)
-                try:
-                    review = self.runner.run_member_spec_review(spec=projection, assignment=member,
-                        role=self.registry.get(member.role_id), round_number=turn)
-                except OrchestratorError as exc:
-                    issues.append(f"{member.instance_id} 无有效签核：{exc}")
-                    outstanding[member.instance_id] = needed
-                    continue
-                if (review.spec_version, review.round_number, review.reviewer_instance_id, review.role_id) != (
-                        version, turn, member.instance_id, member.role_id):
-                    issues.append(f"{member.instance_id} 签核署名或版本不匹配")
-                    outstanding[member.instance_id] = needed
-                    continue
-                self.store.save_spec_review(pid, review)
-                previous_reviews.append(review)
-                current_ids = {c.clause_id for c in spec.clauses}
-                approved = {f.clause_id for f in review.clause_feedbacks if f.decision == m.ReviewDecision.APPROVE
-                            and f.clause_id in current_ids}
-                objections = [f for f in review.clause_feedbacks if f.decision == m.ReviewDecision.OBJECT]
-                outstanding[member.instance_id] = (needed - approved) | {f.clause_id for f in objections}
-                if outstanding[member.instance_id]:
-                    issues.append(f"{member.instance_id} 未签核 {sorted(outstanding[member.instance_id])}")
-                    issues.extend(f"{f.basis_or_conflict}；解除条件 {f.resolution_condition}" for f in objections)
-                self._event(pid, "spec.feedback", member.instance_id, version=version,
-                            objections=[f.model_dump(mode="json") for f in objections])
-            if not issues:
-                spec.status = m.SpecStatus.LOCKED
+            if not replay:
                 self.store.save_spec(spec)
-                self._message(pid, 'spec_update', f'方案 v{version} 已锁定：{spec.summary}', version=version)
-                self._event(pid, "spec.locked", version=version)
-                return spec
+                self._event(pid, "spec.reviewing", version=version, round=turn)
+            if repair:
+                reviewers = focused
+                self._retain_signatures(current, brief.selected_members, prior.version, carry, reviewers, outstanding)
+            else:
+                reviewers = self._select_reviewers(current, brief.selected_members, previous_signatures,
+                                                   baseline, affected, outstanding)
+            self._record_reviews(current, reviewers, outstanding, carry, resume_review if replay else None)
+            previous_reviews = current.signatures
+            disputed = current.disputes(brief)
+            issues = current.issues + current.dissent
+            if replay and not issues:
+                raise OrchestratorError("无法确认上轮评审的未签核事项，已暂停恢复")
+            if not issues:
+                return self._lock_spec(spec)
             spec.blocked_reason = "\n".join(issues)
             prior = spec
+            if spec.user_decisions_needed and confirmed:
+                break
+            if disputed and confirmed and hasattr(self.runner, "run_pm_resolve_review") and repairs < 2:
+                repair = disputed
+                continue
+            if repair:
+                break
         spec.status = m.SpecStatus.BLOCKED
         spec.blocked_reason = "\n".join(issues)
         self.store.save_spec(spec)
         internal = getattr(self.workspace, "authorized_scope", None) is not None and not spec.user_decisions_needed
         self.store.update_project_status(pid, status="blocked" if internal else "waiting_user", code_accepted=False)
-        self._message(pid, 'decision_needed', "团队未能完成方案评审，已暂停执行。" if internal else
-                      "\n".join(spec.user_decisions_needed) or spec.blocked_reason, questions=spec.user_decisions_needed,
+        notice = "\n".join(spec.user_decisions_needed) or spec.blocked_reason
+        if internal:
+            objections = {}
+            for review in previous_reviews:
+                for item in review.clause_feedbacks:
+                    if item.decision == m.ReviewDecision.OBJECT:
+                        objections.setdefault(item.clause_id, item.basis_or_conflict)
+            reasons = [f"{key}：{reason}" for key, reason in objections.items()] or issues
+            notice = f"规格 v{spec.version} 评审暂停，尚未派工。\n\n" + "\n\n".join(reasons[:3])
+        self._message(pid, 'decision_needed', notice, questions=spec.user_decisions_needed,
                       blocked_reason=spec.blocked_reason)
-        self._event(pid, "spec.blocked", version=spec.version, reasons=issues)
+        self._event(pid, "spec.blocked", version=spec.version, reasons=issues, disputed_clauses=sorted(disputed))
         return spec
+
+    def _retain_signatures(self, current: ReviewRound, members, prior_version, carry, reviewers, outstanding):
+        pid, version, turn = current.spec.project_id, current.spec.version, current.number
+        assigned = {member.instance_id for member, _, _ in reviewers}
+        for member in members:
+            needed = current.targets.get(member.instance_id, set()) | outstanding.get(member.instance_id, set())
+            retained = carry[member.instance_id]
+            retained_ids = {f.clause_id for f in retained}
+            if retained_ids:
+                self._event(pid, "spec.signature_reused", member.instance_id, from_version=prior_version,
+                            version=version, clauses=sorted(retained_ids))
+            if member.instance_id not in assigned:
+                if not needed <= retained_ids:
+                    current.issues.append(f"{member.instance_id} 缺少未变更条款签核")
+                elif retained:
+                    reused = m.SpecReview(reviewer_instance_id=member.instance_id, role_id=member.role_id,
+                        spec_version=version, round_number=turn, clause_feedbacks=retained)
+                    self.store.save_spec_review(pid, reused)
+                    current.signatures.append(reused)
+
+    def _select_reviewers(self, current: ReviewRound, members, previous_signatures, baseline, affected, outstanding):
+        spec, turn = current.spec, current.number
+        pid, version = spec.project_id, spec.version
+        reviewers = []
+        for member in members:
+            needed = current.targets.get(member.instance_id, set()) | outstanding.get(member.instance_id, set())
+            if not needed:
+                continue
+            signature = previous_signatures.get(member.instance_id)
+            if (baseline and signature and signature.role_id == member.role_id and member.instance_id not in affected
+                    and not outstanding.get(member.instance_id)
+                    and {f.clause_id for f in signature.clause_feedbacks if f.decision == m.ReviewDecision.APPROVE} == needed
+                    and signed_content(baseline, member.instance_id, needed) == signed_content(spec, member.instance_id, needed)):
+                reused = signature.model_copy(update={"spec_version": version, "round_number": turn}, deep=True)
+                self.store.save_spec_review(pid, reused)
+                self._event(pid, "spec.signature_reused", member.instance_id, from_version=baseline.version,
+                            version=version, clauses=sorted(needed))
+                continue
+            # Give the runner explicit clause IDs also for implicit contract/focus reviewers.
+            projection = spec.model_copy(deep=True)
+            for clause in projection.clauses:
+                if clause.clause_id in needed and member.instance_id not in clause.required_reviewers:
+                    clause.required_reviewers.append(member.instance_id)
+            reviewers.append((member, needed, projection))
+        return reviewers
+
+    def _record_reviews(self, current: ReviewRound, reviewers, outstanding, carry, resume_review):
+        """Check fresh and replayed signatures alike. Only persist new feedback."""
+        pid, version, turn = current.spec.project_id, current.spec.version, current.number
+        replay = resume_review is not None
+        if replay:
+            saved = {r.reviewer_instance_id: r for r in resume_review.spec_reviews[str(version)]}
+            results = ((member, needed, saved[member.instance_id]) for member, needed, _ in reviewers)
+        else:
+            results = self._reviews(reviewers, turn)
+        for member, needed, review in results:
+            error = None
+            if isinstance(review, OrchestratorError):
+                error = f"{member.instance_id} 无有效签核：{review}"
+            elif (review.spec_version, review.round_number, review.reviewer_instance_id, review.role_id) != (
+                    version, turn, member.instance_id, member.role_id):
+                error = f"{member.instance_id} 签核署名或版本不匹配"
+            elif carry and ({f.clause_id for f in review.clause_feedbacks} != needed
+                            or len(review.clause_feedbacks) != len(needed)):
+                error = f"{member.instance_id} 复审未覆盖指定条款 {sorted(needed)}"
+            if error:
+                current.issues.append(error)
+                self._event(pid, "spec.review_failed", member.instance_id, version=version)
+                outstanding[member.instance_id] = needed
+                continue
+            if carry:
+                review = review.model_copy(update={
+                    "clause_feedbacks": carry[member.instance_id] + review.clause_feedbacks})
+                needed = needed | current.targets.get(member.instance_id, set())
+            outstanding[member.instance_id] = current.record(review, needed)
+            if not replay:
+                self.store.save_spec_review(pid, review)
+                self._event(pid, "spec.feedback", member.instance_id, version=version,
+                            objections=[f.model_dump(mode="json") for f in review.clause_feedbacks
+                                        if f.decision == m.ReviewDecision.OBJECT])
+
+    def _reviews(self, reviewers, turn):
+        prepare = getattr(self.runner, "prepare_reviewer", None)
+
+        def review(run, member, projection):
+            try:
+                return run(spec=projection, assignment=member, role=self.registry.get(member.role_id),
+                           round_number=turn)
+            except OrchestratorError as exc:
+                return exc
+
+        queue = list(reviewers)
+        pending = {}
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=32) as pool:
+            while queue or pending:
+                checkpoint()
+                for item in queue.copy():
+                    member, needed, projection = item
+                    if pending and not self.runner.can_schedule(member, [p[0] for p in pending.values()]):
+                        continue
+                    queue.remove(item)
+                    checkpoint()
+                    self._event(projection.project_id, "spec.review_started", member.instance_id,
+                                version=projection.version, round=turn, clauses=sorted(needed))
+                    if not prepare or len(reviewers) == 1:
+                        yield member, needed, review(self.runner.run_member_spec_review, member, projection)
+                        continue
+                    stage = stack.enter_context(ExitStack())
+                    run = prepare(stage, projection, member)
+                    future = pool.submit(copy_context().run, review, run, member, projection)
+                    pending[future] = (member, needed, stage)
+                for future in wait(pending, timeout=1, return_when=FIRST_COMPLETED).done:
+                    member, needed, stage = pending.pop(future)
+                    stage.close()
+                    yield member, needed, future.result()
 
     def _run_baseline(self, spec: m.UnifiedSpec) -> bool:
         """A failed test is a comparison point; mutation invalidates the pre-edit snapshot."""
@@ -339,7 +496,7 @@ class PMOrchestrator:
                             base_snapshot=snapshot, spec_version=spec.version, allowed_tools=["run_command"])
         issues = []
         actual = snapshot
-        for command in contract.baseline_checks:
+        for index, command in enumerate(contract.baseline_checks, start=1):
             try:
                 record = self.workspace.run_command(command, project_id=pid, work_order=order,
                     role=self.registry.get("qa"), policy=self.policy, artifact_version=snapshot)
@@ -347,7 +504,7 @@ class PMOrchestrator:
                 if record.exit_code:
                     issues.append(f"{command}: exit {record.exit_code}")
             except OrchestratorError as exc:
-                issues.append(f"{command}: {type(exc).__name__}: {exc}")
+                issues.append(f"基线检查 #{index}：{type(exc).__name__}: {exc}")
             actual = self.workspace.compute_snapshot()
             if actual != snapshot:
                 issues.append(f"Baseline mutated workspace snapshot: {actual}")
@@ -379,16 +536,16 @@ class PMOrchestrator:
         role = self.registry.get(member.role_id)
         read_only = read_only or member.read_only
         order = m.WorkOrder(order_id=_id("work"), project_id=spec.project_id, instance_id=member.instance_id,
+            max_reworks=self.store.workflow(spec.project_id).rework_limit,
             phase=phase,
             role_id=role.id, title=f"{member.instance_id} · {phase.value}", goal=goal, spec_version=spec.version,
             base_snapshot=self.get_status(spec.project_id).current_snapshot,
             write_scope=[] if read_only else list(member.write_scope or role.default_write_scope),
             criteria_ids=criteria, dependencies=dependencies,
-            contract_ids=[c.contract_id for c in spec.contracts if member.instance_id in _participants(c)])
+            contract_ids=[c.contract_id for c in spec.contracts if member.instance_id in participants(c)])
         order.allowed_tools = self.policy.resolve_effective_tools(role, phase, work_order=order)
         if read_only:
-            order.allowed_tools = [tool for tool in order.allowed_tools
-                                   if tool in {"list_files", "read_file", "search_files", "diff_file"}]
+            order.allowed_tools = [tool for tool in order.allowed_tools if tool in READ_ONLY_TOOLS]
             if not order.allowed_tools:
                 order.status = m.WorkOrderStatus.BLOCKED
                 order.blocked_reason = "角色没有可用于本次只读复核的工具"
@@ -427,59 +584,152 @@ class PMOrchestrator:
                 implemented.append(order.order_id)
 
     def _active_orders(self, pid: str) -> list[m.WorkOrder]:
-        batches = (e for e in reversed(self.store.list_events(pid)) if e.event_type == "batch.started")
-        batch = next(batches, None)
-        old = set(batch.payload["previous_orders"]) if batch else set()
-        return [o for o in self.store.list_work_orders(pid) if o.order_id not in old]
+        _, orders = self.get_status(pid).current_batch(self.store.list_events(pid))
+        return orders
 
-    def _block(self, order: m.WorkOrder, reason: str) -> None:
+    def _block(self, order: m.WorkOrder, reason: str, *, transient=False) -> None:
         order.status, order.blocked_reason = m.WorkOrderStatus.BLOCKED, reason
         self.store.save_work_order(order)
         self._event(order.project_id, "work.blocked", order.instance_id, order_id=order.order_id,
-                    reason=reason, criteria_ids=order.criteria_ids)
+                    reason=reason, criteria_ids=order.criteria_ids, transient=transient)
 
     def _support(self, spec: m.UnifiedSpec, source: m.WorkOrder, role_id: str, goal: str, *,
-                 review: bool, blocking: bool) -> None:
-        if not self.registry.has(role_id):
-            self._block(source, f"缺少角色 {role_id}，受阻验收项 {source.criteria_ids}：{goal}")
+                 review: bool, blocking: bool, request: m.HelpRequest | None = None) -> None:
+        existing = self._active_orders(spec.project_id)
+        by_id = {o.order_id: o for o in existing}
+        by_name = {o.instance_id: o for o in existing}
+        target = None if review else by_name.get(role_id)
+        if request:
+            capability = request.needed_capability.strip()
+            if capability == "independent_verification":
+                role_id = "qa"
+                if target and target.role_id != role_id:
+                    target = None
+            elif not target and not self.registry.has(role_id):
+                target = by_name.get(capability)
+                role_id = next((r.id for r in self.registry.list_roles(False)
+                                if capability in r.capabilities or capability == r.id), "")
+                if not target and not role_id:
+                    # Members sometimes name the verifier inside a description of the test environment.
+                    matches = [o for o in existing if o.role_id == "qa" and
+                               re.search(rf"(?<![\w-]){re.escape(o.instance_id)}(?![\w-])", capability, re.ASCII)]
+                    if len(matches) == 1:
+                        target = matches[0]
+                    elif re.search(
+                            r"独立(?:复测|验证|验收)|集成测试|回归测试|隔离测试|\bqa\b", capability, re.I | re.ASCII):
+                        role_id = "qa"
+            if target:
+                role_id = target.role_id
+            self._event(spec.project_id, "help.requested", source.instance_id, role=role_id or None,
+                        order_id=source.order_id, request_id=request.request_id, blocking=blocking, dependency=goal)
+        elif target:
+            role_id = target.role_id
+
+        def unresolved(reason):
+            self._event(spec.project_id, "help.unresolved", source.instance_id, order_id=source.order_id,
+                        reason=reason, blocking=blocking or review)
+            if blocking or review:
+                if source.status == m.WorkOrderStatus.BLOCKED:
+                    reason = f"{source.blocked_reason}\n{reason}"
+                self._block(source, reason)
+
+        if role_id == "pm" or not self.registry.has(role_id):
+            missing = f"缺少角色 {role_id}" if review else "没有可处理该依赖的角色"
+            unresolved(f"{missing}，受阻验收项 {source.criteria_ids}：{goal}")
             return
         role = self.registry.get(role_id)
         instance = f"{role_id}@{source.order_id}"
-        existing = self._active_orders(spec.project_id)
-        support = next((o for o in existing if o.instance_id == instance), None)
+        phase = m.Phase.VERIFICATION if m.Phase.VERIFICATION in role.phases else m.Phase.EXECUTION
+        if not review and role_id == "devops" and any(w in goal.lower() for w in ("release", "deploy", "生产", "发布", "部署", "上线")):
+            phase, goal = m.Phase.RELEASE, f"受控 release：{goal}"
+        support = target or by_name.get(instance)
+        if not support:
+            peers = [o for o in existing if o.role_id == role_id and o.order_id != source.order_id
+                     and o.phase == phase]
+            if len(peers) > 1:
+                unresolved(f"多个成员可处理 {role_id}，需要指定成员实例：{goal}")
+                return
+            support = next(iter(peers), None)
+        if support and (support.order_id == source.order_id or support.phase != phase):
+            unresolved(f"支援工单与当前工单相同或阶段不匹配：{goal}")
+            return
         if not support:
             # Cyclic help chains cannot create ever more instances of the same capability.
-            by_id = {o.order_id: o for o in existing}
             ancestor = source
             while True:
                 if ancestor.role_id == role_id:
-                    self._block(source, f"循环支援请求：{role_id}，{goal}")
+                    unresolved(f"循环支援请求：{role_id}，{goal}")
                     return
                 parent_id = ancestor.instance_id.rpartition("@")[2]
                 if parent_id not in by_id:
                     break
                 ancestor = by_id[parent_id]
             member = m.RoleAssignment(instance_id=instance, role_id=role_id, rationale=goal)
-            phase = m.Phase.VERIFICATION if m.Phase.VERIFICATION in role.phases else m.Phase.EXECUTION
-            if not review and role_id == "devops" and any(w in goal.lower() for w in ("release", "deploy", "生产", "发布", "部署", "上线")):
-                phase, goal = m.Phase.RELEASE, f"受控 release：{goal}"
             support = self._order(spec, member, goal, source.criteria_ids, phase, [],
                                   read_only=review and role_id != "qa")
+        if support.status == m.WorkOrderStatus.BLOCKED:
+            unresolved(f"支援工单 {support.instance_id} 已受阻：{goal}")
+            return
+
+        # Verification runs on the final candidate. A reverse dependency would
+        # make QA wait for the implementation while the implementation waits for QA.
+        downstream = _is_verifier(role) and source.phase == m.Phase.EXECUTION
+        if blocking and not downstream:
+            queue, seen = [support.order_id], set()
+            while queue:
+                oid = queue.pop()
+                if oid == source.order_id:
+                    unresolved(f"循环支援请求：{support.instance_id}，{goal}")
+                    return
+                if oid not in seen and oid in by_id:
+                    queue.extend(by_id[oid].dependencies)
+                    seen.add(oid)
+        self._event(spec.project_id, "help.routed", source.instance_id, order_id=source.order_id,
+                    target_instance_id=support.instance_id, target_order_id=support.order_id,
+                    blocking=blocking, verification=downstream, review=review,
+                    request_id=request.request_id if request else None)
+        if request and support.status != m.WorkOrderStatus.IN_PROGRESS:
+            note = f"来自 {source.instance_id}（{source.order_id}），验收项 {', '.join(source.criteria_ids)}：{goal}"
+            if note not in support.rework_feedback:
+                support.rework_feedback.append(note)
+                if downstream:
+                    if source.order_id not in support.dependencies:
+                        support.dependencies.append(source.order_id)
+                    if support.status == m.WorkOrderStatus.AWAITING_REVIEW:
+                        support.status = m.WorkOrderStatus.PENDING
+                self.store.save_work_order(support)
+        if downstream:
+            return
         if blocking and source.status != m.WorkOrderStatus.BLOCKED:
             if support.order_id in source.dependencies:
-                self._block(source, f"支援完成后依赖仍未解决：{goal}")
+                if source.status != m.WorkOrderStatus.PENDING:
+                    unresolved(f"支援完成后依赖仍未解决：{goal}")
             else:
                 source.dependencies.append(support.order_id)
                 source.status = m.WorkOrderStatus.PENDING
-                source.rework_feedback.append(f"等待 {role_id} 支援后继续：{goal}")
+                source.rework_feedback.append(f"等待 {support.instance_id} 支援后继续：{goal}")
                 self.store.save_work_order(source)
 
     def _audit(self, spec: m.UnifiedSpec, order: m.WorkOrder, paths: list[str]) -> tuple[list[str], str]:
-        previous = next((e.payload for e in reversed(self.store.list_events(spec.project_id))
-                         if e.event_type == "diff.audited" and e.payload["order_id"] == order.order_id), {})
+        events = self.store.list_events(spec.project_id)
+        audit = next((e for e in reversed(events) if e.event_type == "diff.audited"
+                      and e.payload["order_id"] == order.order_id), None)
+        previous = audit.payload if audit else {}
+        # A recheck loses write access. Its earlier edits were audited under
+        # the original scope and must not be counted as new writes.
+        unchanged_recheck = (
+            not paths and not order.write_scope and order.phase == m.Phase.EXECUTION
+            and READ_ONLY_TOOLS.issuperset(order.allowed_tools)
+            and audit is not None and audit.actor == order.instance_id
+            and any(e.seq > audit.seq and e.event_type == "work.recheck" and e.actor == order.instance_id
+                    and e.payload.get("order_id") == order.order_id for e in reversed(events))
+        )
         paths = sorted(set(paths).union(previous.get("changed_files", [])))
-        finding = self.policy.audit_diff_for_routing(changed_files=paths, write_scope=order.write_scope,
-            shared_file_owners=spec.shared_file_owners, instance_id=order.instance_id, contract_paths=spec.contract_paths)
+        if unchanged_recheck:
+            finding = m.DiffRoutingFinding.model_validate(previous["finding"])
+        else:
+            finding = self.policy.audit_diff_for_routing(changed_files=paths, write_scope=order.write_scope,
+                shared_file_owners=spec.shared_file_owners, instance_id=order.instance_id, contract_paths=spec.contract_paths)
         unauthorized = [p for p in finding.touched_shared_files if spec.shared_file_owners.get(p) != order.instance_id]
         if finding.out_of_scope_files or unauthorized:
             self._block(order, f"越权文件 {sorted(set(finding.out_of_scope_files + unauthorized))}")
@@ -492,27 +742,41 @@ class PMOrchestrator:
             self._support(spec, order, role_id, f"复核实际变更 {', '.join(paths)}", review=True, blocking=False)
         return paths, first_base
 
+    def _expire_evidence(self, pid: str, criteria: set[str]) -> None:
+        """A new batch must verify its own criteria even if the files are unchanged."""
+        for evidence in self.store.list_evidence(pid, only_fresh=True):
+            if criteria.intersection(evidence.criteria_ids):
+                evidence.stale = True
+                self.store.save_evidence(evidence)
+
     def _snapshot(self, pid: str, snapshot: str) -> None:
         self.store.invalidate_evidence_for_snapshot(pid, snapshot)
         self.store.update_project_status(pid, current_snapshot=snapshot, code_accepted=False,
                                          deployed_to_production=False)
 
+    def _start_order(self, spec, order, snapshot):
+        order.base_snapshot = snapshot
+        order.status, order.blocked_reason = m.WorkOrderStatus.IN_PROGRESS, ""
+        self.store.save_work_order(order)
+        self._event(spec.project_id, "work.started", order.instance_id, order_id=order.order_id,
+                    version=spec.version, snapshot=snapshot)
+
     def _execute(self, spec: m.UnifiedSpec, order: m.WorkOrder, *, approval: m.ApprovalDecision | None = None,
-                 request: m.ApprovalRequest | None = None) -> m.Deliverable | None:
+                 request: m.ApprovalRequest | None = None, staged=None, recheck_only=False) -> m.Deliverable | None:
         checkpoint()
         pid = spec.project_id
         order.base_snapshot = self.workspace.compute_snapshot()
         if self.get_status(pid).current_snapshot != order.base_snapshot:
-            if getattr(self.workspace, "authorized_scope", None) is not None:
-                raise OrchestratorError("工单开始前工作区已变更，请重新规划")
+            if staged or getattr(self.workspace, "authorized_scope", None) is not None:
+                raise WorkspaceChangedError("工单开始前工作区已变更，请重新规划")
             self._snapshot(pid, order.base_snapshot)
         base_files = self.workspace.capture_file_hashes()
-        order.status, order.blocked_reason = m.WorkOrderStatus.IN_PROGRESS, ""
-        self.store.save_work_order(order)
-        self._event(pid, "work.started", order.instance_id, order_id=order.order_id, version=spec.version)
+        if not staged:
+            self._start_order(spec, order, order.base_snapshot)
         try:
             context = self._baseline_context(spec, self.runner.run_member_execution) if order.phase == m.Phase.VERIFICATION else {}
-            deliverable, evidence = self.runner.run_member_execution(spec=spec, work_order=order,
+            execute = staged or self.runner.run_member_execution
+            deliverable, evidence = execute(spec=spec, work_order=order,
                 role=self.registry.get(order.role_id), approvals=[approval] if approval else [],
                 approval_requests=[request] if request else [], **context)
         except Exception as exc:
@@ -536,7 +800,7 @@ class PMOrchestrator:
                             snapshot=snapshot, operation=pending.operation)
                 self._block(order, f"等待审批 {pending.approval_id}：{pending.operation}")
                 return None
-            self._block(order, str(exc))
+            self._block(order, str(exc), transient=isinstance(exc, (HarnessInterrupted, HarnessTimeout)))
             if isinstance(exc, OrchestratorError):
                 return None
             raise
@@ -553,6 +817,16 @@ class PMOrchestrator:
         self.store.save_work_order(order)
         paths = sorted(set(deliverable.changed_files) | set(self.workspace.diff_since_snapshot(base_files)))
         deliverable.changed_files, deliverable.base_snapshot = self._audit(spec, order, paths)
+        if order.role_id == "docs" and order.rework_count:
+            # Editing a guide cannot itself resolve a missing provider attestation.
+            last = next((e for e in reversed(self.store.list_events(pid)) if e.event_type == "work.rework"
+                         and e.payload.get("order_id") == order.order_id), None)
+            if last and last.payload.get("held_dependency"):
+                held = m.HelpRequest.model_validate(last.payload["held_dependency"])
+                if not any(h.blocks_current_order for h in deliverable.help_requests):
+                    deliverable.help_requests.append(held)
+                if held.discovered_dependency not in deliverable.unresolved_issues:
+                    deliverable.unresolved_issues.append(held.discovered_dependency)
         self.store.save_deliverable(pid, deliverable)
         if snapshot != order.base_snapshot:
             for verifier in self._active_orders(pid):
@@ -573,14 +847,76 @@ class PMOrchestrator:
             if (help_request.work_order_id, help_request.from_instance_id) != (order.order_id, order.instance_id):
                 self._block(order, "支援请求不属于当前工单")
                 break
-            role_id = help_request.suggested_role_id
-            if not role_id or not self.registry.has(role_id):
-                role_id = next((r.id for r in self.registry.list_roles(False)
-                                if help_request.needed_capability in r.capabilities), role_id)
-            self._event(pid, "help.requested", order.instance_id, role=role_id, dependency=help_request.discovered_dependency)
-            self._support(spec, order, role_id or help_request.needed_capability, help_request.discovered_dependency,
-                          review=False, blocking=help_request.blocks_current_order)
+            if recheck_only:
+                # Preserve the finding without creating, reopening or dispatching a support order.
+                if help_request.blocks_current_order:
+                    self._block(order, "只读补验仍有阻塞：" + help_request.discovered_dependency)
+                    break
+                continue
+            self._support(spec, order, (help_request.suggested_role_id or "").strip(),
+                          help_request.discovered_dependency, review=False,
+                          blocking=help_request.blocks_current_order, request=help_request)
+        self._event(pid, "work.finished", order.instance_id, order_id=order.order_id,
+                    status=order.status.value, snapshot=snapshot)
         return deliverable
+
+    def _parallel_batch(self, ready: list[m.WorkOrder], active=()) -> list[m.WorkOrder]:
+        can_stage = getattr(self.runner, "can_stage", None)
+        if not can_stage:
+            return []
+        batch = []
+        occupied = [root for order in active for root in _scope_roots(order)]
+        for order in ready:
+            if (order.phase != m.Phase.EXECUTION or not order.write_scope
+                    or _is_verifier(self.registry.get(order.role_id)) or not can_stage(order)):
+                break
+            roots = _scope_roots(order)
+            conflict = _overlaps(roots, occupied)
+            # Reserve earlier queued paths, but keep looking for unrelated work.
+            occupied.extend(roots)
+            if not conflict and self.runner.can_schedule(order, [*active, *batch]):
+                batch.append(order)
+        return batch
+
+    def _execute_batch(self, spec: m.UnifiedSpec, batch: list[m.WorkOrder]) -> None:
+        pid = spec.project_id
+        # Only the coordinator snapshots and promotes edits. New workers see
+        # all deliveries committed before their own start.
+        with ExitStack() as stack, ThreadPoolExecutor(max_workers=32) as pool:
+            def submit(fn, *args):
+                return pool.submit(copy_context().run, fn, *args)
+
+            pending = {}
+            queue = list(batch)
+            try:
+                while queue or pending:
+                    checkpoint()
+                    for order in self._parallel_batch(queue, [p[0] for p in pending.values()]):
+                        checkpoint()
+                        snapshot = self.workspace.compute_snapshot()
+                        if snapshot != self.get_status(pid).current_snapshot:
+                            raise WorkspaceChangedError("并行工单开始前工作区已变更，请重新规划")
+                        queue.remove(order)
+                        self._start_order(spec, order, snapshot)
+                        stage = stack.enter_context(ExitStack())
+                        future, finish = self.runner.stage_execution(
+                            stage, submit, spec, order, self.registry.get(order.role_id))
+                        pending[future] = (order, finish, stage)
+                    if not pending:
+                        return
+                    for future in wait(pending, timeout=1, return_when=FIRST_COMPLETED).done:
+                        checkpoint()
+                        order, finish, stage = pending.pop(future)
+                        self._execute(spec, order, staged=finish)
+                        stage.close()
+            finally:
+                # Unpromoted stages are discarded on cancellation. Never leave
+                # siblings marked as running after the coordinator has exited.
+                for order in batch:
+                    if order.status == m.WorkOrderStatus.IN_PROGRESS:
+                        order.status = m.WorkOrderStatus.PENDING
+                        self.store.save_work_order(order)
+                        self._event(pid, "work.deferred", order.instance_id, order_id=order.order_id)
 
     def _dispatch_ready(self, spec: m.UnifiedSpec) -> list[m.WorkOrder]:
         while True:
@@ -589,12 +925,27 @@ class PMOrchestrator:
                 m.WorkOrderStatus.ACCEPTED, m.WorkOrderStatus.AWAITING_REVIEW)}
             ready = [o for o in orders if o.status in (m.WorkOrderStatus.PENDING, m.WorkOrderStatus.REWORK)
                      and done.issuperset(o.dependencies)]
+            if not ready and any(o.role_id == "docs" and o.status == m.WorkOrderStatus.BLOCKED for o in orders):
+                ready = independent_checks(orders, done, self.store.list_events(spec.project_id),
+                                           self.store.list_deliverables(spec.project_id))
+                if ready:
+                    # Keep the actual dependencies intact for acceptance and later revisions.
+                    for order in ready:
+                        missing = sorted(set(order.dependencies) - done)
+                        note = f"文档依赖 {missing} 仍未解决。只核验当前候选可独立验证的部分，不得将缺失的记录视为已通过。"
+                        if note not in order.rework_feedback:
+                            order.rework_feedback.append(note)
             if not ready:
                 return orders
             # Run verifiers after every currently schedulable implementation.
-            self._execute(spec, min(ready, key=lambda o: _is_verifier(self.registry.get(o.role_id))))
+            ready.sort(key=lambda o: _is_verifier(self.registry.get(o.role_id)))
+            if len(ready) > 1 and self._parallel_batch(ready):
+                self._execute_batch(spec, ready)
+            else:
+                self._execute(spec, ready[0])
 
-    def _review(self, brief: m.RequirementBrief, spec: m.UnifiedSpec, orders: list[m.WorkOrder]) -> m.ReviewReport | None:
+    def _review(self, brief: m.RequirementBrief, spec: m.UnifiedSpec, orders: list[m.WorkOrder], *,
+                reinspection=None, handoff=None) -> m.ReviewReport | None:
         pid = spec.project_id
         snapshot = self.workspace.compute_snapshot()
         view = self.get_status(pid)
@@ -605,11 +956,11 @@ class PMOrchestrator:
         deliverables = [d for d in self.store.list_deliverables(pid) if d.order_id in order_ids]
         evidence = [e for e in self.store.list_evidence(pid, only_fresh=True, snapshot_hash=snapshot)
                     if e.project_id == pid and not e.stale and e.snapshot_hash == snapshot]
+        events = self.store.list_events(pid)
         findings = {e.payload['order_id']: m.DiffRoutingFinding.model_validate(e.payload['finding'])
-                    for e in self.store.list_events(pid) if e.event_type == 'diff.audited'
-                    and e.payload['order_id'] in order_ids}
-        batch = next((e.payload for e in reversed(self.store.list_events(pid))
-                      if e.event_type == "batch.started"), {})
+                    for e in events if e.event_type == 'diff.audited' and e.payload['order_id'] in order_ids}
+        marker = view.batch_boundary(events)
+        batch = marker.payload if marker and marker.event_type == "batch.started" else {}
         extras: dict[str, object] = {**self._baseline_context(spec, self.runner.run_pm_review)}
         changeset = None
         build = getattr(self.workspace, "build_changeset", None)
@@ -631,6 +982,9 @@ class PMOrchestrator:
         if (report.project_id, report.spec_version, report.snapshot_hash) != (pid, spec.version, snapshot):
             raise OrchestratorError("终审报告的项目、方案版本或候选快照不匹配")
         statuses = {s.criterion_id: s for s in report.criteria_statuses}
+        reassessed = set()
+        if reinspection:
+            reassessed = _reassessed_qa_batches(view.latest_review, report, evidence, *reinspection)
         simple_copy = (len(brief.selected_members) == 1 and len(orders) == 1 and not spec.contracts
                        and orders[0].role_id == "implementer"
                        and set(brief.risk_signals) <= {m.RiskCategory.UI_CHANGE}
@@ -638,11 +992,11 @@ class PMOrchestrator:
         for criterion in spec.acceptance_criteria:
             status = statuses.get(criterion.id, m.CriterionStatus(criterion_id=criterion.id, status="unverified"))
             fingerprint = m.criterion_fingerprint(criterion)
-            checks = [e for e in evidence if criterion.id in e.criteria_ids
+            checks = [e for e in evidence if e.evidence_id not in reassessed and criterion.id in e.criteria_ids
                       and e.criterion_fingerprints.get(criterion.id, fingerprint) == fingerprint]
             # A passing QA check cannot override a failed independent safety review.
-            verifier_failures = [e.evidence_id for e in checks if not e.passed and self.registry.has(e.role_id)
-                                 and _is_verifier(self.registry.get(e.role_id))]
+            failures = {e.evidence_id: e for e in checks if not e.passed and self.registry.has(e.role_id)
+                        and _is_verifier(self.registry.get(e.role_id))}
             verifier = criterion.verifiable_by.strip().casefold()
             if self.registry.has(verifier) and _is_verifier(self.registry.get(verifier)):
                 checks = [e for e in checks if e.role_id == verifier]
@@ -653,14 +1007,19 @@ class PMOrchestrator:
             valid = [e.evidence_id for e in checks if e.passed and (
                 brief.change_intent != m.ChangeIntent.REFACTOR or e.role_id != "qa" or
                 (e.check_kind == "command_verification" and e.commands and all(c.exit_code == 0 for c in e.commands)))]
-            failed = list(dict.fromkeys([*verifier_failures, *(e.evidence_id for e in checks if not e.passed)]))
+            failures.update((e.evidence_id, e) for e in checks if not e.passed)
             self_checked = simple_copy and brief.change_intent != m.ChangeIntent.REFACTOR and any(
                 d.result_snapshot == snapshot and criterion.id in d.criteria_claimed
                 and d.self_check_commands and all(c.exit_code == 0 for c in d.self_check_commands)
                 and not d.unresolved_issues for d in deliverables[-1:])
-            if failed:
-                status = m.CriterionStatus(criterion_id=criterion.id, status="failed", evidence_ids=failed,
-                                           notes="当前候选快照存在失败记录")
+            if failures:
+                # A negative QA batch blocks acceptance but may include checks that
+                # never ran. Only an individual finding establishes failure here.
+                direct = any(e.role_id != "qa" or len(set(e.criteria_ids)) == 1 for e in failures.values())
+                outcome = "failed" if direct or status.status == "failed" else "unverified"
+                note = status.notes if status.status == outcome else ""
+                status = m.CriterionStatus(criterion_id=criterion.id, status=outcome, evidence_ids=list(failures),
+                    notes=note or ("当前候选快照存在失败记录" if outcome == "failed" else "QA 总体验证未通过，缺少本项独立结论"))
             elif status.status == "verified":
                 if valid or self_checked:
                     status.evidence_ids = valid
@@ -676,6 +1035,21 @@ class PMOrchestrator:
         pending = {r.work_order_id for r in view.pending_approvals}
         incomplete = [o for o in orders if o.status not in (m.WorkOrderStatus.AWAITING_REVIEW, m.WorkOrderStatus.ACCEPTED)]
         unresolved = {d.order_id: d.unresolved_issues for d in deliverables}
+        handoff_audit = {}
+        if handoff:
+            request, bundle = handoff
+            source = request.delivery.order_id
+            latest = next((d for d in reversed(deliverables) if d.order_id == source), None)
+            resolved = not mandatory and request.resolved(latest, reinspection, evidence, report, bundle)
+            if resolved:
+                # Preserve the delivery. Only this report may cite both signed rechecks.
+                unresolved[source] = []
+            elif report.verdict == m.AuditVerdict.ACCEPTED:
+                report.verdict = m.AuditVerdict.BLOCKED
+                report.blocking_reasons.append("开发交付遗留的验证缺口尚未由原 QA 和 PM 逐项确认")
+            handoff_audit["verification_handoff"] = dict(
+                order_id=source, digest=request.digest, resolved=resolved,
+                checks={actor: [x.model_dump() for x in checks] for actor, checks in request.checks.items()})
         unsafe_to_accept = any(o.order_id not in pending for o in incomplete) or any(unresolved.values())
         if unsafe_to_accept and report.verdict == m.AuditVerdict.ACCEPTED:
             report.verdict = m.AuditVerdict.BLOCKED
@@ -689,17 +1063,37 @@ class PMOrchestrator:
         self._message(pid, 'review_summary', f'终审 {report.verdict.value}：{report.summary}',
                       verdict=report.verdict, code_accepted=report.code_accepted)
         self._event(pid, "project.reviewed", snapshot=snapshot, verdict=report.verdict,
+                    **handoff_audit,
+                    **({"reassessed_qa_batches": sorted(reassessed)} if reassessed else {}),
                     code_accepted=report.code_accepted, deployed_to_production=report.deployed_to_production,
-                    unverified=mandatory)
+                    failed=[cid for cid in mandatory if statuses[cid].status == "failed"],
+                    unverified=[cid for cid in mandatory if statuses[cid].status == "unverified"])
         return report
 
-    def _advance(self, brief: m.RequirementBrief, spec: m.UnifiedSpec) -> None:
+    def _advance(self, brief: m.RequirementBrief, spec: m.UnifiedSpec, *,
+                 qa_recheck: m.WorkOrder | None = None, handoff: VerificationHandoff | None = None,
+                 bundle: ReviewEvidence | None = None, prior_qa_evidence_ids: list[str] | None = None) -> None:
         pid = spec.project_id
         while True:
             checkpoint()
             self.store.update_project_status(pid, status="execution")
-            orders = self._dispatch_ready(spec)
-            report = self._review(brief, spec, orders)
+            reinspection = None
+            verification = None
+            if qa_recheck:
+                expected = self.get_status(pid).current_snapshot
+                # Concurrent read-only discussion may append events after the authorized recheck.
+                if bundle is not None:
+                    reinspection = (qa_recheck, set(prior_qa_evidence_ids or ()),
+                                    {e.evidence_id for e in self.store.list_evidence(pid)})
+                    if handoff:
+                        verification = (handoff, bundle)
+                self._execute(spec, qa_recheck, recheck_only=True)
+                if self.workspace.compute_snapshot() != expected:
+                    raise WorkspaceChangedError("只读补验时工作区已变化，结果不可用于验收")
+                orders = self._active_orders(pid)
+            else:
+                orders = self._dispatch_ready(spec)
+            report = self._review(brief, spec, orders, reinspection=reinspection, handoff=verification)
             if report is None:
                 return
             if self.get_status(pid).pending_approvals:
@@ -712,38 +1106,101 @@ class PMOrchestrator:
                 self.store.update_project_status(pid, status="completed", code_accepted=True)
                 self._event(pid, "project.completed", version=spec.version)
                 return
-            by_id = {o.order_id: o for o in orders}
-            rework: dict[str, list[str]] = {}
-            for instruction in report.rework_instructions:
-                order = by_id.get(instruction.order_id)
-                if (order and order.instance_id == instruction.instance_id
-                        and order.status == m.WorkOrderStatus.AWAITING_REVIEW):
-                    rework.setdefault(order.order_id, []).extend([instruction.reason, *instruction.required_changes])
-            if report.verdict != m.AuditVerdict.CHANGES_REQUESTED or not rework:
+            if qa_recheck:
                 break
-            for order_id, changes in rework.items():
-                order = by_id[order_id]
-                if order.rework_count >= order.max_reworks:
-                    self._block(order, "达到返工上限：" + " / ".join(changes))
-                    continue
-                order.rework_count += 1
-                order.rework_feedback.extend(changes)
-                order.status = m.WorkOrderStatus.REWORK
-                self.store.save_work_order(order)
-                self._event(pid, "work.rework", order.instance_id, order_id=order_id, changes=changes)
-                # Each downstream verifier must observe the result of the named repair.
-                for verifier in orders:
-                    if (_is_verifier(self.registry.get(verifier.role_id)) and order_id in verifier.dependencies
-                            and verifier.status == m.WorkOrderStatus.AWAITING_REVIEW):
-                        verifier.status = m.WorkOrderStatus.PENDING
-                        self.store.save_work_order(verifier)
-                for evidence in self.store.list_evidence(pid, only_fresh=True):
-                    if set(evidence.criteria_ids).intersection(order.criteria_ids):
-                        evidence.stale = True
-                        self.store.save_evidence(evidence)
-            if all(by_id[key].status == m.WorkOrderStatus.BLOCKED for key in rework):
+            plan = plan_rework(orders, report, self.store.list_events(pid), self.store.list_deliverables(pid),
+                               self.store.list_evidence(pid, only_fresh=True, snapshot_hash=report.snapshot_hash))
+            if not self._schedule_rework(pid, orders, plan):
                 break
         self.store.update_project_status(pid, status="blocked", code_accepted=False)
+
+    def _schedule_rework(self, pid: str, orders: list[m.WorkOrder], plan: ReworkPlan) -> bool:
+        by_id = {o.order_id: o for o in orders}
+        for oid, changes in plan.exhausted.items():
+            order = by_id[oid]
+            if not plan.repairs:
+                self._block(order, rework_limit_reason(changes, stalled=oid in plan.stalled))
+            else:
+                self._event(pid, "work.rework_limit", order.instance_id, order_id=oid, changes=changes,
+                            limit=order.max_reworks, stalled=oid in plan.stalled)
+        if not plan.repairs:
+            return False
+        events, brief = self.store.list_events(pid), self.store.get_brief(pid)
+        spec = self.store.get_latest_spec(pid)
+        for oid in plan.repairs:
+            order = by_id[oid]
+            restore_rechecked_order(order, events, brief, self.registry.get(order.role_id), self.policy)
+        # Consumers must see the revised shared definitions. Avoid reversing
+        # the edge for service contracts that the architect also reviews.
+        providers = {by_id[key].instance_id: key for key in plan.repairs if by_id[key].role_id == "architect"}
+        repairs = []
+        affected = set()
+        for oid, changes in plan.repairs.items():
+            order = by_id[oid]
+            if order.rework_count >= order.max_reworks:
+                self._block(order, rework_limit_reason(changes))
+                continue
+            if providers and spec and order.role_id == "implementer":
+                required = [providers[c.provider_instance_id] for c in spec.contracts
+                            if c.provider_instance_id in providers and order.instance_id in c.consumer_instance_ids]
+                order.dependencies = safe_dependencies(order, required, by_id)
+            if order.status == m.WorkOrderStatus.BLOCKED and order.phase == m.Phase.EXECUTION:
+                # A new edit may be assigned, but never repeat a denied operation.
+                order.allowed_tools = [t for t in order.allowed_tools if t not in {"run_command", "deploy_release"}]
+                order.rework_feedback.append("仅按本次返工清单修复。验证由独立 QA 负责，不重放上次的操作。")
+            order.rework_count += 1
+            order.rework_feedback.extend(changes)
+            related = [f"{by_id[key].instance_id}：" + "；".join(notes)[:800]
+                       for key, notes in plan.repairs.items() if key != oid
+                       and set(order.contract_ids).intersection(by_id[key].contract_ids)]
+            if related:
+                order.rework_feedback.append("相关工单的修订要求（供接口对齐，不扩大本工单范围）：\n" +
+                                             "\n".join(related)[:4000])
+            if order.role_id == "docs":
+                producers = [key for key in plan.repairs if by_id[key].role_id != "docs"
+                             and by_id[key].phase == m.Phase.EXECUTION]
+                order.dependencies = safe_dependencies(order, producers, by_id)
+            held = plan.held_docs.get(oid)
+            if held:
+                order.rework_feedback.append("本轮只修正现有文档中可独立验证的说明和测试条件，"
+                                             "不得修改配置模板、访问外部或声明已核验。以下依赖仍待解决："
+                                             + held.discovered_dependency)
+            order.status, order.blocked_reason = m.WorkOrderStatus.REWORK, ""
+            self.store.save_work_order(order)
+            self._event(pid, "work.rework", order.instance_id, order_id=oid, changes=changes,
+                        progress=plan.progress.get(oid),
+                        **({"held_dependency": held.model_dump()} if held else {}))
+            affected.update(order.criteria_ids)
+            repairs.append(oid)
+        if not repairs:
+            return False
+        for order in orders:
+            if order.order_id in plan.reverify:
+                order.status, order.blocked_reason = m.WorkOrderStatus.PENDING, ""
+                self.store.save_work_order(order)
+                self._event(pid, "work.reverify", order.instance_id, order_id=order.order_id,
+                            dependencies=order.dependencies)
+            elif order.order_id in plan.rechecks:
+                original = order.model_dump(include={"dependencies", "write_scope", "allowed_tools"})
+                order.status, order.blocked_reason = m.WorkOrderStatus.PENDING, ""
+                order.allowed_tools = [t for t in order.allowed_tools if t in READ_ONLY_TOOLS]
+                order.write_scope = []
+                order.rework_feedback.append("仅复核当前候选中已完成的改动，更新交付记录。"
+                                             "勿重写文件或请求执行命令，需实测的事项交独立 QA。")
+                order.dependencies = safe_dependencies(order, repairs, by_id)
+                self.store.save_work_order(order)
+                self._event(pid, "work.recheck", order.instance_id, order_id=order.order_id, **original)
+            elif (order.status == m.WorkOrderStatus.AWAITING_REVIEW
+                    and _is_verifier(self.registry.get(order.role_id))
+                    and set(repairs).intersection(order.dependencies)):
+                order.status = m.WorkOrderStatus.PENDING
+                self.store.save_work_order(order)
+        self._expire_evidence(pid, affected)
+        held = "、".join(by_id[key].instance_id for key in plan.exhausted)
+        self._message(pid, "status", f"终审已派发 {len(repairs)} 张返工单，"
+                      f"{len(plan.rechecks)} 张工单将只读复核。修复后由独立成员重新验证。"
+                      + (f"{held} 已暂停自动返工，相关问题仍待解决。" if held else ""))
+        return True
 
     def _context(self, pid: str) -> tuple[m.RequirementBrief, m.UnifiedSpec]:
         brief, spec = self.store.get_brief(pid), self.store.get_latest_spec(pid)
@@ -835,10 +1292,7 @@ class PMOrchestrator:
         members.update({m.instance_id: m for m in plan.affected_roles})
         brief = brief.model_copy(update={"selected_members": list(members.values())})
         self.store.save_brief(brief)
-        for evidence in self.store.list_evidence(pid, only_fresh=True):
-            if changed.intersection(evidence.criteria_ids):
-                evidence.stale = True
-                self.store.save_evidence(evidence)
+        self._expire_evidence(pid, changed)
         if plan.needs_spec_revision:
             spec = self._negotiate(brief, plan.affected_roles, prior=spec,
                                    feedback=f"{feedback}\n{plan.spec_revision_reason}")
@@ -852,10 +1306,7 @@ class PMOrchestrator:
         criteria.extend(c.id for c in spec.acceptance_criteria if c.id not in criteria and c.id in changed)
         regressions = set(criteria) | {c.id for c in spec.acceptance_criteria if c.mandatory}
         # Even a same-content iteration must collect new evidence for the requested regressions.
-        for evidence in self.store.list_evidence(pid, only_fresh=True):
-            if regressions.intersection(evidence.criteria_ids):
-                evidence.stale = True
-                self.store.save_evidence(evidence)
+        self._expire_evidence(pid, regressions)
         if not self._run_baseline(spec):
             return self.get_status(pid)
         self._create_orders(brief, spec, list(scheduled.values()), feedback=f"{feedback}\n{plan.summary}", criteria=criteria)
@@ -865,7 +1316,7 @@ class PMOrchestrator:
 
 def create_orchestrator(workspace_dir: Path | str, *, llm: LLMClientProtocol | None = None,
                         extra_roles_dirs: list[Path] | None = None, env_file: Path | str | None = None,
-                        db_path: Path | str | None = None,
+                        db_path: Path | str | None = None, store: StateStoreProtocol | None = None,
                         harness_config: m.ProjectHarnessConfig | None = None,
                         config_root: Path | str | None = None,
                         release_executor: Callable[..., m.CommandExecutionRecord] | None = None) -> PMOrchestrator:
@@ -876,15 +1327,18 @@ def create_orchestrator(workspace_dir: Path | str, *, llm: LLMClientProtocol | N
     from pm_orchestrator.state import StateStore
     from pm_orchestrator.workspace import WorkspaceManager
 
+    if store is not None and db_path is not None:
+        raise ValueError("指定已有状态库时不能同时指定数据库路径")
     root = Path(workspace_dir).resolve()
     registry = RoleRegistry.load_default([root / ".pm-agent" / "roles", *(extra_roles_dirs or [])])
     if llm is None and harness_config is None:
-        llm = OpenAICompatibleClient(CustomAPIConfigStore(config_root or root, env_file or root / ".env").resolve())
+        llm = OpenAICompatibleClient(CustomAPIConfigStore(config_root or root, env_file).resolve(root))
     workspace, policy = WorkspaceManager(root), PolicyEngine()
-    store = StateStore(db_path or root / ".pm-agent" / "state.db")
+    if store is None:
+        store = StateStore(db_path or root / ".pm-agent" / "state.db")
     if harness_config is not None:
         runner = RoutingAgentRunner(policy, workspace, harness_config, llm=llm, config_root=config_root,
-            settings_file=env_file or root / ".env", pm_role=registry.get("pm"), release_executor=release_executor,
+            settings_file=env_file, pm_role=registry.get("pm"), release_executor=release_executor,
             event_sink=store.append_event)
     else:
         runner = AgentRunner(llm, policy, workspace, pm_role=registry.get("pm"), release_executor=release_executor)

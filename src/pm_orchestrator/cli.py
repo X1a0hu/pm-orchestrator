@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
@@ -175,6 +176,54 @@ def _demo(scenario: str) -> int:
     return 0
 
 
+def _existing_project(args, root: Path):
+    from pm_orchestrator.policy import PolicyEngine
+    from pm_orchestrator.project_session import WorkspacePaths, approval_scope, requires_plan
+    from pm_orchestrator.state import StateStore
+    from pm_orchestrator.workspace import WorkspaceManager
+
+    pid = args.project_id
+    path = root / ".pm-agent" / "state.db"
+    if not path.is_file() or path.resolve() != path:
+        raise OrchestratorError(f"工作区缺少有效的项目数据库 {path}")
+    with StateStore(path) as store, ExitStack() as resources:
+        if args.command == "status":
+            return store.get_project_view(pid)
+        if args.command == "spec":
+            spec = store.get_latest_spec(pid)
+            if spec is None:
+                raise OrchestratorError(f"项目 {pid} 尚无方案")
+            return spec
+
+        meta = store.get_project_meta(pid)
+        if meta["session_state"] != "active":
+            raise OrchestratorError("会话已关闭，请先恢复会话")
+        target = WorkspacePaths().project(root, pid, meta)
+        flow = store.workflow(pid)
+        if args.command == "iterate" and requires_plan(meta, flow):
+            raise OrchestratorError(f"请在 Web 工作台切换到 {root}，打开会话 {pid}，选择“规划下一版”并确认计划")
+        scope = approval_scope(meta, flow) if args.command == "approve" else None
+        if meta["mode"] == "demo":
+            workspace, policy = WorkspaceManager(target), PolicyEngine()
+            registry = RoleRegistry.load_default([target.parents[2] / ".pm-agent" / "roles"])
+            runner = DemoRunner(meta["demo_scenario"], workspace, policy)
+            pm = PMOrchestrator(registry, store, policy, workspace, runner)
+        else:
+            config = meta["harness_config"]
+            if args.command == "iterate" and args.backend:
+                config = m.ProjectHarnessConfig(default_backend=args.backend)
+                store.set_project_meta(pid, harness_config=config)
+            pm = create_orchestrator(target, store=store, config_root=root,
+                                     env_file=args.env_file, harness_config=config)
+            resources.callback(pm.runner.close)
+        with pm.workspace.lock:
+            if args.command == "approve":
+                pm.workspace.authorized_scope = scope
+                return pm.approve_and_resume(pid, args.approval_id, approved=not args.reject,
+                                             approver=args.approver, reason=args.reason)
+            return pm.iterate(pid, args.feedback)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pm-orchestrator", description="项目经理 Agent · 五步研发协作")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -226,42 +275,20 @@ def main(argv: list[str] | None = None) -> int:
 
             app = create_app(root, env_file=args.env_file, static_dir=args.static_dir,
                              auth_token=args.auth_token, auth_token_file=args.auth_token_file, auto_token=args.auto_token)
-            uvicorn.run(app, host=args.host, port=args.port)
+            # Bound open SSE connections so lifespan shutdown can drain the project workers.
+            uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=5)
             return 0
         if args.command == "roles":
             for role in RoleRegistry.load_default([root / ".pm-agent" / "roles"]).list_roles():
                 print(f"{role.id}\t{role.name}\t{', '.join(role.capabilities)}")
             return 0
-        if args.command in {"status", "spec"}:
-            from pm_orchestrator.state import StateStore
-            path = root / ".pm-agent" / "state.db"
-            if not path.is_file():
-                raise OrchestratorError(f"工作区没有项目记录 {path}")
-            with StateStore(path) as store:
-                result = store.get_project_view(args.project_id) if args.command == "status" else store.get_latest_spec(args.project_id)
-                if result is None:
-                    raise OrchestratorError(f"项目 {args.project_id} 尚无方案")
-        else:
-            config = None
-            if args.command != "start":
-                from pm_orchestrator.state import StateStore
-                with StateStore(root / ".pm-agent" / "state.db") as store:
-                    config = store.get_project_meta(args.project_id)["harness_config"]
-            if getattr(args, "backend", None):
-                config = m.ProjectHarnessConfig(default_backend=args.backend)
+        if args.command == "start":
+            config = m.ProjectHarnessConfig(default_backend=args.backend) if args.backend else None
             pm = create_orchestrator(root, env_file=args.env_file, harness_config=config)
-            try:
-                if args.command == "start":
-                    result = pm.start_project(args.request, project_id=args.project_id, change_intent=args.intent)
-                elif args.command == "approve":
-                    result = pm.approve_and_resume(args.project_id, args.approval_id, approved=not args.reject,
-                                                   approver=args.approver, reason=args.reason)
-                else:
-                    if args.backend:
-                        pm.store.set_project_meta(args.project_id, harness_config=config)
-                    result = pm.iterate(args.project_id, args.feedback)
-            finally:
-                pm.store.close()  # Factory-owned SQLite connection.
+            with pm.store:
+                result = pm.start_project(args.request, project_id=args.project_id, change_intent=args.intent)
+        else:
+            result = _existing_project(args, root)
         print(result.model_dump_json(indent=2))
     except (OrchestratorError, OSError, ValueError) as exc:
         parser.exit(1, f"{parser.prog}: {exc}\n")

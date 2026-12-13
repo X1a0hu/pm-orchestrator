@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -53,6 +53,7 @@ CREATE TABLE IF NOT EXISTS work_orders (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
     order_id TEXT AS (json_extract(data, '$.order_id')) UNIQUE
 );
+CREATE INDEX IF NOT EXISTS work_orders_by_project ON work_orders(project_id);
 CREATE TABLE IF NOT EXISTS deliverables (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
     order_id TEXT AS (json_extract(data, '$.order_id')), result_snapshot TEXT AS (json_extract(data, '$.result_snapshot')),
@@ -103,13 +104,29 @@ CREATE TABLE IF NOT EXISTS agent_memory (
 """
 
 
-def project_step(view: ProjectSnapshotView, specs: list[UnifiedSpec]) -> int:
-    if view.status == 'blocked':
-        if not any(spec.status == SpecStatus.LOCKED for spec in specs):
+# List and SSE readers only need two flags for blocked projects. Keep the
+# same step calculation as the detail view without decoding specs or reports.
+_STEP_FLAGS = """
+    CASE WHEN p.status='blocked' THEN EXISTS (
+        SELECT 1 FROM specs WHERE project_id=p.project_id AND json_extract(data,'$.status')='locked'
+    ) END AS has_locked_spec,
+    CASE WHEN p.status='blocked' THEN EXISTS (
+        SELECT 1 FROM review_reports WHERE project_id=p.project_id
+    ) END AS has_review
+"""
+
+
+def _step(status: str, has_locked_spec: bool, has_review: bool) -> int:
+    if status == 'blocked':
+        if not has_locked_spec:
             return 3
-        return 5 if view.latest_review else 4
+        return 5 if has_review else 4
     return {'created': 1, 'clarifying': 2, 'planning': 3, 'waiting_user': 3, 'execution': 4,
-            'waiting_approval': 4, 'reconciling_operation': 4, 'completed': 5}.get(view.status, 1)
+            'waiting_approval': 4, 'reconciling_operation': 4, 'completed': 5}.get(status, 1)
+
+
+def project_step(view: ProjectSnapshotView, specs: list[UnifiedSpec]) -> int:
+    return _step(view.status, any(s.status == SpecStatus.LOCKED for s in specs), bool(view.latest_review))
 
 
 def awaiting_input(view: ProjectSnapshotView, brief: RequirementBrief | None, spec: UnifiedSpec | None) -> dict | None:
@@ -282,14 +299,15 @@ class StateStore:
         with self._transaction(read_only=True):
             return self._view(project_id)
 
-    def _view(self, project_id: str) -> ProjectSnapshotView:
+    def _view(self, project_id: str, approvals: list[ApprovalRequest] | None = None) -> ProjectSnapshotView:
         rows = self._rows('SELECT * FROM projects WHERE project_id=?', project_id)
         if not rows:
             raise ProjectNotFoundError(f'Unknown project: {project_id}')
         version = self._rows('SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=?', project_id)[0][0]
+        if approvals is None:
+            approvals = self.list_approval_requests(project_id)
         return ProjectSnapshotView(**dict(rows[0]), current_spec_version=version, work_orders=self.list_work_orders(project_id),
-                                   pending_approvals=[r for r in self.list_approval_requests(project_id)
-                                                      if r.status == ApprovalStatus.PENDING],
+                                   pending_approvals=[r for r in approvals if r.status == ApprovalStatus.PENDING],
                                    latest_review=self.get_latest_review(project_id))
 
     def change_session(self, project_id: str, action: SessionAction, *, created_at: str, title: str = '') -> None:
@@ -335,31 +353,58 @@ class StateStore:
         self._save('agent_memory', pid, memory)
 
     def list_projects(self, *, include_inactive: bool = False) -> list[ProjectSummary]:
-        with self._transaction(read_only=True):
-            summaries = []
-            for meta in self._rows('SELECT m.* FROM project_meta m JOIN projects p USING(project_id) '
-                                   "WHERE ? OR m.session_state='active' ORDER BY m.updated_at DESC,p.rowid DESC",
-                                   include_inactive):
-                pid = meta['project_id']
-                view, brief = self._view(pid), self.get_brief(pid)
-                roles = [a.role_id for a in brief.selected_members] if brief else []
-                roles.extend(o.role_id for o in view.work_orders)
-                workflow = self.workflow(pid)
-                if workflow.mode != 'execute' and view.status in {'chat', 'plan'}:
-                    roles = workflow.consultants
-                meta = self._meta(meta)
-                meta['workspace_path'] = meta.get('workspace_path') or ''
-                summaries.append(ProjectSummary(**meta, **view.model_dump(exclude={
-                    'project_id', 'work_orders', 'pending_approvals', 'latest_review'}),
-                    pending_approval_count=len(view.pending_approvals), active_roles=list(dict.fromkeys(roles)),
-                    work_order_counts=dict(Counter(o.status for o in view.work_orders)),
-                    current_step=project_step(view, self.list_specs(pid))))
-            return summaries
+        # Fetch the sidebar in one snapshot. Keep work orders separate so a
+        # project with many orders doesn't repeat its metadata in every row.
+        with self._transaction(read_only=True) as db:
+            rows = db.execute(f"""
+                SELECT m.*, p.user_request, p.status, p.current_snapshot, p.code_accepted, p.deployed_to_production,
+                    (SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=p.project_id) AS current_spec_version,
+                    (SELECT COUNT(*) FROM approval_requests WHERE project_id=p.project_id
+                        AND COALESCE(json_extract(data,'$.status'),'pending')='pending') AS pending_approval_count,
+                    json_extract(b.data,'$.selected_members') AS members,
+                    json_extract(w.data,'$.mode') AS workflow_mode, json_extract(w.data,'$.consultants') AS consultants,
+                    {_STEP_FLAGS}
+                FROM projects p JOIN project_meta m USING(project_id)
+                LEFT JOIN briefs b USING(project_id) LEFT JOIN workflows w USING(project_id)
+                WHERE ? OR m.session_state='active' ORDER BY m.updated_at DESC,p.rowid DESC
+            """, (include_inactive,)).fetchall()
+            orders = db.execute("""
+                SELECT o.project_id, json_extract(o.data,'$.role_id'), COALESCE(json_extract(o.data,'$.status'),'pending')
+                FROM work_orders o JOIN project_meta m USING(project_id)
+                WHERE ? OR m.session_state='active' ORDER BY o.rowid
+            """, (include_inactive,)).fetchall()
+
+        counts, order_roles = defaultdict(Counter), defaultdict(list)
+        for pid, role, status in orders:
+            counts[pid][status] += 1
+            order_roles[pid].append(role)
+        summaries = []
+        for row in rows:
+            data = self._meta(row)
+            pid = data['project_id']
+            data['workspace_path'] = data['workspace_path'] or ''
+            data['current_step'] = _step(data['status'], data.pop('has_locked_spec'), data.pop('has_review'))
+            members, consultants = data.pop('members'), data.pop('consultants')
+            if data.pop('workflow_mode') != 'execute' and data['status'] in {'chat', 'plan'}:
+                roles = json.loads(consultants or '[]')
+            else:
+                roles = [member['role_id'] for member in json.loads(members or '[]')]
+                roles.extend(order_roles[pid])
+            summaries.append(ProjectSummary(**data, active_roles=list(dict.fromkeys(roles)), work_order_counts=counts[pid]))
+        return summaries
 
     def get_project_detail(self, project_id: str, *, running: bool = False) -> ProjectDetailResponse:
         with self._transaction(read_only=True):
-            view = self._view(project_id)
+            approvals = self.list_approval_requests(project_id)
+            view = self._view(project_id, approvals)
+            events = self.list_events(project_id)
+            _, orders = view.current_batch(events)
             brief, specs = self.get_brief(project_id), self.list_specs(project_id)
+            reviews = {str(s.version): [] for s in specs}
+            for review in self._list(SpecReview, '''SELECT data FROM spec_reviews WHERE project_id=?
+                                    ORDER BY spec_version,round_number,rowid''', project_id):
+                if str(review.spec_version) in reviews:
+                    reviews[str(review.spec_version)].append(review)
             meta = self.get_project_meta(project_id)
             workflow = self.workflow(project_id)
             if meta['mode'] == 'demo' or view.status in {'waiting_approval', 'reconciling_operation'}:
@@ -371,10 +416,11 @@ class StateStore:
                 workspace_path=meta.get('workspace_path') or '',
                 brief=brief, specs=specs, proposals=self.list_proposals(project_id),
                 baseline_runs=self.list_baseline_runs(project_id),
-                spec_reviews={str(s.version): self.list_spec_reviews(project_id, s.version) for s in specs},
+                spec_reviews=reviews,
                 deliverables=self.list_deliverables(project_id), evidence=self.list_evidence(project_id),
-                approval_requests=self.list_approval_requests(project_id), approval_decisions=self.list_approval_decisions(project_id),
-                external_operations=self.list_external_operations(project_id), events=self.list_events(project_id),
+                approval_requests=approvals, approval_decisions=self.list_approval_decisions(project_id),
+                external_operations=self.list_external_operations(project_id), events=events,
+                current_order_ids=[o.order_id for o in orders],
                 messages=self.list_messages(project_id), running=running, current_step=project_step(view, specs),
                 awaiting_input=awaiting_input(view, brief, specs[-1] if specs else None))
 
@@ -551,10 +597,12 @@ class StateStore:
 
     def read_event_batch(self, project_id: str, after_seq: int) -> tuple[list[ProjectEvent], str, int]:
         # An idle/completed frame must never overtake its final persisted events.
-        with self._transaction(read_only=True):
-            view = self._view(project_id)
-            specs = self.list_specs(project_id) if view.status == 'blocked' else []
-            return self.list_events_after(project_id, after_seq), view.status, project_step(view, specs)
+        with self._transaction(read_only=True) as db:
+            row = db.execute(f'SELECT p.status, {_STEP_FLAGS} FROM projects p WHERE project_id=?',
+                             (project_id,)).fetchone()
+            if not row:
+                raise ProjectNotFoundError(f'Unknown project: {project_id}')
+            return self.list_events_after(project_id, after_seq), row['status'], _step(*row)
 
     def save_message(self, message: ConversationMessage) -> ConversationMessage:
         with self._transaction() as db:

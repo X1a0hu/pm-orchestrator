@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import selectors
 import signal
@@ -21,6 +22,58 @@ class TransportUnavailable(Exception):
     """The primary transport failed before a task was submitted."""
 
 
+class HarnessRateLimit(OrchestratorError):
+    def __init__(self):
+        super().__init__("上游请求受限（429），未自动重发")
+
+
+def is_rate_limit(error):
+    # Inspect only transport errors, never command output or model text.
+    return bool(error and re.search(r"\b429\b|rate[_ -]?limit|too many requests|usageLimitExceeded",
+                                    str(error), re.IGNORECASE))
+
+
+class HarnessInterrupted(OrchestratorError):
+    """A local channel closed after submission. Retrying needs a fresh checkpoint check."""
+
+    kind = "channel_closed"
+    submitted = True
+
+    def __init__(self, backend):
+        self.backend = backend
+        super().__init__(f"{backend} 主通道中断，任务已发送，未自动重试")
+
+
+class HarnessTimeout(OrchestratorError):
+    def __init__(self, backend, kind, submitted):
+        self.backend, self.kind, self.submitted = backend, kind, submitted
+        label = "空闲超时" if kind == "idle" else "总时限超时"
+        state = "任务已发送，未自动重试" if submitted else "任务未发送"
+        super().__init__(f"{backend} {kind} timeout（{label}），{state}")
+
+
+class TurnDeadline:
+    """One monotonic budget shared by setup, the native turn and any pre-submit fallback."""
+
+    def __init__(self, backend, idle_seconds, total_seconds):
+        self.backend = backend
+        self.idle_seconds, self.total_seconds = idle_seconds, total_seconds
+        self.started = self.last_activity = time.monotonic()
+        self.submitted = False
+
+    def remaining(self):
+        idle = self.last_activity + self.idle_seconds
+        total = self.started + self.total_seconds
+        left = min(idle, total) - time.monotonic()
+        if left <= 0:
+            raise HarnessTimeout(self.backend, "idle" if idle < total else "total", self.submitted)
+        return left
+
+    def progress(self):
+        self.remaining()
+        self.last_activity = time.monotonic()
+
+
 class _RPC:
     def __init__(self, process, deadline, limit):
         self.process = process
@@ -35,10 +88,12 @@ class _RPC:
         os.set_blocking(process.stdin.fileno(), False)
 
     def _pump(self, pending=None):
-        left = self.deadline - time.monotonic()
         checkpoint()
-        if left <= 0:
-            raise TimeoutError
+        left = self.deadline.remaining()
+        if not self.deadline.submitted:
+            left = min(left, self.deadline.started + 15 - time.monotonic())
+            if left <= 0:
+                raise TransportUnavailable("RPC handshake timeout")
         ready = self.io.select(min(left, .25))
         for key, _ in ready:
             if key.fileobj is self.process.stdin:
@@ -66,6 +121,7 @@ class _RPC:
     def receive(self):
         while (end := self.buffer.find(b"\n")) < 0:
             self._pump()
+        self.deadline.remaining()
         line = self.buffer[:end]
         del self.buffer[:end + 1]
         frame = json.loads(line)
@@ -84,6 +140,8 @@ class _RPC:
             if msg.get("id") != self.serial:
                 continue
             if "error" in msg:
+                if is_rate_limit(msg["error"]):
+                    raise HarnessRateLimit()
                 code = msg["error"].get("code")
                 if code == -32601:
                     raise TransportUnavailable(method)
@@ -126,7 +184,7 @@ def _start_codex(rpc, root, writable, model):
     return thread_id
 
 
-def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
+def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier):
     thread_id = rpc.session = rpc.session or _start_codex(rpc, root, writable, model)
     final = None
     completed = None
@@ -135,8 +193,17 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
         nonlocal final, completed
         if params.get("threadId") != thread_id:
             return
-        if method == "turn/completed":
+        if method == "error" and is_rate_limit(params.get("error")):
+            if params.get("willRetry"):
+                activity("turn.rate_limited")
+            else:
+                raise HarnessRateLimit()
+        elif method == "turn/completed":
             completed = params["turn"]
+        elif method in ("item/agentMessage/delta", "item/reasoning/summaryTextDelta", "item/reasoning/textDelta",
+                        "item/commandExecution/outputDelta", "item/fileChange/outputDelta", "item/plan/delta"):
+            if isinstance(params.get("delta"), str) and params["delta"]:
+                activity("turn.progress")
         elif method in ("item/started", "item/completed"):
             item = params["item"]
             kind = item.get("type")
@@ -144,19 +211,28 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity):
                 final = item.get("text")
             elif kind in ("commandExecution", "fileChange"):
                 activity(method.replace("/", "."), "command_execution" if kind == "commandExecution" else "file_change")
+            elif kind in ("reasoning", "mcpToolCall", "webSearch", "plan"):
+                activity("turn.progress")
 
+    params = {"threadId": thread_id, "outputSchema": schema,
+              "input": [{"type": "text", "text": prompt, "text_elements": []},
+                        *[dict(type="image", url=f"data:{a.mime};base64,{a.data}") for a in rpc.images]]}
+    if effort:
+        params["effort"] = effort
+    if service_tier:
+        params["serviceTierForTurn"] = service_tier
     begin("app_server")
-    turn = rpc.call("turn/start", {"threadId": thread_id, "outputSchema": schema,
-                    "input": [{"type": "text", "text": prompt, "text_elements": []},
-                              *[dict(type="image", url=f"data:{a.mime};base64,{a.data}") for a in rpc.images]]}, event)["turn"]
+    turn = rpc.call("turn/start", params, event)["turn"]
     while completed is None:
         rpc.dispatch(rpc.receive(), event)
+    if is_rate_limit(completed.get("error")):
+        raise HarnessRateLimit()
     if completed["id"] != turn["id"] or completed["status"] != "completed" or not final:
         raise OrchestratorError("Codex App Server 未成功完成本次任务")
     return final
 
 
-def _start_acp(rpc, root, writable, model):
+def _start_acp(rpc, root, writable, model, effort):
     init = rpc.call("initialize", dict(protocolVersion=1, clientCapabilities={}, clientInfo=_CLIENT))
     if init["protocolVersion"] != 1:
         raise TransportUnavailable("ACP version")
@@ -171,11 +247,18 @@ def _start_acp(rpc, root, writable, model):
         rpc.call("session/set_mode", dict(sessionId=sid, modeId=mode))
     if model:
         rpc.call("session/set_model", dict(sessionId=sid, modelId=model))
+    if effort:
+        option = next((o for o in session.get("configOptions") or []
+                       if o.get("category") == "thought_level" or o.get("id") in
+                       {"effort", "reasoning_effort", "thought_level"}), None)
+        if not option or effort not in {o.get("value") for o in option.get("options", [])}:
+            raise TransportUnavailable("ACP effort")
+        rpc.call("session/set_config_option", dict(sessionId=sid, configId=option["id"], value=effort))
     return sid
 
 
-def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
-    sid = rpc.session = rpc.session or _start_acp(rpc, root, writable, model)
+def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier):
+    sid = rpc.session = rpc.session or _start_acp(rpc, root, writable, model, effort)
     chunks = []
 
     def event(method, params):
@@ -183,8 +266,12 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity):
             return
         update = params["update"]
         kind = update.get("sessionUpdate")
-        if kind == "agent_message_chunk" and update["content"]["type"] == "text":
-            chunks.append(update["content"]["text"])
+        if kind in ("agent_message_chunk", "agent_thought_chunk") and update["content"]["type"] == "text":
+            text = update["content"]["text"]
+            if isinstance(text, str) and text:
+                activity("turn.progress")
+                if kind == "agent_message_chunk":
+                    chunks.append(text)
         elif kind in ("tool_call", "tool_call_update"):
             tool = {"read": "read_file", "edit": "edit_file", "execute": "run_command"}.get(update.get("kind"), "")
             activity("item.completed" if update.get("status") == "completed" else "item.started", tool)
@@ -261,8 +348,10 @@ def _connection(args, env, root, deadline, limit, lease):
         cwd = Path(temp.name) if temp else root
         process = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, start_new_session=True)
-        rpc = _RPC(process, min(deadline, time.monotonic() + 15), limit)
+        rpc = _RPC(process, deadline, limit)
         rpc.temp, rpc.root, rpc.turns = temp, cwd, 0
+    else:
+        rpc.deadline = deadline
     rpc.remaining = limit
     rpc.turns += 1
     try:
@@ -279,29 +368,25 @@ def _connection(args, env, root, deadline, limit, lease):
 
 
 def run_primary(backend, binary, env, root, writable, model, prompt, schema, deadline, limit, activity,
-                *, lease=None, images=()):
+                *, lease=None, images=(), effort=None, service_tier=None):
     codex = backend == "codex"
     args = (["app-server", "--stdio", "-c", "agents.enabled=false"] if codex else
             ["acp", "--stdio", "--sandbox"])
     if lease and codex:
         args.extend(["-c", "features.shell_tool=false", "-c", "mcp_servers={}"])
-    submitted = False
-
     def begin(transport):
-        nonlocal submitted
         # Never replay a prompt after even a partial write to the agent.
-        submitted = True
-        rpc.deadline = deadline
+        deadline.submitted = True
         activity("turn.started", "", transport)
 
     try:
         with _connection([binary, *args], env, root, deadline, limit, lease) as rpc:
             rpc.images = images
             run = _codex if codex else _acp
-            output = run(rpc, rpc.root, writable, model, prompt, schema, begin, activity)
+            output = run(rpc, rpc.root, writable, model, prompt, schema, begin, activity, effort, service_tier)
             activity("turn.completed", "")
             return output
     except (TransportUnavailable, EOFError, OSError, ValueError, TypeError, KeyError) as exc:
-        if submitted:
-            raise OrchestratorError(f"{backend} 主通道中断或超时，任务已发送，未自动重试") from exc
+        if deadline.submitted:
+            raise HarnessInterrupted(backend) from exc
         raise TransportUnavailable(backend) from exc

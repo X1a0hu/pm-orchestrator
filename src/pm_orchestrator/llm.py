@@ -27,7 +27,8 @@ class OpenAIConfig(StrictModel):
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
     @classmethod
-    def from_env(cls, env_file: Path | str | None = None) -> OpenAIConfig:
+    def from_env(cls, env_file: Path | str | None = None, *,
+                 fallback_file: Path | None = None) -> OpenAIConfig:
         # A server can host multiple app instances with independent workspace credentials.
         values = dotenv.dotenv_values(env_file if env_file is not None else Path.cwd() / '.env')
 
@@ -35,6 +36,9 @@ class OpenAIConfig(StrictModel):
             return (os.environ.get(name, values.get(name)) or '').strip()
 
         api_key = setting('OPENAI_API_KEY')
+        if not api_key and fallback_file and fallback_file != env_file:
+            # Fall back as a unit. Never pair the startup key with a target's URL.
+            return cls.from_env(fallback_file)
         if not api_key:
             raise OrchestratorError("请在环境变量或 .env 中设置 OPENAI_API_KEY。")
         settings: dict[str, Any] = {}
@@ -110,7 +114,7 @@ class OpenAICompatibleClient:
 
     def complete_json(
         self, messages: list[dict[str, Any]], schema: type[TModel], *,
-        model: str | None = None, temperature: float = 0.2,
+        model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
     ) -> TModel:
         instruction = "仅输出一个符合以下 JSON Schema 的 JSON 值：\n" + json.dumps(
             schema.model_json_schema(), ensure_ascii=False
@@ -121,7 +125,8 @@ class OpenAICompatibleClient:
         else:
             history.insert(0, {"role": "system", "content": instruction})
         options: dict[str, Any] = {
-            "model": model or self.config.model, "temperature": temperature,
+            "model": model or self.config.model,
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {"temperature": temperature}),
             "response_format": {"type": "json_object"},
         }
         for attempt in range(2):
@@ -147,11 +152,12 @@ class OpenAICompatibleClient:
 
     def chat_with_tools(
         self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None, *,
-        model: str | None = None, temperature: float = 0.2,
+        model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
     ) -> LLMChatResponse:
         checkpoint()
         response = self.client.chat.completions.create(
-            messages=messages, model=model or self.config.model, temperature=temperature,
+            messages=messages, model=model or self.config.model,
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort else {"temperature": temperature}),
             **({"tools": tools} if tools else {}),
         )
         checkpoint()

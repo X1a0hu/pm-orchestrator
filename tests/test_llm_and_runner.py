@@ -78,6 +78,15 @@ def test_complete_json_advertises_schema_and_preserves_messages():
     assert messages[0]["content"] == "Answer."
 
 
+def test_effort_for_structured_and_tool_calls():
+    client, create = client_for(completion('{"value":42}'), completion("ok"))
+    client.complete_json([], Answer, reasoning_effort="high")
+    client.chat_with_tools([], reasoning_effort="high")
+    for call in create.call_args_list:
+        assert call.kwargs["reasoning_effort"] == "high"
+        assert "temperature" not in call.kwargs
+
+
 def bad_request(message):
     response = SimpleNamespace(status_code=400, headers={}, request=SimpleNamespace(headers={}), history=[], next_request=None)
     return openai.BadRequestError(message, response=response, body=None)

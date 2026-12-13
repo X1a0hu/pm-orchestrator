@@ -3,6 +3,7 @@ import type { ProjectDetailResponse, WorkOrder } from "../types/api";
 import { shortHash, statusLabel } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon, PlusIcon } from "./Icons";
+import { ReworkCard, type GrantRework } from "./ReworkCard";
 
 interface WorkOrdersViewProps {
   detail: ProjectDetailResponse | null;
@@ -11,6 +12,7 @@ interface WorkOrdersViewProps {
   onOpenMobileSidebar: () => void;
   onOpenNewDialog: () => void;
   onInspectBot: (instanceId: string) => void;
+  onGrant: GrantRework;
 }
 
 const FILTER_OPTIONS = [
@@ -39,6 +41,7 @@ export function WorkOrdersView({
   onOpenMobileSidebar,
   onOpenNewDialog,
   onInspectBot,
+  onGrant,
 }: WorkOrdersViewProps) {
   const orders = detail?.view.work_orders ?? [];
   const filtered =
@@ -128,6 +131,7 @@ export function WorkOrdersView({
             </div>
           </div>
 
+          {detail && <ReworkCard detail={detail} onGrant={onGrant} />}
           {!detail || filtered.length === 0 ? (
             <div className="panel-card panel-card-pad">
               <p className="page-desc">

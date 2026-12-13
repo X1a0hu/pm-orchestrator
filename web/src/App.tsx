@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createProject,
   changeSession,
@@ -11,17 +11,17 @@ import {
   getHarnesses,
   saveModels,
   updateCustomAPI,
-  getProject,
   getRoles,
   listProjects,
   submitAnswer,
   sendDialog,
   submitIterate,
-  subscribeProjectEvents,
 } from "./api/client";
+import { coalesceReads, projectSync } from "./api/projectSync";
 import { WorkspaceDialog } from "./components/WorkspaceDialog";
 import { TokenGate } from "./components/TokenGate";
 import { ChatStage } from "./components/ChatStage";
+import { CollaborationBoard } from "./components/CollaborationBoard";
 import { EvidenceView } from "./components/EvidenceView";
 import { NewProjectDialog } from "./components/NewProjectDialog";
 import { HarnessSettingsDialog } from "./components/HarnessSettingsDialog";
@@ -36,6 +36,7 @@ import type {
   HarnessesResponse,
   AuthStatusResponse,
   CreateProjectPayload,
+  ExtraRework,
   ProjectDetailResponse,
   ProjectSummary,
   RoleManifest,
@@ -180,29 +181,30 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
 
   const [switchOpen, setSwitchOpen] = useState(false);
   const generation = useRef(0);
-  const lastSeqRef = useRef(0);
-  const refreshTimerRef = useRef<number | null>(null);
+  const sync = useRef<ReturnType<typeof projectSync> | null>(null);
   const listVersion = useRef(0);
-
-  const reloadProjects = useCallback(async () => {
-    const version = ++listVersion.current;
+  const reloadProjects = useMemo(() => coalesceReads(async () => {
+    const version = listVersion.current;
     const list = await listProjects();
     if (version === listVersion.current) setProjects(list);
     return list;
-  }, []);
+  }), []);
 
-  const selectProject = useCallback((projectId: string | null) => {
+  const selectProject = useCallback((projectId: string | null, view: "chat" | "board" = "chat") => {
     if (projectId !== selectedProjectId) {
       // Ignore late responses from the previous session, including on return home.
       generation.current++;
-      lastSeqRef.current = 0;
+      sync.current?.close();
+      sync.current = null;
+      setStreamConnected(false);
+      setActionBusy(false);
       setDetail(null);
       setSelectedProjectId(projectId);
       setStatusFilter("all");
       setErrorMessage("");
     }
     setActiveBotId("pm");
-    setActiveView(projectId === null ? "home" : "chat");
+    setActiveView(projectId === null ? "home" : view);
     setMobileSidebarOpen(false);
   }, [selectedProjectId]);
 
@@ -212,7 +214,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     await changeSession(config.workspace, project, action, title);
     if (version === generation.current && selectedProjectId === project.project_id) {
       if (action === "rename") {
-        setDetail(prev => prev && { ...prev, title: title ?? "" });
+        void sync.current?.refresh();
       } else {
         selectProject(null);
       }
@@ -229,33 +231,13 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     const [cfg, roleList, projectList] = await Promise.all([
       getConfig(),
       getRoles(),
-      listProjects(),
+      reloadProjects(),
     ]);
     if (version !== generation.current) return [];
     setConfig(cfg);
     setRoles(roleList);
-    setProjects(projectList);
     return projectList;
-  }, []);
-
-  const loadProjectDetail = useCallback(async (projectId: string) => {
-    const version = generation.current;
-    try {
-      const res = await getProject(projectId);
-      if (version !== generation.current) return;
-      setDetail(res);
-      lastSeqRef.current = res.events.reduce(
-        (acc, item) => (item.seq > acc ? item.seq : acc),
-        0
-      );
-      setErrorMessage("");
-    } catch (err) {
-      if (version !== generation.current) return;
-      setErrorMessage(
-        err instanceof Error ? err.message : "加载项目详情失败"
-      );
-    }
-  }, []);
+  }, [reloadProjects]);
 
   const refreshAll = useCallback(async () => {
     const version = generation.current;
@@ -265,7 +247,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       setErrorMessage("");
       if (!selectedProjectId) return;
       if (list.some((p) => p.project_id === selectedProjectId && p.session_state === "active")) {
-        await loadProjectDetail(selectedProjectId);
+        await sync.current?.refresh();
       } else {
         selectProject(null);
       }
@@ -277,7 +259,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           : "无法连接到 PM Orchestrator 后端服务，请确认已启动 pm-orchestrator serve。"
       );
     }
-  }, [loadWorkspaceMeta, loadProjectDetail, selectedProjectId, selectProject]);
+  }, [loadWorkspaceMeta, selectedProjectId, selectProject]);
 
   useEffect(() => {
     let active = true;
@@ -300,65 +282,24 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   }, [loadWorkspaceMeta]);
 
   useEffect(() => {
-    if (!selectedProjectId) {
-      setDetail(null);
-      setStreamConnected(false);
-      return;
-    }
-    void loadProjectDetail(selectedProjectId);
-  }, [selectedProjectId, loadProjectDetail, config?.workspace]);
-
-  useEffect(() => {
     if (!selectedProjectId) return;
-
-    const version = generation.current;
-    const scheduleSync = () => {
-      if (refreshTimerRef.current !== null) return;
-      refreshTimerRef.current = window.setTimeout(() => {
-        refreshTimerRef.current = null;
-        void loadProjectDetail(selectedProjectId);
-        void reloadProjects().catch(() => undefined);
-      }, 150);
-    };
-
-    const unsubscribe = subscribeProjectEvents(
-      selectedProjectId,
-      lastSeqRef.current,
-      {
-        onOpen: () => setStreamConnected(true),
-        onClosed: () => {
-          if (generation.current !== version) return;
-          selectProject(null);
-          void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败"));
-        },
-        onEvent: (event) => {
-          if (event.seq > lastSeqRef.current) {
-            lastSeqRef.current = event.seq;
-          }
-          scheduleSync();
-        },
-        onState: () => scheduleSync(),
-        onError: () => setStreamConnected(false),
-      }
-    );
-
+    const session = projectSync(selectedProjectId, {
+      onDetail: setDetail,
+      onConnected: setStreamConnected,
+      onError: setErrorMessage,
+      onListChange: () => { void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败")); },
+      onClosed: () => {
+        selectProject(null);
+        void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败"));
+      },
+    });
+    sync.current = session;
+    void session.refresh();
     return () => {
-      unsubscribe();
-      setStreamConnected(false);
-      if (refreshTimerRef.current !== null) {
-        window.clearTimeout(refreshTimerRef.current);
-        refreshTimerRef.current = null;
-      }
+      sync.current = null;
+      session.close();
     };
-  }, [selectedProjectId, loadProjectDetail, config?.workspace, selectProject, reloadProjects]);
-
-  useEffect(() => {
-    if (!selectedProjectId || !detail?.running || streamConnected) return;
-    const timer = window.setInterval(() => {
-      void loadProjectDetail(selectedProjectId);
-    }, 1500);
-    return () => window.clearInterval(timer);
-  }, [selectedProjectId, detail?.running, streamConnected, loadProjectDetail]);
+  }, [selectedProjectId, config?.workspace, selectProject, reloadProjects]);
 
   async function handleCreateProject(payload: CreateProjectPayload) {
     const version = generation.current;
@@ -368,61 +309,38 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       if (version === generation.current) {
         selectProject(created.view.project_id);
         setDetail(created);
-        lastSeqRef.current = created.events.reduce(
-          (acc, item) => (item.seq > acc ? item.seq : acc),
-          0
-        );
       }
       await reloadProjects();
     } finally {
-      setActionBusy(false);
+      if (version === generation.current) setActionBusy(false);
     }
   }
 
-  async function handleAnswer(answer: string) {
-    if (!selectedProjectId) return;
-    const version = generation.current;
-    setActionBusy(true);
+  async function updateProject(action: (id: string) => Promise<ProjectDetailResponse>, busy = true) {
+    const session = sync.current;
+    if (!session) return;
+    if (busy) setActionBusy(true);
     try {
-      const next = await submitAnswer(selectedProjectId, answer);
-      if (version === generation.current) setDetail(next);
-      await reloadProjects();
+      await session.update(action);
     } finally {
-      setActionBusy(false);
+      if (busy && session === sync.current) setActionBusy(false);
     }
   }
 
-  async function handleIterate(feedback: string) {
-    if (!selectedProjectId) return;
-    const version = generation.current;
-    setActionBusy(true);
-    try {
-      const next = await submitIterate(selectedProjectId, feedback);
-      if (version === generation.current) setDetail(next);
-      await reloadProjects();
-    } finally {
-      setActionBusy(false);
-    }
+  function grantRework(extra_rework: ExtraRework) {
+    return updateProject(id => sendDialog(id, {resume: true, extra_rework}));
   }
 
-  async function handleDecideApproval(
-    approvalId: string,
-    payload: { approved: boolean; approver: string; reason: string }
-  ) {
-    if (!selectedProjectId) return;
-    const version = generation.current;
-    setActionBusy(true);
-    try {
-      const next = await decideApproval(selectedProjectId, approvalId, payload);
-      if (version === generation.current) setDetail(next);
-      await reloadProjects();
-    } finally {
-      setActionBusy(false);
+  function openView(view: ActiveView) {
+    if (view === "board" && !selectedProjectId) {
+      const first = projects.find(p => p.session_state === "active");
+      if (first) return selectProject(first.project_id, "board");
     }
+    setActiveView(view);
   }
 
-  const waitingForProject = activeView === "chat" && selectedProjectId !== null && !detail;
-  const showList = activeView === "home" || waitingForProject;
+  const waitingForProject = selectedProjectId !== null && !detail;
+  const showList = activeView === "home" || (activeView === "chat" && waitingForProject);
 
   return (
     <div className={showList ? "grok-shell is-home" : "grok-shell"}>
@@ -447,13 +365,13 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         detail={detail}
         activeView={activeView}
         activeBotId={activeBotId}
-        onSelectProject={selectProject}
+        onSelectProject={id => selectProject(id, activeView === "board" ? "board" : "chat")}
         onGoHome={() => selectProject(null)}
         onSelectBot={(id) => {
           setActiveBotId(id);
           setActiveView("chat");
         }}
-        onSelectView={setActiveView}
+        onSelectView={openView}
         onOpenNewDialog={(path, demo) => setNewSession({ path, demo })}
         onSessionChange={handleSessionChange}
         onToggleSkin={onToggleSkin}
@@ -487,39 +405,51 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           <div className="welcome-stage">
             {!errorMessage && <span className="welcome-desc">未选择会话</span>}
           </div>
-        ) : activeView === "chat" ? (
-          <ChatStage
-            key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
-            config={config}
-            engines={engines}
-            detail={detail}
-            roles={roles}
-            activeBotId={activeBotId}
-            drawerOpen={drawerOpen}
-            streamConnected={streamConnected}
-            busy={actionBusy}
-            switchDisabled={actionBusy || bootLoading}
-            onSwitchWorkspace={() => setSwitchOpen(true)}
-            onOpenSettings={role => setModelTarget({role, projectId: detail?.view.project_id})}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-            onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
-            onOpenNewDialog={() => setNewSession({})}
-            onRefresh={() => void refreshAll()}
-            onSelectBot={(id) => setActiveBotId(id)}
-            onQuickCreate={handleCreateProject}
-            onDialog={async action => {
-              if (!selectedProjectId) return;
-              const version = generation.current;
-              const next = await sendDialog(selectedProjectId, action);
-              if (version === generation.current) setDetail(next);
-              void reloadProjects();
-            }}
-            onAnswer={handleAnswer}
-            onIterate={handleIterate}
-            onDecideApproval={handleDecideApproval}
-          />
+        ) : activeView === "chat" || activeView === "board" ? (
+          <>
+            {detail && <ChatStage
+              hidden={activeView === "board"}
+              onOpenBoard={() => openView("board")}
+              key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
+              config={config}
+              engines={engines}
+              detail={detail}
+              activeBotId={activeBotId}
+              drawerOpen={drawerOpen}
+              streamConnected={streamConnected}
+              busy={actionBusy}
+              switchDisabled={actionBusy || bootLoading}
+              onSwitchWorkspace={() => setSwitchOpen(true)}
+              onOpenSettings={role => setModelTarget({role, projectId: detail?.view.project_id})}
+              onConfigureEngines={() => setSettingsOpen(true)}
+              onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+              onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+              onOpenNewDialog={() => setNewSession({})}
+              onRefresh={() => void refreshAll()}
+              onSelectBot={(id) => setActiveBotId(id)}
+              onQuickCreate={handleCreateProject}
+              onDialog={action => updateProject(id => sendDialog(id, action), false)}
+              onAnswer={answer => updateProject(id => submitAnswer(id, answer))}
+              onIterate={feedback => updateProject(id => submitIterate(id, feedback))}
+              onDecideApproval={(approvalId, payload) => updateProject(id => decideApproval(id, approvalId, payload))}
+            />}
+            {activeView === "board" && <CollaborationBoard
+              onGrant={grantRework}
+              key={selectedProjectId ?? "empty"}
+              detail={detail}
+              projects={projects}
+              connected={streamConnected}
+              onSelect={id => selectProject(id, "board")}
+              onMenu={() => setMobileSidebarOpen(true)}
+              onNew={() => setNewSession({})}
+              onChat={() => setActiveView("chat")}
+              onOrders={() => { setStatusFilter("all"); setActiveView("tasks"); }}
+              onApproval={() => { setActiveBotId("pm"); setActiveView("chat"); }}
+            />}
+          </>
         ) : activeView === "tasks" ? (
           <WorkOrdersView
+            onGrant={grantRework}
             key={selectedProjectId ?? "empty"}
             detail={detail}
             statusFilter={statusFilter}
@@ -563,7 +493,6 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           const cfg = await switchWorkspace(path, create);
           generation.current++;
           listVersion.current++;
-          lastSeqRef.current = 0;
           setConfig(cfg);
           setProjects([]);
           setRoles([]);
@@ -573,6 +502,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         }}
       />}
       <NewProjectDialog
+        roles={roles}
         engines={engines}
         onSettings={() => setSettingsOpen(true)}
         open={newSession !== null}
@@ -587,6 +517,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           engines={engines}
           config={modelTarget.projectId && detail ? detail.harness_config : defaultHarness(engines)}
           roles={roles}
+          workspace={modelTarget.projectId && detail?.workspace_path !== config.workspace ? detail?.workspace_path : undefined}
           initialRole={modelTarget.role}
           session={!!modelTarget.projectId}
           running={!!modelTarget.projectId && (!!detail?.running || actionBusy)}
@@ -595,9 +526,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
             if (modelTarget.projectId) {
               const project = projects.find(p => p.project_id === modelTarget.projectId);
               if (!project || !next) throw new Error("请刷新会话后重试");
+              const session = sync.current;
               await saveModels(config.workspace, next, project);
-              setDetail(prev => prev?.view.project_id === project.project_id ? {...prev, harness_config: next} : prev);
-              setProjects(prev => prev.map(p => p.project_id === project.project_id ? {...p, harness_config: next} : p));
+              void session?.refresh();
+              void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败"));
             } else {
               await saveModels(config.workspace, next);
               setEngines(prev => prev && {...prev, defaults: next});

@@ -28,6 +28,7 @@ from pm_orchestrator.models import (
     RoleManifest,
     SpecReview,
     UnifiedSpec,
+    Workflow,
     VerificationEvidence,
     WorkOrder,
 )
@@ -37,6 +38,10 @@ TModel = TypeVar("TModel", bound=BaseModel)
 
 class OrchestratorError(Exception):
     """Base error for PM Orchestrator."""
+
+
+class WorkspaceChangedError(OrchestratorError):
+    """The approved snapshot no longer matches the workspace."""
 
 
 class ProjectNotFoundError(OrchestratorError):
@@ -217,6 +222,9 @@ class StateStoreProtocol(Protocol):
         ...
 
     def get_project_view(self, project_id: str) -> ProjectSnapshotView:
+        ...
+
+    def workflow(self, pid: str) -> Workflow:
         ...
 
     def save_brief(self, brief: RequirementBrief) -> None:
