@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ProjectDetailResponse } from "../types/api";
+import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import {
   activityLabel,
   eventStepNumber,
@@ -15,6 +15,7 @@ import { CloseIcon } from "./Icons";
 interface RightDrawerProps {
   open: boolean;
   detail: ProjectDetailResponse | null;
+  features?: FeatureSettings;
   activeBotId: string;
   onClose: () => void;
   onSelectBot: (instanceId: string) => void;
@@ -23,10 +24,13 @@ interface RightDrawerProps {
 export function RightDrawer({
   open,
   detail,
+  features,
   onClose,
   onSelectBot,
 }: RightDrawerProps) {
   const [section, setSection] = useState<"overview" | "timeline">("overview");
+  const workOrdersEnabled = features?.work_orders_enabled ?? true;
+  const devopsEnabled = features?.devops_enabled ?? true;
 
   if (!open) return null;
   const orders = detail ? currentOrders(detail) : [];
@@ -50,7 +54,9 @@ export function RightDrawer({
           <div className="drawer-card">
             <span className="drawer-section-label">等待任务启动</span>
             <span className="stage-subtitle">
-              启动或选择项目后，将在此实时展示交付状态、活跃工单与持久化审计事件流。
+              {workOrdersEnabled
+                ? "启动或选择项目后，将在此实时展示交付状态、活跃工单与持久化审计事件流。"
+                : "启动或选择项目后，将在此实时展示执行状态与持久化审计事件流。"}
             </span>
           </div>
         ) : (
@@ -62,7 +68,7 @@ export function RightDrawer({
                 aria-pressed={section === "overview"}
                 onClick={() => setSection("overview")}
               >
-                交付与工单
+                {workOrdersEnabled ? "交付与工单" : "交付概览"}
               </button>
               <button
                 type="button"
@@ -107,29 +113,33 @@ export function RightDrawer({
                 <div className="drawer-card">
                   <span className="drawer-section-label">交付状态</span>
                   <div className="activity-order-row">
-                    <span>代码验收</span>
+                    <span>{workOrdersEnabled ? "代码验收" : "执行结果"}</span>
                     <span
                       className={
                         detail.view.code_accepted ? "chip chip--ok" : "chip"
                       }
                     >
-                      {detail.view.code_accepted ? "已通过证据核验" : "未验收"}
+                      {detail.view.code_accepted
+                        ? workOrdersEnabled ? "已通过证据核验" : "已完成"
+                        : workOrdersEnabled ? "未验收" : "未完成"}
                     </span>
                   </div>
-                  <div className="activity-order-row">
-                    <span>生产部署</span>
-                    <span
-                      className={
-                        detail.view.deployed_to_production
-                          ? "chip chip--ok"
-                          : "chip"
-                      }
-                    >
-                      {detail.view.deployed_to_production
-                        ? "已确认发布"
-                        : "未部署"}
-                    </span>
-                  </div>
+                  {(devopsEnabled || detail.view.deployed_to_production || detail.mode === "demo") && (
+                    <div className="activity-order-row">
+                      <span>生产部署</span>
+                      <span
+                        className={
+                          detail.view.deployed_to_production
+                            ? "chip chip--ok"
+                            : "chip"
+                        }
+                      >
+                        {detail.view.deployed_to_production
+                          ? "已确认发布"
+                          : "未部署"}
+                      </span>
+                    </div>
+                  )}
                   <div className="activity-order-row">
                     <span>规格版本</span>
                     <span className="mono">
@@ -146,44 +156,46 @@ export function RightDrawer({
                   </div>
                 </div>
 
-                <div className="drawer-card">
-                  <span className="drawer-section-label">
-                    本轮工单 ({orders.length})
-                  </span>
-                  {orders.length === 0 ? (
-                    <span className="stage-subtitle">
-                      方案锁定后将按交付物自动派单。
+                {workOrdersEnabled && (
+                  <div className="drawer-card">
+                    <span className="drawer-section-label">
+                      本轮工单 ({orders.length})
                     </span>
-                  ) : (
-                    orders.map((order) => (
-                      <div key={order.order_id} className="activity-order-row">
-                        <button
-                          type="button"
-                          className="header-pill"
-                          onClick={() => onSelectBot(order.instance_id)}
-                        >
-                          <BotAvatar
-                            roleId={order.role_id}
-                            instanceId={order.instance_id}
-                            size={16}
-                          />
-                          <span>{memberLabel(order.role_id, order.instance_id)}</span>
-                        </button>
-                        <span
-                          className={
-                            order.status === "accepted"
-                              ? "chip chip--ok"
-                              : order.status === "blocked"
-                              ? "chip chip--bad"
-                              : "chip chip--accent"
-                          }
-                        >
-                          {statusLabel(order.status)}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
+                    {orders.length === 0 ? (
+                      <span className="stage-subtitle">
+                        方案锁定后将按交付物自动派单。
+                      </span>
+                    ) : (
+                      orders.map((order) => (
+                        <div key={order.order_id} className="activity-order-row">
+                          <button
+                            type="button"
+                            className="header-pill"
+                            onClick={() => onSelectBot(order.instance_id)}
+                          >
+                            <BotAvatar
+                              roleId={order.role_id}
+                              instanceId={order.instance_id}
+                              size={16}
+                            />
+                            <span>{memberLabel(order.role_id, order.instance_id)}</span>
+                          </button>
+                          <span
+                            className={
+                              order.status === "accepted"
+                                ? "chip chip--ok"
+                                : order.status === "blocked"
+                                ? "chip chip--bad"
+                                : "chip chip--accent"
+                            }
+                          >
+                            {statusLabel(order.status)}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
 
                 {detail.view.latest_review ? (
                   <div className="drawer-card">

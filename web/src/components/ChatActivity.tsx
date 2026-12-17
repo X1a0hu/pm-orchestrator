@@ -17,7 +17,10 @@ function useClock(running: boolean) {
   return now;
 }
 
-export function ExecutionProgress({ detail }: { detail: ProjectDetailResponse }) {
+export function ExecutionProgress({ detail, lightweight = false }: {
+  detail: ProjectDetailResponse;
+  lightweight?: boolean;
+}) {
   const now = useClock(true);
   const run = useMemo(() => executionProgress(detail), [detail]);
   const elapsed = run.start && duration(now - Date.parse(run.start.created_at));
@@ -27,8 +30,8 @@ export function ExecutionProgress({ detail }: { detail: ProjectDetailResponse })
       <Activity size={14} aria-hidden />
       <strong>{run.stage}</strong>
       {elapsed && <span>已用 {elapsed}</span>}
-      {run.total > 0 && <span>已提交 {run.submitted}/{run.total} 单</span>}
-      {run.blocked > 0 && <span className="execution-blocked">{run.blocked} 单阻塞</span>}
+      {run.total > 0 && <span>{lightweight ? `已完成 ${run.submitted}/${run.total}` : `已提交 ${run.submitted}/${run.total} 单`}</span>}
+      {run.blocked > 0 && <span className="execution-blocked">{lightweight ? `${run.blocked} 项异常` : `${run.blocked} 单阻塞`}</span>}
     </div>
     {run.active.length > 0 && <div>
       {run.active.length > 1 ? `${run.active.length} 人并行` : "执行中"} · {run.active.join("、")}
@@ -95,9 +98,11 @@ export function TurnActivity({ detail }: { detail: ProjectDetailResponse }) {
 
 export function ActivitySummaryCard({
   detail,
+  lightweight = false,
   onSelectBot,
 }: {
   detail: ProjectDetailResponse;
+  lightweight?: boolean;
   onSelectBot: (instanceId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
@@ -120,7 +125,9 @@ export function ActivitySummaryCard({
         <span className="activity-run-left">
           <SparkIcon size={14} />
           <span>
-            本轮已验收 {acceptedCount}/{orders.length} · {freshEvidence.length} 条验证记录
+            {lightweight
+              ? `本轮直接执行已完成 ${acceptedCount}/${orders.length}`
+              : `本轮已验收 ${acceptedCount}/${orders.length} · ${freshEvidence.length} 条验证记录`}
           </span>
         </span>
         <ChevronDownIcon size={14} />

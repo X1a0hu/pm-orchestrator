@@ -541,11 +541,22 @@ export interface DemoScenarioMeta {
   supports_interactive: boolean;
 }
 
+export interface FeatureSettings {
+  devops_enabled: boolean;
+  qa_enabled: boolean;
+  work_orders_enabled: boolean;
+}
+
+export interface FeaturesResponse {
+  settings: FeatureSettings;
+}
+
 export interface ConfigResponse {
   custom_api: Omit<CustomAPIConfigView, "masked_api_key"> & { masked_api_key?: string };
   default_workspace: string;
   recent_workspaces: string[];
   workspace: string;
+  features?: FeatureSettings;
   llm: {
     configured: boolean;
     provider_mode: "openai_official" | "openai_compatible" | "unconfigured";

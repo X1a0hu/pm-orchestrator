@@ -331,7 +331,15 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     return updateProject(id => sendDialog(id, {resume: true, extra_rework}));
   }
 
+  const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
+  const resolvedView: ActiveView =
+    !workOrdersEnabled && activeView === "tasks" ? (selectedProjectId ? "chat" : "home") : activeView;
+
   function openView(view: ActiveView) {
+    if (!workOrdersEnabled && view === "tasks") {
+      setActiveView(selectedProjectId ? "chat" : "home");
+      return;
+    }
     if (view === "board" && !selectedProjectId) {
       const first = projects.find(p => p.session_state === "active");
       if (first) return selectProject(first.project_id, "board");
@@ -340,7 +348,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   }
 
   const waitingForProject = selectedProjectId !== null && !detail;
-  const showList = activeView === "home" || (activeView === "chat" && waitingForProject);
+  const showList = resolvedView === "home" || (resolvedView === "chat" && waitingForProject);
 
   return (
     <div className={showList ? "grok-shell is-home" : "grok-shell"}>
@@ -363,9 +371,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         projects={projects}
         selectedProjectId={selectedProjectId}
         detail={detail}
-        activeView={activeView}
+        activeView={resolvedView}
         activeBotId={activeBotId}
-        onSelectProject={id => selectProject(id, activeView === "board" ? "board" : "chat")}
+        onSelectProject={id => selectProject(id, resolvedView === "board" ? "board" : "chat")}
         onGoHome={() => selectProject(null)}
         onSelectBot={(id) => {
           setActiveBotId(id);
@@ -405,10 +413,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           <div className="welcome-stage">
             {!errorMessage && <span className="welcome-desc">未选择会话</span>}
           </div>
-        ) : activeView === "chat" || activeView === "board" ? (
+        ) : resolvedView === "chat" || resolvedView === "board" ? (
           <>
             {detail && <ChatStage
-              hidden={activeView === "board"}
+              hidden={resolvedView === "board"}
               onOpenBoard={() => openView("board")}
               key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
               config={config}
@@ -433,8 +441,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onIterate={feedback => updateProject(id => submitIterate(id, feedback))}
               onDecideApproval={(approvalId, payload) => updateProject(id => decideApproval(id, approvalId, payload))}
             />}
-            {activeView === "board" && <CollaborationBoard
+            {resolvedView === "board" && <CollaborationBoard
               onGrant={grantRework}
+              features={config?.features}
               key={selectedProjectId ?? "empty"}
               detail={detail}
               projects={projects}
@@ -443,11 +452,11 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onMenu={() => setMobileSidebarOpen(true)}
               onNew={() => setNewSession({})}
               onChat={() => setActiveView("chat")}
-              onOrders={() => { setStatusFilter("all"); setActiveView("tasks"); }}
+              onOrders={() => { setStatusFilter("all"); openView("tasks"); }}
               onApproval={() => { setActiveBotId("pm"); setActiveView("chat"); }}
             />}
           </>
-        ) : activeView === "tasks" ? (
+        ) : resolvedView === "tasks" ? (
           <WorkOrdersView
             onGrant={grantRework}
             key={selectedProjectId ?? "empty"}
@@ -462,7 +471,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               setDrawerOpen(true);
             }}
           />
-        ) : activeView === "spec" ? (
+        ) : resolvedView === "spec" ? (
           <SpecView
             key={selectedProjectId ?? "empty"}
             detail={detail}
@@ -476,10 +485,11 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         )}
       </div>
 
-      {activeView === "chat" && detail ? (
+      {resolvedView === "chat" && detail ? (
         <RightDrawer
           open={drawerOpen}
           detail={detail}
+          features={config?.features}
           activeBotId={activeBotId}
           onClose={() => setDrawerOpen(false)}
           onSelectBot={(id) => setActiveBotId(id)}
@@ -539,6 +549,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       {settingsOpen && <HarnessSettingsDialog
         engines={engines} probing={probing} probeError={probeError}
         onRefresh={refreshEngines} onClose={() => setSettingsOpen(false)}
+        onFeaturesChange={() => { void loadWorkspaceMeta(); }}
         onSave={async payload => {
           const data = await updateCustomAPI(payload);
           setEngines(data);

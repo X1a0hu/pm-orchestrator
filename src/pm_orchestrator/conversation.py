@@ -14,6 +14,7 @@ from pydantic import Field, model_validator
 from pm_orchestrator import models as m
 from pm_orchestrator.agent_runner import _messages, _role_catalog
 from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.orchestrator import _is_verifier, _overlaps, _scope_roots
 from pm_orchestrator.policy import review_paths
@@ -327,15 +328,32 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
     pm._event(pid, "conversation.completed", mode=turn.mode)
 
 
-def _prepare_team(registry, brief: m.RequirementBrief) -> bool:
+def _prepare_team(registry, brief: m.RequirementBrief,
+                  features: FeatureSettings | None = None) -> bool:
+    flags = features or FeatureSettings.full()
     members = brief.selected_members
     ids = {a.instance_id for a in members}
     if ("pm" in ids or len(ids) != len(members)
             or any(a.role_id == "pm" or not registry.has(a.role_id) for a in members)):
         return False
-    if not any(not a.read_only and m.Phase.EXECUTION in registry.get(a.role_id).phases
-               and (a.write_scope or registry.get(a.role_id).default_write_scope) for a in members):
+    writers = [a for a in members if not a.read_only and m.Phase.EXECUTION in registry.get(a.role_id).phases
+               and (a.write_scope or registry.get(a.role_id).default_write_scope)]
+    if not writers:
         return False
+    if flags.lightweight_execution:
+        # In lightweight mode, keep only enabled execution writers and normalize disabled verifiers.
+        brief.selected_members = writers
+        fallback = writers[0].role_id
+        for criterion in brief.acceptance_criteria:
+            if criterion.verifiable_by.strip().casefold() in flags.disabled_roles:
+                criterion.verifiable_by = fallback
+        return True
+    if not flags.qa_enabled:
+        fallback = writers[0].role_id
+        for criterion in brief.acceptance_criteria:
+            if criterion.verifiable_by.strip().casefold() in flags.disabled_roles:
+                criterion.verifiable_by = fallback
+        return True
     # A developer's self-report alone cannot satisfy the evidence gate.
     if not any(_is_verifier(registry.get(a.role_id)) for a in members):
         if not registry.has("qa") or not _is_verifier(registry.get("qa")):
@@ -346,8 +364,32 @@ def _prepare_team(registry, brief: m.RequirementBrief) -> bool:
     return True
 
 
-def _direct_spec(brief: m.RequirementBrief, plan: m.DraftPlan, prior: m.UnifiedSpec | None) -> m.UnifiedSpec | None:
+def _direct_spec(brief: m.RequirementBrief, plan: m.DraftPlan, prior: m.UnifiedSpec | None,
+                 features: FeatureSettings | None = None) -> m.UnifiedSpec | None:
     """Reuse a confirmed plan when no contract or ownership decision remains."""
+    flags = features or FeatureSettings.full()
+    if flags.lightweight_execution:
+        writers = [a for a in brief.selected_members if not a.read_only and a.role_id not in flags.disabled_roles]
+        if not writers:
+            return None
+        criteria = [c.id for c in brief.acceptance_criteria]
+        assigned: set[str] = set()
+        clauses: list[m.SpecClause] = []
+        for writer in writers:
+            ids = [cid for cid in writer.deliverable_owner_for if cid in criteria and cid not in assigned]
+            if not ids and len(writers) == 1:
+                ids = list(criteria)
+            assigned.update(ids)
+            clauses.append(m.SpecClause(
+                clause_id=f"S{len(clauses) + 1}", title=writer.rationale,
+                owner_instance_id=writer.instance_id, related_criteria_ids=ids, details=plan.content))
+        unassigned = [cid for cid in criteria if cid not in assigned]
+        if unassigned and clauses:
+            clauses[0].related_criteria_ids.extend(unassigned)
+        return m.UnifiedSpec(project_id=brief.project_id, version=prior.version + 1 if prior else 1,
+            status=m.SpecStatus.DRAFTING, summary=brief.summary, clauses=clauses,
+            acceptance_criteria=brief.acceptance_criteria)
+
     if (brief.open_questions or brief.change_intent == m.ChangeIntent.REFACTOR
             or set(brief.risk_signals) - {m.RiskCategory.UI_CHANGE}):
         return None
@@ -357,16 +399,23 @@ def _direct_spec(brief: m.RequirementBrief, plan: m.DraftPlan, prior: m.UnifiedS
 
     writers = [a for a in brief.selected_members if a.role_id != "qa"]
     validators = [a for a in brief.selected_members if a.role_id == "qa"]
-    if not writers or len(validators) != 1:
+    if not writers:
         return None
-    qa = validators[0]
+    if flags.qa_enabled:
+        if len(validators) != 1:
+            return None
+        qa = validators[0]
+    else:
+        if validators:
+            return None
+        qa = None
     criteria = [c.id for c in brief.acceptance_criteria]
     participants = {name.casefold() for a in brief.selected_members for name in (a.role_id, a.instance_id)}
     if (len(set(criteria)) != len(criteria) or not any(c.mandatory for c in brief.acceptance_criteria)
-            or qa.deliverable_owner_for or set(qa.review_focus) - set(criteria)
+            or (qa and (qa.deliverable_owner_for or set(qa.review_focus) - set(criteria)))
             or any(c.verifiable_by.strip().casefold() not in participants for c in brief.acceptance_criteria)):
         return None
-    paths = [*plan.write_scope, *qa.write_scope]
+    paths = [*plan.write_scope, *(qa.write_scope if qa else [])]
     occupied, assigned, clauses = [], set(), []
     for writer in writers:
         if writer.role_id not in {"implementer", "ui", "docs"} or writer.read_only or writer.review_focus:
@@ -380,7 +429,8 @@ def _direct_spec(brief: m.RequirementBrief, plan: m.DraftPlan, prior: m.UnifiedS
         paths.extend(writer.write_scope)
         clauses.append(m.SpecClause(clause_id=f"S{len(clauses) + 1}", title=writer.rationale,
             owner_instance_id=writer.instance_id, related_criteria_ids=ids, details=plan.content))
-    if assigned != set(criteria) or review_paths([normalize_relative(p, pattern=True) for p in paths]).triggered_roles:
+    triggered = set(review_paths([normalize_relative(p, pattern=True) for p in paths]).triggered_roles) - flags.disabled_roles
+    if assigned != set(criteria) or triggered:
         return None
     return m.UnifiedSpec(project_id=brief.project_id, version=prior.version + 1 if prior else 1,
         status=m.SpecStatus.DRAFTING, summary=brief.summary, clauses=clauses, acceptance_criteria=brief.acceptance_criteria)
@@ -399,33 +449,50 @@ def confirm_plan(store, pid: str, plan: m.DraftPlan, rework_limit: int = 5):
 def execute(pm, pid: str, plan: m.DraftPlan):
     store = pm.store
     flow = store.workflow(pid)
+    features = getattr(pm, "features", FeatureSettings.full())
     if flow.mode != "execute" or flow.plan != plan or pm.workspace.compute_snapshot() != plan.snapshot:
         raise WorkspaceChangedError("计划或工作区已变更，请重新规划并确认")
     pm.workspace.authorized_scope = plan.write_scope
     pm._message(pid, "confirmation", f"确认执行计划 v{plan.revision}", role="user", actor="user")
     pm._event(pid, "plan.confirmed", revision=plan.revision, snapshot=plan.snapshot, scope=plan.write_scope,
-              rework_limit=flow.rework_limit)
+              rework_limit=0 if features.lightweight_execution else flow.rework_limit,
+              lightweight=features.lightweight_execution)
     pm._event(pid, "plan.dispatching", revision=plan.revision)
     approved = f"仅执行以下已确认计划，不扩大范围：\n{plan.content}\n写入范围：{plan.write_scope}"
-    request = (approved + "\n直接派工，保留计划中的验收项和风险。简单任务只选一名交付人和独立 QA，"
-               "仅在写入范围和验收项互相独立时拆分，每人的 deliverable_owner_for 填验收项 ID。"
-               "涉及接口、权限、迁移、核心流程或发布时明确 risk_signals，按需指定专业评审者。"
-               "不要重复访谈，不能安全决定的事项列入 open_questions。")
+    if features.lightweight_execution:
+        request = (approved + "\n当前为轻量直接执行模式（已停用运维、测试和工单返工流程）。"
+                   "请只从可用角色中选择负责实现的交付人，保留计划中的验收项，"
+                   "仅在写入范围和目标互相独立时拆分，每人的 deliverable_owner_for 填验收项 ID，"
+                   "不要选择已停用角色，不要重复访谈。")
+    elif not features.qa_enabled:
+        request = (approved + "\n直接派工，保留计划中的验收项和风险。当前已停用测试（QA）角色，"
+                   "请从可用角色中选择交付人，仅在写入范围和验收项互相独立时拆分，"
+                   "每人的 deliverable_owner_for 填验收项 ID，不要选择已停用角色，不要重复访谈。")
+    else:
+        request = (approved + "\n直接派工，保留计划中的验收项和风险。简单任务只选一名交付人和独立 QA，"
+                   "仅在写入范围和验收项互相独立时拆分，每人的 deliverable_owner_for 填验收项 ID。"
+                   "涉及接口、权限、迁移、核心流程或发布时明确 risk_signals，按需指定专业评审者。"
+                   "不要重复访谈，不能安全决定的事项列入 open_questions。")
     for attempt in range(2):
         checkpoint()
         brief = pm.runner.run_pm_intake(project_id=pid, user_request=request,
             available_roles=pm.registry.list_roles(), workspace_files=pm.workspace.list_files())
-        if brief.project_id == pid and _prepare_team(pm.registry, brief):
+        if brief.project_id == pid and _prepare_team(pm.registry, brief, features):
             break
         pm._event(pid, "team.replanning", attempt=attempt+1)
-        request += "\n重新选角：使用有效的独立实例，至少一名有写入权限的开发者，高风险必须另配独立验证者。"
+        if features.lightweight_execution or not features.qa_enabled:
+            request += "\n重新选角：只使用当前可用角色中的有效独立实例，至少一名有写入权限的开发者。"
+        else:
+            request += "\n重新选角：使用有效的独立实例，至少一名有写入权限的开发者，高风险必须另配独立验证者。"
     else:
-        raise OrchestratorError("未能组建满足执行和独立验证要求的团队，请调整计划")
+        raise OrchestratorError("未能组建满足执行要求的团队，请调整计划" if (
+            features.lightweight_execution or not features.qa_enabled
+        ) else "未能组建满足执行和独立验证要求的团队，请调整计划")
     members = brief.selected_members
     if flow.change_intent and flow.change_intent != m.ChangeIntent.AUTO:
         brief.change_intent = flow.change_intent
     prior = store.get_latest_spec(pid)
-    direct = _direct_spec(brief, plan, prior)
+    direct = _direct_spec(brief, plan, prior, features)
     if brief.open_questions:
         # Intake is advisory here. Specifications still gate genuine decisions and policy gates risky tools.
         brief.assumptions.append("已确认计划优先。未定细节仅采用范围内的可逆默认值；不可安全决定的事项"

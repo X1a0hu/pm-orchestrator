@@ -4,6 +4,8 @@ import type {
   ConfigResponse,
   ConcurrencyResponse,
   ConcurrencySettings,
+  FeatureSettings,
+  FeaturesResponse,
   HarnessesResponse,
   HarnessBackend,
   HarnessLogin,
@@ -79,6 +81,16 @@ export function getConcurrency(signal?: AbortSignal) {
 
 export function saveConcurrency(settings: ConcurrencySettings) {
   return requestJson<ConcurrencyResponse>("/api/concurrency", {
+    method: "PUT", body: JSON.stringify(settings),
+  });
+}
+
+export function getFeatures(signal?: AbortSignal) {
+  return requestJson<FeaturesResponse>("/api/features", {cache: "no-store", signal});
+}
+
+export function saveFeatures(settings: FeatureSettings) {
+  return requestJson<FeaturesResponse>("/api/features", {
     method: "PUT", body: JSON.stringify(settings),
   });
 }

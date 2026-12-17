@@ -42,6 +42,11 @@ const LIVE_STEPS = [
   {step: 4, title: "执行"},
   {step: 5, title: "验收"},
 ];
+const LIGHTWEIGHT_STEPS = [
+  {step: 3, title: "准备"},
+  {step: 4, title: "直接执行"},
+  {step: 5, title: "完成"},
+];
 
 function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -147,6 +152,15 @@ export function ChatStage({
   const canAnswer = status === "clarifying" || status === "waiting_user";
   const canIterate = status === "completed";
   const live = detail?.mode !== "demo";
+  const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
+  const devopsEnabled = config?.features?.devops_enabled ?? true;
+  const qaEnabled = config?.features?.qa_enabled ?? true;
+  const lightweight = live && !workOrdersEnabled;
+  const disabledModuleNames = [
+    !devopsEnabled && "运维",
+    !qaEnabled && "测试",
+    !workOrdersEnabled && "工单返工",
+  ].filter(Boolean) as string[];
   const [selectedMode, setSelectedMode] = useState<DialogMode | null>(null);
   const [reworkLimit, setReworkLimit] = useState(5);
   const executing = !!detail?.executing;
@@ -200,7 +214,10 @@ export function ChatStage({
     if (!plan || !canExecute) return;
     setSubmitting(true);
     setComposerError("");
-    try { await onDialog({plan, rework_limit: reworkLimit}); setSelectedMode("chat"); }
+    try {
+      await onDialog(workOrdersEnabled ? {plan, rework_limit: reworkLimit} : {plan});
+      setSelectedMode("chat");
+    }
     catch (err) { setComposerError(String(err)); }
     finally { setSubmitting(false); }
   }
@@ -391,7 +408,7 @@ export function ChatStage({
       {detail && executionView ? (
         <div className="step-rail" aria-label="研发进度与交付状态">
           <ol className="step-rail-steps">
-            {(live ? LIVE_STEPS : STEP_LABELS).map((item, index) => {
+            {(live ? (lightweight ? LIGHTWEIGHT_STEPS : LIVE_STEPS) : STEP_LABELS).map((item, index) => {
               const done = status === "completed" || item.step < detail.current_step;
               const current = !done && (index === 0 || item.step === detail.current_step);
               const warn =
@@ -427,15 +444,19 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              代码验收：{detail.view.code_accepted ? "已通过" : "未完成"}
+              {lightweight
+                ? `直接执行：${detail.view.code_accepted ? "已完成" : "未完成"}`
+                : `代码验收：${detail.view.code_accepted ? "已通过" : "未完成"}`}
             </span>
-            <span
-              className={
-                detail.view.deployed_to_production ? "chip chip--ok" : "chip"
-              }
-            >
-              生产部署：{detail.view.deployed_to_production ? "已发布" : "未部署"}
-            </span>
+            {(devopsEnabled || detail.view.deployed_to_production || !live) && (
+              <span
+                className={
+                  detail.view.deployed_to_production ? "chip chip--ok" : "chip"
+                }
+              >
+                生产部署：{detail.view.deployed_to_production ? "已发布" : "未部署"}
+              </span>
+            )}
             <span className={streamConnected ? "chip chip--accent" : "chip"}>
               {streamConnected ? "已同步" : "同步中"}
             </span>
@@ -546,7 +567,9 @@ export function ChatStage({
             })}
 
             {(executionView || detail.events.some(e => e.event_type === "conversation.started")) && <TurnActivity detail={detail} />}
-            {executionView && detail.view.work_orders.length > 0 && <ActivitySummaryCard detail={detail} onSelectBot={onSelectBot} />}
+            {executionView && detail.view.work_orders.length > 0 && (
+              <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
+            )}
             {detail.workflow.follow_up && <details className="next-ideas">
               <summary>下一版备忘</summary>
               <AgentMessage text={detail.workflow.follow_up} />
@@ -554,13 +577,19 @@ export function ChatStage({
             {plan && !detail.running && <div key={plan.token} ref={confirmationRef} className="execution-confirm">
               <strong>{planLabel} v{plan.revision} · 快照 {shortHash(plan.snapshot)}</strong>
               <div>允许写入：{plan.write_scope.join("、")}</div>
-              <label className="rework-row">每单自动返工上限
-                <select className="select" value={reworkLimit} disabled={submitting}
-                  onChange={e => setReworkLimit(Number(e.target.value))}>
-                  {Array.from({length: 20}, (_, i) => <option key={i} value={i+1}>{i+1} 次</option>)}
-                </select>
-                <span>连续两次验收无改善会提前暂停</span>
-              </label>
+              {workOrdersEnabled ? (
+                <label className="rework-row">每单自动返工上限
+                  <select className="select" value={reworkLimit} disabled={submitting}
+                    onChange={e => setReworkLimit(Number(e.target.value))}>
+                    {Array.from({length: 20}, (_, i) => <option key={i} value={i+1}>{i+1} 次</option>)}
+                  </select>
+                  <span>连续两次验收无改善会提前暂停</span>
+                </label>
+              ) : (
+                <div className="field-helper">
+                  轻量直接执行模式（已停用{disabledModuleNames.join("、")}，确认后直接写入允许范围）
+                </div>
+              )}
               <div className="dialog-options">
                 <button type="button" className="btn" disabled={!canExecute} onClick={() => {
                   setSelectedMode("plan"); setComposerText(plan.content);
@@ -569,7 +598,7 @@ export function ChatStage({
               </div>
             </div>}
 
-            {live && <ReworkCard detail={detail} disabled={!canManagePlan}
+            {live && workOrdersEnabled && <ReworkCard detail={detail} disabled={!canManagePlan}
               onGrant={extra_rework => onDialog({resume: true, extra_rework})} />}
             {detail.view.pending_approvals.map((approval) => (
               <InlineApprovalCard
@@ -624,7 +653,7 @@ export function ChatStage({
           ) : null}
 
           {detail && scopeLocked && isPmChannel && <div className="execution-strip">
-            {executing ? <ExecutionProgress detail={detail}/> : <span>{statusLabel(status)}</span>}
+            {executing ? <ExecutionProgress detail={detail} lightweight={lightweight}/> : <span>{statusLabel(status)}</span>}
             {executing && <button type="button" title="停止施工，保留对话" aria-label="停止施工"
               disabled={stoppingExecution} onClick={() => void stop("execution")}>
               <Square size={12} fill="currentColor"/>{stoppingExecution ? "正在停止" : "停止施工"}

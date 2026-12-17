@@ -1,0 +1,13 @@
+"""Shared pytest configuration for full-mode regression tests and default-feature tests."""
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _feature_mode(monkeypatch, request):
+    """Keep legacy tests exercising full mode unless marked with default_features."""
+    if request.node.get_closest_marker("default_features"):
+        for key in ("PM_FEATURES_PRESET", "PM_ENABLE_DEVOPS", "PM_ENABLE_QA", "PM_ENABLE_WORK_ORDERS"):
+            monkeypatch.delenv(key, raising=False)
+        return
+    monkeypatch.setenv("PM_FEATURES_PRESET", "full")

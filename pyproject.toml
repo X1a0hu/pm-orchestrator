@@ -37,3 +37,6 @@ pm_orchestrator = ["roles/*.yaml"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+    "default_features: test the production default feature flags without legacy full-mode override",
+]

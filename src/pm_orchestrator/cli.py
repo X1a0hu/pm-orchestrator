@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from pm_orchestrator import demo_team, models as m
+from pm_orchestrator.features import FeatureController, FeatureSettings
 from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, WorkspaceManagerProtocol
 from pm_orchestrator.orchestrator import PMOrchestrator, create_orchestrator
 from pm_orchestrator.registry import RoleRegistry
@@ -279,7 +280,10 @@ def main(argv: list[str] | None = None) -> int:
             uvicorn.run(app, host=args.host, port=args.port, timeout_graceful_shutdown=5)
             return 0
         if args.command == "roles":
-            for role in RoleRegistry.load_default([root / ".pm-agent" / "roles"]).list_roles():
+            features = FeatureController(root).settings
+            for role in RoleRegistry.load_default(
+                [root / ".pm-agent" / "roles"], disabled_roles=features.disabled_roles
+            ).list_roles():
                 print(f"{role.id}\t{role.name}\t{', '.join(role.capabilities)}")
             return 0
         if args.command == "start":

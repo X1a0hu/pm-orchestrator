@@ -33,6 +33,7 @@ from pm_orchestrator import __version__, models as m
 from pm_orchestrator import conversation, recovery
 from pm_orchestrator.cancellation import Stopped, checkpoint, stop_signal
 from pm_orchestrator.concurrency import ConcurrencyController, ConcurrencySettings
+from pm_orchestrator.features import FeatureController, FeatureSettings
 from pm_orchestrator.harness_login import HarnessLogins, LoginRequest
 from pm_orchestrator.harness_rpc import DiscussionSessions, HarnessInterrupted, HarnessTimeout
 from pm_orchestrator.harnesses import (
@@ -290,9 +291,10 @@ def _resolve_token(root: Path, token: str | None, file: Path | str | None, auto:
 def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None, db_path: Path | str | None = None,
                static_dir: Path | str | None = None, allowed_workspace_roots: list[Path | str] | None = None,
                auth_token: str | None = None, auth_token_file: Path | str | None = None,
-               auto_token: bool = False) -> FastAPI:
+               auto_token: bool = False, features: FeatureSettings | None = None) -> FastAPI:
     initial_root = Path(workspace_dir).resolve()
     concurrency = ConcurrencyController(initial_root)
+    feature_controller = FeatureController(initial_root, initial=features)
     custom_api_store = CustomAPIConfigStore(initial_root, env_file)
     sub2api_catalog = Sub2APICatalog()
     expected_token = _resolve_token(initial_root, auth_token, auth_token_file, auto_token)
@@ -307,7 +309,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
     active: WorkspaceContext
 
-    def workspace_roles(root):
+    def workspace_roles(root, *, include_disabled: bool = False):
         directory = root / '.pm-agent' / 'roles'
         try:
             if paths.allowed:
@@ -315,7 +317,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     resolved = path.resolve()
                     if not any(resolved.is_relative_to(allowed) for allowed in paths.allowed):
                         raise HTTPException(403, '角色配置超出允许的工作区范围')
-            return RoleRegistry.load_default([directory])
+            disabled = () if include_disabled else feature_controller.settings.disabled_roles
+            return RoleRegistry.load_default([directory], disabled_roles=disabled)
         except (OrchestratorError, OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
             raise HTTPException(400, '工作区角色配置无法读取，请检查角色定义') from exc
 
@@ -456,6 +459,25 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             raise HTTPException(500, '并发设置写入失败') from exc
         return concurrency_limits()
 
+    @app.get('/api/features')
+    def get_features():
+        return {'settings': feature_controller.settings}
+
+    @app.put('/api/features')
+    def update_features(settings: FeatureSettings):
+        nonlocal active
+        try:
+            updated = feature_controller.update(settings)
+        except (OSError, OrchestratorError) as exc:
+            raise HTTPException(500, '模块开关写入失败') from exc
+        with guard:
+            current = active
+        refreshed = workspace_roles(current.root)
+        with guard:
+            if active.root == current.root:
+                active = WorkspaceContext(active.root, refreshed, active.jobs)
+        return {'settings': updated}
+
     @app.get('/api/harnesses/{backend}/models')
     def models(backend: m.HarnessBackend, response: Response):
         response.headers['Cache-Control'] = 'no-store'
@@ -508,7 +530,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     if not status.available or not status.authenticated:
                         raise HTTPException(400, f'{status.display_name} 不可用：{status.detail}')
         role_root = target if mode == 'live' else target.parents[2]
-        registry = workspace_roles(role_root)
+        active_features = feature_controller.settings if mode == 'live' else FeatureSettings.full()
+        registry = workspace_roles(role_root, include_disabled=mode == 'demo')
 
         def emit(event):
             if event.event_type == 'harness.activity':
@@ -534,7 +557,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 if not follow_up:
                     resources.enter_context(workspace.lock)
                 checkpoint()
-                return action(PMOrchestrator(registry, store, policy, workspace, runner))
+                return action(PMOrchestrator(registry, store, policy, workspace, runner, features=active_features))
 
         return run
 
@@ -560,7 +583,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         # The legacy environment-backed config endpoint exposes no key metadata.
         public_view = view if custom_api_store.path.exists() else view.model_dump(exclude={'masked_api_key'})
         return {'workspace': str(root), 'default_workspace': str(initial_root), 'custom_api': public_view,
-                'recent_workspaces': history, 'llm': llm, 'demo_scenarios': [
+                'recent_workspaces': history, 'llm': llm, 'features': feature_controller.settings, 'demo_scenarios': [
             {'id': key, 'title': title, 'request': DEMO_REQUESTS[key], 'description': text, 'supports_interactive': key == 'full_team'}
             for key, (title, text) in SCENARIOS.items()]}
 
@@ -721,8 +744,11 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         snapshot = detail.latest_changeset.result_snapshot
                     else:
                         snapshot = workspace.compute_snapshot()
-                    detail.resume_available = recovery.resolve_resume(detail, workspace, snapshot=snapshot) is not None
-                    detail.extra_rework_order_ids = recovery.available_rework(detail, snapshot)
+                    current_features = feature_controller.settings if detail.mode == 'live' else FeatureSettings.full()
+                    detail.resume_available = recovery.resolve_resume(
+                        detail, workspace, snapshot=snapshot, features=current_features) is not None
+                    detail.extra_rework_order_ids = recovery.available_rework(
+                        detail, snapshot, features=current_features)
                 finally:
                     workspace.lock.release()
         return detail
@@ -822,7 +848,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             workspace = WorkspaceManager(detail.workspace_path)
             try:
                 plan = recovery.resolve_resume(detail, workspace, review_command=review_command, extra=extra,
-                                               qa_recheck=qa_recheck)
+                                               qa_recheck=qa_recheck, features=feature_controller.settings)
             except WorkspaceChangedError as exc:
                 raise HTTPException(409, str(exc)) from exc
             if not plan:

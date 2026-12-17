@@ -8,6 +8,7 @@ from pydantic import Field
 
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.harness_rpc import HarnessTimeout
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.spec_review import review_targets, saved_disputes
@@ -253,8 +254,11 @@ def pending_rework(detail: m.ProjectDetailResponse, snapshot: str,
     return result if result.repairs else None
 
 
-def available_rework(detail: m.ProjectDetailResponse, snapshot: str) -> list[str]:
+def available_rework(detail: m.ProjectDetailResponse, snapshot: str, *,
+                     features: FeatureSettings | None = None) -> list[str]:
     """Advertise only grants that the resume endpoint would admit right now."""
+    if features is not None and not features.work_orders_enabled:
+        return []
     saved = _reviewed_batch(detail, snapshot)
     if not saved:
         return []
@@ -395,28 +399,43 @@ class ResumePlan:
 
 def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, *, snapshot: str | None = None,
                    review_command: str = "", extra: ExtraRework | None = None,
-                   qa_recheck: QARecheck | None = None) -> ResumePlan | None:
+                   qa_recheck: QARecheck | None = None,
+                   features: FeatureSettings | None = None) -> ResumePlan | None:
     """Select the same checkpoint for display, request admission and execution under the lock."""
+    flags = features or FeatureSettings.full()
     if qa_recheck:
+        if not flags.qa_enabled or not flags.work_orders_enabled:
+            raise WorkspaceChangedError("测试（QA）或工单系统已停用，当前不支持 QA 补验")
         check = _validate_qa_recheck(detail, workspace, qa_recheck)
         if not check or extra or review_command:
             raise WorkspaceChangedError("只读补验必须匹配原 QA 工单、终审、授权清单及候选快照")
         return ResumePlan("qa_recheck", [check.order], recheck=check)
+    if extra and not flags.work_orders_enabled:
+        raise WorkspaceChangedError("工单系统与返工流程已停用，请先重新开启工单系统或重新规划")
 
     if snapshot is None:
         snapshot = workspace.compute_snapshot()
+    disabled = flags.disabled_roles
     if not extra and can_resume_review(detail, snapshot):
+        if any(a.role_id in disabled for a in detail.brief.selected_members):
+            return None
         return ResumePlan("review", detail.brief.selected_members)
     if review_command:
         raise WorkspaceChangedError("当前没有可直接恢复的技术评审，请核对工作区与待决事项")
     if not extra and can_resume_planning(detail, snapshot):
+        if any(a.role_id in disabled for a in detail.brief.selected_members):
+            return None
         return ResumePlan("planning", detail.brief.selected_members)
-    if repair := pending_rework(detail, snapshot, extra):
+    if flags.work_orders_enabled and (repair := pending_rework(detail, snapshot, extra)):
         _, active = detail.view.current_batch(detail.events)
+        if any(o.role_id in disabled for o in active if o.order_id in repair.repairs or o.order_id in repair.reverify):
+            return None
         return ResumePlan("rework", active, repair=repair)
     if extra:
         raise WorkspaceChangedError("请核对当前终审、候选快照和已暂停的原工单。QA 要求同时修复的依赖需一起选择。")
     orders = resume_orders(detail, snapshot)
+    if any(o.role_id in disabled for o in orders):
+        return None
     return ResumePlan("orders", orders) if orders else None
 
 
@@ -425,7 +444,8 @@ def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None 
     # Re-read after acquiring the workspace lock: another project may have
     # changed the files while this request was waiting for its execution lane.
     detail = pm.store.get_project_detail(pid)
-    decision = resolve_resume(detail, pm.workspace, review_command=review_command, extra=extra, qa_recheck=qa_recheck)
+    decision = resolve_resume(detail, pm.workspace, review_command=review_command, extra=extra,
+                              qa_recheck=qa_recheck, features=getattr(pm, "features", None))
     if not decision:
         raise WorkspaceChangedError("没有可安全恢复的断点，或工作区已变更")
     if decision.recheck:

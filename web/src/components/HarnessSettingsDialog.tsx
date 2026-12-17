@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { Copy, ExternalLink, LogIn, SlidersHorizontal, Waypoints } from "lucide-react";
+import { Copy, ExternalLink, LogIn, SlidersHorizontal, ToggleLeft, Waypoints } from "lucide-react";
 import { checkEngine, harnessLogin } from "../api/client";
-import type { HarnessLogin, HarnessesResponse, HarnessStatus, UpdateCustomAPIPayload } from "../types/api";
+import type { FeatureSettings, HarnessLogin, HarnessesResponse, HarnessStatus, UpdateCustomAPIPayload } from "../types/api";
 import { CloseIcon, RefreshIcon } from "./Icons";
 import { ConcurrencyForm } from "./ConcurrencyForm";
+import { FeaturesForm } from "./FeaturesForm";
 
 export function Readiness({ status }: { status?: HarnessStatus }) {
   if (!status) return <span className="chip">待检测</span>;
@@ -41,12 +42,15 @@ interface Props {
   onRefresh: () => void;
   onClose: () => void;
   onSave: (payload: UpdateCustomAPIPayload) => Promise<void>;
+  onFeaturesChange?: (settings: FeatureSettings) => void;
 }
 
-export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh, onClose, onSave }: Props) {
+export function HarnessSettingsDialog({
+  engines, probing, probeError, onRefresh, onClose, onSave, onFeaturesChange,
+}: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [saving, setSaving] = useState(false);
-  const [limits, setLimits] = useState(false);
+  const [page, setPage] = useState<"engines" | "limits" | "features">("engines");
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -59,12 +63,14 @@ export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh,
       <button className="icon-btn" aria-label="关闭" disabled={saving} onClick={onClose}><CloseIcon /></button>
     </div>
     <div className="segment-row engine-pages" role="group" aria-label="配置类别">
-      <button className="segment-btn" disabled={saving} aria-pressed={!limits} onClick={() => setLimits(false)}>
+      <button className="segment-btn" disabled={saving} aria-pressed={page === "engines"} onClick={() => setPage("engines")}>
         <Waypoints size={14}/>引擎与 API</button>
-      <button className="segment-btn" disabled={saving} aria-pressed={limits} onClick={() => setLimits(true)}>
+      <button className="segment-btn" disabled={saving} aria-pressed={page === "limits"} onClick={() => setPage("limits")}>
         <SlidersHorizontal size={14}/>并发设置</button>
+      <button className="segment-btn" disabled={saving} aria-pressed={page === "features"} onClick={() => setPage("features")}>
+        <ToggleLeft size={14}/>模块开关</button>
     </div>
-    <div hidden={limits}>
+    <div hidden={page !== "engines"}>
     <section className="dialog-body">
       <div className="engine-row">
         <strong className="field-label">本机 Sub-Agent 检测</strong>
@@ -88,7 +94,8 @@ export function HarnessSettingsDialog({ engines, probing, probeError, onRefresh,
     </section>
     {engines && <APIForm data={engines} {...{onSave, saving, setSaving, probing}} />}
     </div>
-    <ConcurrencyForm active={limits} saving={saving} setSaving={setSaving}/>
+    <ConcurrencyForm active={page === "limits"} saving={saving} setSaving={setSaving}/>
+    <FeaturesForm active={page === "features"} saving={saving} setSaving={setSaving} onSaved={onFeaturesChange}/>
   </dialog>;
 }
 

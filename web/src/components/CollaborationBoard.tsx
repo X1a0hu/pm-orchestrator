@@ -3,7 +3,7 @@ import {
   ArrowLeft, ArrowRight, ArrowRightLeft, ChevronDown, ChevronRight, CircleAlert,
   GitPullRequestArrow, ListChecks, MessagesSquare, Network, Radio, Search, UsersRound,
 } from "lucide-react";
-import type { ProjectDetailResponse, ProjectSummary } from "../types/api";
+import type { FeatureSettings, ProjectDetailResponse, ProjectSummary } from "../types/api";
 import { collaboration, groups, type BoardData, type Exchange } from "../utils/collaboration";
 import { activityAction, formatTime, statusLabel } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
@@ -12,6 +12,7 @@ import { ReworkCard, type GrantRework } from "./ReworkCard";
 
 interface BoardProps {
   onGrant: GrantRework;
+  features?: FeatureSettings;
   detail: ProjectDetailResponse | null;
   projects: ProjectSummary[];
   connected: boolean;
@@ -23,9 +24,10 @@ interface BoardProps {
   onApproval: () => void;
 }
 
-function FlowMap({data, member, onFocus}: {
+function FlowMap({data, member, workOrdersEnabled, onFocus}: {
   data: BoardData;
   member: string;
+  workOrdersEnabled: boolean;
   onFocus: (id: string, target?: string) => void;
 }) {
   const {interactions, name, roles, state} = data;
@@ -99,7 +101,7 @@ function FlowMap({data, member, onFocus}: {
           {name(from)} <ArrowRight size={14} /> {name(to)} <small>{count} 次</small>
         </button>)}
       </div>}
-      {data.dependencies.length > 0 && <details className="board-dependencies">
+      {workOrdersEnabled && data.dependencies.length > 0 && <details className="board-dependencies">
         <summary>本轮工单依赖</summary>
         {data.dependencies.map(({order, upstream}) => <p key={order.order_id}>
           <strong>{name(order.instance_id)}</strong> 依赖 {upstream.map(u =>
@@ -131,8 +133,8 @@ function ExchangeRow({item, name}: {item: Exchange; name: BoardData["name"]}) {
   );
 }
 
-function ActivityFeed({data, member, target, onReset}: {
-  data: BoardData; member: string; target?: string; onReset: () => void;
+function ActivityFeed({data, member, target, workOrdersEnabled, onReset}: {
+  data: BoardData; member: string; target?: string; workOrdersEnabled: boolean; onReset: () => void;
 }) {
   const [group, setGroup] = useState("");
   const [query, setQuery] = useState("");
@@ -160,7 +162,8 @@ function ActivityFeed({data, member, target, onReset}: {
       }}>清除筛选</button>}
     </div>
     <div className="feed-filters">
-      <label><Search size={15} /><input type="search" className="input" placeholder="搜索成员、内容、工单"
+      <label><Search size={15} /><input type="search" className="input"
+        placeholder={workOrdersEnabled ? "搜索成员、内容、工单" : "搜索成员、内容"}
         aria-label="搜索交互记录" value={query} onChange={e => {setQuery(e.target.value); setLimit(30);}} /></label>
       <select className="select" aria-label="筛选交互类型" value={group}
         onChange={e => {setGroup(e.target.value); setLimit(30);}}>
@@ -179,8 +182,9 @@ function ActivityFeed({data, member, target, onReset}: {
   </section>;
 }
 
-function BoardContent({detail, onOrders, onApproval}: {
+function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
   detail: ProjectDetailResponse;
+  workOrdersEnabled: boolean;
   onOrders: () => void;
   onApproval: () => void;
 }) {
@@ -188,14 +192,14 @@ function BoardContent({detail, onOrders, onApproval}: {
   const [{member, target}, setFocus] = useState<{member: string; target?: string}>({member: ""});
   const {active, blocked, waiting, done, name} = data;
   const pending = detail.view.pending_approvals;
-  const paused = active.filter(o => detail.extra_rework_order_ids?.includes(o.order_id));
+  const paused = workOrdersEnabled ? active.filter(o => detail.extra_rework_order_ids?.includes(o.order_id)) : [];
   const needsAttention = new Set([...paused, ...blocked].map(o => o.order_id)).size;
   const working = active.filter(o => o.status === "in_progress");
   const latest = detail.events.at(-1);
-  const showChat = pending.length || detail.awaiting_input || !active.length || (detail.view.status === "blocked" && !needsAttention);
+  const showChat = !workOrdersEnabled || pending.length || detail.awaiting_input || !active.length || (detail.view.status === "blocked" && !needsAttention);
   const insight = pending.length ? `有 ${pending.length} 项操作等待你审批` :
     paused.length ? `${paused.map(o => name(o.instance_id)).join("、")} 已暂停返工，可在上方追加次数并复验` :
-    blocked.length ? `${blocked.map(o => name(o.instance_id)).join("、")} 的工单受阻` :
+    blocked.length ? `${blocked.map(o => name(o.instance_id)).join("、")} ${workOrdersEnabled ? "的工单受阻" : "执行受阻"}` :
     detail.view.status === "blocked" ? "当前流程受阻，请在对话中查看原因" :
     detail.awaiting_input ? "PM 正在等待你确认需求" :
     detail.view.status === "completed" ? "本轮交付已完成" :
@@ -205,8 +209,8 @@ function BoardContent({detail, onOrders, onApproval}: {
     <div className="board-metrics">
       <div><UsersRound size={16} />参与成员<strong>{data.roles.size}</strong></div>
       <div><ArrowRightLeft size={16} />智能体交互<strong>{data.interactions.length}</strong></div>
-      <div><ListChecks size={16} />本轮已提交<strong>{done.size}<small> / {active.length}</small></strong></div>
-      <div data-alert={!!needsAttention}><CircleAlert size={16} />{paused.length ? "待处理工单" : "受阻工单"}<strong>{needsAttention}</strong></div>
+      <div><ListChecks size={16} />{workOrdersEnabled ? "本轮已提交" : "本轮已完成"}<strong>{done.size}<small> / {active.length}</small></strong></div>
+      <div data-alert={!!needsAttention}><CircleAlert size={16} />{workOrdersEnabled ? (paused.length ? "待处理工单" : "受阻工单") : "异常任务"}<strong>{needsAttention}</strong></div>
     </div>
     <aside className="board-insight" aria-label="当前协作状态">
       <div className="board-insight-title">
@@ -219,19 +223,20 @@ function BoardContent({detail, onOrders, onApproval}: {
         最近活动 · {name(latest.actor)} · {activityAction(latest)} · {formatTime(latest.created_at)}
       </p>}
       {blocked.map(o => <details key={o.order_id}><summary>{name(o.instance_id)} · 阻塞原因</summary>
-        <p>{o.blocked_reason || "工单未记录具体原因。"}</p></details>)}
-      {waiting.map(({order, upstream}) => <p key={order.order_id}>{name(order.instance_id)} 等待 {
+        <p>{o.blocked_reason || "未记录具体原因。"}</p></details>)}
+      {workOrdersEnabled && waiting.map(({order, upstream}) => <p key={order.order_id}>{name(order.instance_id)} 等待 {
         upstream.filter(u => !u.submitted).map(u => name(u.id)).join("、")} 提交工单</p>)}
     </aside>
     <div className="board-grid">
-      <FlowMap data={data} member={member} onFocus={(member, target) => setFocus({member, target})} />
+      <FlowMap data={data} member={member} workOrdersEnabled={workOrdersEnabled} onFocus={(member, target) => setFocus({member, target})} />
       <ActivityFeed key={JSON.stringify([member, target])} data={data} member={member} target={target}
-        onReset={() => setFocus({member: ""})} />
+        workOrdersEnabled={workOrdersEnabled} onReset={() => setFocus({member: ""})} />
     </div>
   </>;
 }
 
-export function CollaborationBoard({detail, projects, connected, onMenu, onNew, onChat, onOrders, onApproval, onSelect, onGrant}: BoardProps) {
+export function CollaborationBoard({detail, features, projects, connected, onMenu, onNew, onChat, onOrders, onApproval, onSelect, onGrant}: BoardProps) {
+  const workOrdersEnabled = features?.work_orders_enabled ?? true;
   return <section className="main-stage collaboration-board" aria-label="智能看板">
     <header className="stage-header">
       <div className="stage-header-left">
@@ -252,8 +257,8 @@ export function CollaborationBoard({detail, projects, connected, onMenu, onNew, 
             </select>
             <span className="chip">{statusLabel(detail.view.status)}</span>
           </div>
-          <ReworkCard detail={detail} onGrant={onGrant} />
-          <BoardContent detail={detail} onOrders={onOrders} onApproval={onApproval} />
+          {workOrdersEnabled && <ReworkCard detail={detail} onGrant={onGrant} />}
+          <BoardContent detail={detail} workOrdersEnabled={workOrdersEnabled} onOrders={onOrders} onApproval={onApproval} />
         </> : <div className="board-empty">
           <Network size={32} /><h2>还没有可查看的会话</h2>
           <p>新建会话后，即可在这里追踪 PM 和各成员的协作。</p>

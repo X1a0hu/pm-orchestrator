@@ -179,6 +179,7 @@ export function Sidebar({
   }, [teamRoster, needle]);
 
 
+  const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
   const pmNeedsAttention =
     detail?.workflow.mode === "execute" &&
     (detail.view.status === "clarifying" ||
@@ -261,7 +262,11 @@ export function Sidebar({
         <div className="roster-group">
           <div className="roster-group-head">
             <span>主协调频道</span>
-            {detail?.workflow.mode === "execute" && <span className="mono-xs">步骤 {detail.current_step}/5</span>}
+            {detail?.workflow.mode === "execute" && (
+              <span className="mono-xs">
+                {workOrdersEnabled || detail.mode === "demo" ? `步骤 ${detail.current_step}/5` : "轻量执行"}
+              </span>
+            )}
           </div>
           <button
             type="button"
@@ -419,20 +424,22 @@ export function Sidebar({
           onClick={() => { onSelectView("board"); onCloseMobile(); }}>
           <Network size={15} /><span>智能看板</span>
         </button>
-        <button
-          type="button"
-          className={activeView === "tasks" ? "nav-row is-active" : "nav-row"}
-          onClick={() => {
-            onSelectView("tasks");
-            onCloseMobile();
-          }}
-        >
-          <TasksIcon size={15} />
-          <span>工单与进度</span>
-          <span className="nav-row-badge">
-            {detail?.view.work_orders.length ?? 0}
-          </span>
-        </button>
+        {workOrdersEnabled && (
+          <button
+            type="button"
+            className={activeView === "tasks" ? "nav-row is-active" : "nav-row"}
+            onClick={() => {
+              onSelectView("tasks");
+              onCloseMobile();
+            }}
+          >
+            <TasksIcon size={15} />
+            <span>工单与进度</span>
+            <span className="nav-row-badge">
+              {detail?.view.work_orders.length ?? 0}
+            </span>
+          </button>
+        )}
 
         <button
           type="button"
