@@ -19,6 +19,16 @@ const modules: Array<{
     description: "关闭后在规划、咨询与派发中屏蔽 qa，并跳过独立 QA 核验门控。",
   },
   {
+    key: "security_enabled",
+    label: "安全审查员（Security）",
+    description: "关闭后在规划、咨询与派发中屏蔽 security，跳过独立安全与合规审计。",
+  },
+  {
+    key: "docs_enabled",
+    label: "文档工程师（Docs）",
+    description: "关闭后在规划、咨询与派发中屏蔽 docs，文档更新可由研发直接完成。",
+  },
+  {
     key: "work_orders_enabled",
     label: "工单系统与多轮返工（Work Orders）",
     description: "关闭后隐藏工单页并停用自动/追加返工循环，改为轻量直接执行。",

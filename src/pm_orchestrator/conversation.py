@@ -16,7 +16,7 @@ from pm_orchestrator.agent_runner import _messages, _role_catalog
 from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
-from pm_orchestrator.orchestrator import _is_verifier, _overlaps, _scope_roots
+from pm_orchestrator.orchestrator import _is_test_only_scope, _is_verifier, _overlaps, _scope_roots
 from pm_orchestrator.policy import review_paths
 from pm_orchestrator.workspace import _sensitive, normalize_relative
 
@@ -254,7 +254,13 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
         return result
 
     context = dict(shared, available_roles=_role_catalog(pm.registry.list_roles()))
+    features = getattr(pm, "features", FeatureSettings.full())
     instruction = _FOLLOW_UP if follow_up else _PM
+    if not follow_up and (features.lightweight_execution or not features.qa_enabled):
+        instruction += (
+            "当前已停用独立测试（QA）与工单返工流程：计划聚焦功能实现与必要改动，"
+            "不要设计独立的测试/验收阶段、多视口浏览器截图取证或专门的测试角色。"
+        )
     result = ask("pm", context, Reply, instruction)
     roles = [r for r in dict.fromkeys(result.consult) if r != "pm" and pm.registry.has(r)]
     if roles:
@@ -341,7 +347,18 @@ def _prepare_team(registry, brief: m.RequirementBrief,
     if not writers:
         return False
     if flags.lightweight_execution:
-        # In lightweight mode, keep only enabled execution writers and normalize disabled verifiers.
+        # Merge test-only writers into the primary writer so they never run in parallel on stale code.
+        primary = [w for w in writers if not _is_test_only_scope(w.write_scope)]
+        test_only = [w for w in writers if _is_test_only_scope(w.write_scope)]
+        if primary and test_only:
+            lead = primary[0]
+            lead.write_scope = list(dict.fromkeys([*lead.write_scope, *(p for t in test_only for p in t.write_scope)]))
+            lead.deliverable_owner_for = list(dict.fromkeys([
+                *lead.deliverable_owner_for, *(cid for t in test_only for cid in t.deliverable_owner_for)
+            ]))
+            writers = primary
+        for writer in writers:
+            writer.review_focus = []
         brief.selected_members = writers
         fallback = writers[0].role_id
         for criterion in brief.acceptance_criteria:
@@ -349,6 +366,16 @@ def _prepare_team(registry, brief: m.RequirementBrief,
                 criterion.verifiable_by = fallback
         return True
     if not flags.qa_enabled:
+        primary = [w for w in writers if not _is_test_only_scope(w.write_scope)]
+        test_only = [w for w in writers if _is_test_only_scope(w.write_scope)]
+        if primary and test_only:
+            lead = primary[0]
+            lead.write_scope = list(dict.fromkeys([*lead.write_scope, *(p for t in test_only for p in t.write_scope)]))
+            lead.deliverable_owner_for = list(dict.fromkeys([
+                *lead.deliverable_owner_for, *(cid for t in test_only for cid in t.deliverable_owner_for)
+            ]))
+            dropped = {t.instance_id for t in test_only}
+            brief.selected_members = [a for a in brief.selected_members if a.instance_id not in dropped]
         fallback = writers[0].role_id
         for criterion in brief.acceptance_criteria:
             if criterion.verifiable_by.strip().casefold() in flags.disabled_roles:
@@ -460,13 +487,15 @@ def execute(pm, pid: str, plan: m.DraftPlan):
     pm._event(pid, "plan.dispatching", revision=plan.revision)
     approved = f"仅执行以下已确认计划，不扩大范围：\n{plan.content}\n写入范围：{plan.write_scope}"
     if features.lightweight_execution:
-        request = (approved + "\n当前为轻量直接执行模式（已停用运维、测试和工单返工流程）。"
-                   "请只从可用角色中选择负责实现的交付人，保留计划中的验收项，"
-                   "仅在写入范围和目标互相独立时拆分，每人的 deliverable_owner_for 填验收项 ID，"
+        request = (approved + "\n当前为轻量直接执行模式（已停用工单返工流程及未启用角色）。"
+                   "默认只选 1 名实现成员统一完成本次计划范围内的代码与必要测试修改。"
+                   "严禁用 implementer 拆分专门的测试/验收/取证成员（如 implementer-tests），"
+                   "禁止把测试文件和业务代码拆给两个并行成员。"
+                   "仅当存在真正互不依赖的业务模块时才拆分，每人的 deliverable_owner_for 填验收项 ID，"
                    "不要选择已停用角色，不要重复访谈。")
     elif not features.qa_enabled:
         request = (approved + "\n直接派工，保留计划中的验收项和风险。当前已停用测试（QA）角色，"
-                   "请从可用角色中选择交付人，仅在写入范围和验收项互相独立时拆分，"
+                   "禁止用 implementer 拆分专门的测试/验收成员，测试文件更新归入对应开发成员一起处理。"
                    "每人的 deliverable_owner_for 填验收项 ID，不要选择已停用角色，不要重复访谈。")
     else:
         request = (approved + "\n直接派工，保留计划中的验收项和风险。简单任务只选一名交付人和独立 QA，"

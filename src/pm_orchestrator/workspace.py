@@ -423,15 +423,21 @@ class WorkspaceManager:
     @_locked
     def write_file(self, relative_path: str, content: str, *, write_scope: list[str],
                    shared_file_owners: dict[str, str] | None = None, instance_id: str | None = None) -> str:
+        return self.write_bytes(relative_path, content.encode('utf-8'), write_scope=write_scope,
+                                shared_file_owners=shared_file_owners, instance_id=instance_id)
+
+    @_locked
+    def write_bytes(self, relative_path: str, content: bytes, *, write_scope: list[str],
+                    shared_file_owners: dict[str, str] | None = None, instance_id: str | None = None) -> str:
         name = normalize_relative(relative_path)
         path = self._writable(name, write_scope, shared_file_owners, instance_id)
         existing = path.stat() if path.exists() else None
         if existing:
             self._remember(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Replace in place only after the full UTF-8 write has succeeded.
+        # Replace in place only after the full write has succeeded.
         with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as temp:
-            temp.write(content.encode('utf-8'))
+            temp.write(content)
             temp.close()
             if existing:
                 os.chmod(temp.name, stat.S_IMODE(existing.st_mode))

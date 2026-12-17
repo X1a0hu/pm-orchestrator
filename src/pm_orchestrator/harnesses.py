@@ -456,21 +456,36 @@ class StagingWorkspace:
         self.temp.cleanup()
 
 
+_PROMOTABLE_BINARY_SUFFIXES = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".bmp", ".avif",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".pdf", ".mp3", ".mp4", ".webm", ".ogg", ".wav",
+})
+_MAX_BINARY_PROMOTE_BYTES = 16 * 1024 * 1024
+
+
 class PromotionGate:
     @staticmethod
     def promote(staging_root: Path, staging_before: dict[str, str], real_workspace: WorkspaceManager,
                 real_base_files: dict[str, str], order: m.WorkOrder, spec: m.UnifiedSpec, phase: Phase):
-        after, writes = {}, {}
+        after, writes, binary_writes = {}, {}, {}
         for name, path, mode in _files(staging_root, reject=True):
             data = path.read_bytes()
             after[name] = hashlib.sha256(data).hexdigest()
             if staging_before.get(name) != after[name]:
                 try:
+                    if b"\0" in data:
+                        raise UnicodeDecodeError("utf-8", data, 0, 1, "nul byte")
                     writes[name] = (data.decode("utf-8"), mode)
                 except UnicodeDecodeError:
-                    raise PolicyViolationError(f"Only UTF-8 edits can be promoted: {name}") from None
+                    suffix = Path(name).suffix.lower()
+                    if suffix not in _PROMOTABLE_BINARY_SUFFIXES:
+                        raise PolicyViolationError(f"Only UTF-8 edits can be promoted: {name}") from None
+                    if len(data) > _MAX_BINARY_PROMOTE_BYTES:
+                        raise PolicyViolationError(f"Binary asset exceeds size limit: {name}") from None
+                    binary_writes[name] = (data, mode & 0o666)
         deleted = staging_before.keys() - after.keys()
-        changed = sorted(writes.keys() | deleted)
+        changed = sorted(writes.keys() | binary_writes.keys() | deleted)
         if not changed:
             return []
         if not order.write_scope or phase == Phase.RELEASE:
@@ -493,6 +508,9 @@ class PromotionGate:
             for name, (content, mode) in writes.items():
                 real_workspace.write_file(name, content, **permissions)
                 targets[name].chmod(mode & 0o777)
+            for name, (content, mode) in binary_writes.items():
+                real_workspace.write_bytes(name, content, **permissions)
+                targets[name].chmod(mode & 0o666)
             for name in deleted:
                 real_workspace.delete_file(name, expected_sha256=staging_before[name], **permissions)
         return changed

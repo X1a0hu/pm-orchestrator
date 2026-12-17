@@ -22,8 +22,10 @@ def test_default_features_disable_devops_qa_and_work_orders(tmp_path, monkeypatc
     defaults = FeatureSettings()
     assert defaults.devops_enabled is False
     assert defaults.qa_enabled is False
+    assert defaults.security_enabled is False
+    assert defaults.docs_enabled is False
     assert defaults.work_orders_enabled is False
-    assert defaults.disabled_roles == frozenset({"devops", "qa"})
+    assert defaults.disabled_roles == frozenset({"devops", "qa", "security", "docs"})
     assert defaults.lightweight_execution is True
 
     with TestClient(server.create_app(tmp_path)) as client:
@@ -31,20 +33,19 @@ def test_default_features_disable_devops_qa_and_work_orders(tmp_path, monkeypatc
         assert cfg["features"] == {
             "devops_enabled": False,
             "qa_enabled": False,
+            "security_enabled": False,
+            "docs_enabled": False,
             "work_orders_enabled": False,
         }
         feat = client.get("/api/features").json()
         assert feat["settings"] == cfg["features"]
         role_ids = {r["id"] for r in client.get("/api/roles").json()["roles"]}
-        assert "devops" not in role_ids
-        assert "qa" not in role_ids
-        assert {"pm", "implementer", "ui", "architect", "security", "docs"} <= role_ids
+        assert role_ids == {"pm", "implementer", "ui", "architect"}
 
     assert main(["roles", "--workspace", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     listed = {line.split("\t")[0] for line in out.strip().splitlines() if line.strip()}
-    assert "devops" not in listed and "qa" not in listed
-    assert {"pm", "implementer"} <= listed
+    assert listed == {"pm", "implementer", "ui", "architect"}
 
 
 def test_put_features_persists_and_restores_roles(tmp_path, monkeypatch):
@@ -53,32 +54,48 @@ def test_put_features_persists_and_restores_roles(tmp_path, monkeypatch):
         res = client.put("/api/features", json={
             "devops_enabled": True,
             "qa_enabled": True,
+            "security_enabled": True,
+            "docs_enabled": True,
             "work_orders_enabled": True,
         })
         assert res.status_code == 200
         assert res.json()["settings"] == {
             "devops_enabled": True,
             "qa_enabled": True,
+            "security_enabled": True,
+            "docs_enabled": True,
             "work_orders_enabled": True,
         }
         role_ids = {r["id"] for r in client.get("/api/roles").json()["roles"]}
-        assert {"devops", "qa"} <= role_ids
+        assert {"devops", "qa", "security", "docs"} <= role_ids
 
     # Restart app: saved features.json must persist.
     assert (tmp_path / ".pm-agent" / "features.json").is_file()
     with TestClient(server.create_app(tmp_path)) as client:
         assert client.get("/api/features").json()["settings"]["work_orders_enabled"] is True
-        assert {"devops", "qa"} <= {r["id"] for r in client.get("/api/roles").json()["roles"]}
+        assert {"devops", "qa", "security", "docs"} <= {r["id"] for r in client.get("/api/roles").json()["roles"]}
 
         # Soft-disable again.
         res = client.put("/api/features", json={
             "devops_enabled": False,
             "qa_enabled": False,
+            "security_enabled": False,
+            "docs_enabled": False,
             "work_orders_enabled": False,
         })
         assert res.status_code == 200
         role_ids = {r["id"] for r in client.get("/api/roles").json()["roles"]}
-        assert "devops" not in role_ids and "qa" not in role_ids
+        assert role_ids == {"pm", "implementer", "ui", "architect"}
+
+    # Backward compatibility: legacy 3-key features.json defaults new flags to False.
+    (tmp_path / ".pm-agent" / "features.json").write_text(
+        json.dumps({"devops_enabled": False, "qa_enabled": False, "work_orders_enabled": False}),
+        encoding="utf-8",
+    )
+    with TestClient(server.create_app(tmp_path)) as client:
+        settings = client.get("/api/features").json()["settings"]
+        assert settings["security_enabled"] is False
+        assert settings["docs_enabled"] is False
 
 
 def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp_path, monkeypatch):
@@ -99,7 +116,8 @@ def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp
         def discussion(self, pid, role, actor, messages, schema, images, session):
             payload = json.loads(messages[-1]["content"])
             seen_roles["discussion"] = {r["id"] for r in payload["available_roles"]}
-            return schema(reply="已整理计划", plan="更新接口和部署文件", write_scope=["api/**", "Dockerfile"])
+            return schema(reply="已整理计划", plan="更新接口、鉴权、文档和部署文件",
+                          write_scope=["api/**", "auth/**", "Dockerfile", "README.md"])
 
         def run_pm_intake(self, *, project_id, user_request, available_roles, workspace_files):
             calls.append("intake")
@@ -109,16 +127,16 @@ def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp
                 user_request=user_request,
                 summary="更新接口与容器配置",
                 acceptance_criteria=[
-                    m.AcceptanceCriterion(id="AC1", description="更新 api/routes.py 与 Dockerfile", verifiable_by="qa"),
+                    m.AcceptanceCriterion(id="AC1", description="更新 api/routes.py、auth/rbac.py 与 Dockerfile", verifiable_by="qa"),
                 ],
-                risk_signals=[m.RiskCategory.CORE_FLOW, m.RiskCategory.SHARED_CONTRACT],
+                risk_signals=[m.RiskCategory.CORE_FLOW, m.RiskCategory.SHARED_CONTRACT, m.RiskCategory.SECURITY_AUTH],
                 selected_members=[
                     m.RoleAssignment(
                         instance_id="backend",
                         role_id="implementer",
                         deliverable_owner_for=["AC1"],
-                        write_scope=["api/**", "Dockerfile"],
-                        rationale="实现接口与镜像配置改动",
+                        write_scope=["api/**", "auth/**", "Dockerfile", "README.md"],
+                        rationale="实现接口、鉴权与镜像配置改动",
                     )
                 ],
             )
@@ -136,6 +154,8 @@ def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp
             assert work_order.max_reworks == 0
             base = self.workspace.capture_file_hashes()
             self.workspace.write_file("api/routes.py", "def ok(): return 200\n",
+                                      write_scope=work_order.write_scope, instance_id=work_order.instance_id)
+            self.workspace.write_file("auth/rbac.py", "ALLOW = True\n",
                                       write_scope=work_order.write_scope, instance_id=work_order.instance_id)
             self.workspace.write_file("Dockerfile", "FROM python:3.12\n",
                                       write_scope=work_order.write_scope, instance_id=work_order.instance_id)
@@ -174,16 +194,14 @@ def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp
             project_id="lite", mode="live", user_request="改接口和 Dockerfile", sync=True))
         created.raise_for_status()
         plan = created.json()["workflow"]["plan"]
-        assert "devops" not in seen_roles["discussion"]
-        assert "qa" not in seen_roles["discussion"]
+        assert not ({"devops", "qa", "security", "docs"} & seen_roles["discussion"])
 
         executed = client.post("/api/projects/lite/execute", json=dict(plan=plan, sync=True))
         executed.raise_for_status()
         detail = executed.json()
 
         assert calls == ["intake", "implementer"]
-        assert "devops" not in seen_roles["intake"]
-        assert "qa" not in seen_roles["intake"]
+        assert not ({"devops", "qa", "security", "docs"} & seen_roles["intake"])
         assert detail["view"]["status"] == "completed"
         assert detail["view"]["code_accepted"] is True
         assert detail["extra_rework_order_ids"] == []
@@ -410,10 +428,132 @@ def test_offline_demo_remains_functional_when_live_features_disabled(tmp_path, m
 
 
 def test_role_registry_soft_disable_preserves_builtin_definitions():
-    registry = RoleRegistry.load_default(disabled_roles={"devops", "qa"})
-    assert not registry.has("devops")
-    assert not registry.has("qa")
-    assert registry.has("devops", include_disabled=True)
-    assert registry.has("qa", include_disabled=True)
+    registry = RoleRegistry.load_default(disabled_roles={"devops", "qa", "security", "docs"})
+    for role_id in ("devops", "qa", "security", "docs"):
+        assert not registry.has(role_id)
+        assert registry.has(role_id, include_disabled=True)
     assert len(registry.list_roles(include_disabled=True)) == 8
-    assert len(registry.list_roles()) == 6
+    assert {r.id for r in registry.list_roles()} == {"pm", "implementer", "ui", "architect"}
+
+
+def test_promotion_gate_allows_safe_binary_web_assets_and_rejects_unknown_binaries(tmp_path):
+    from pm_orchestrator import harnesses as h
+    from pm_orchestrator.interfaces import PolicyViolationError
+    from pm_orchestrator.workspace import WorkspaceManager
+
+    ws = WorkspaceManager(tmp_path)
+    (tmp_path / "static").mkdir()
+    (tmp_path / "static/index.html").write_text("<h1>old</h1>\n", encoding="utf-8")
+    base = ws.capture_file_hashes()
+    spec = m.UnifiedSpec(
+        project_id="p", version=1, status=m.SpecStatus.LOCKED, summary="assets",
+        clauses=[m.SpecClause(clause_id="S1", title="assets", owner_instance_id="implementer-web", details="static")],
+        acceptance_criteria=[m.AcceptanceCriterion(id="AC1", description="assets", verifiable_by="implementer")],
+    )
+    order = m.WorkOrder(
+        order_id="o1", project_id="p", instance_id="implementer-web", role_id="implementer",
+        title="web", goal="rebuild", spec_version=1, base_snapshot=ws.snapshot_for(base),
+        write_scope=["static/**"],
+    )
+    webp_bytes = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00\x00\x00\x00\x00\xff\xfe"
+
+    with h.StagingWorkspace(ws) as stage:
+        (stage.root / "static/index.html").write_text("<h1>new</h1>\n", encoding="utf-8")
+        asset = stage.root / "static/peak.webp"
+        asset.write_bytes(webp_bytes)
+        asset.chmod(0o755)
+        changed = h.PromotionGate.promote(
+            stage.root, stage.staging_before, ws, base, order, spec, m.Phase.EXECUTION
+        )
+        assert changed == ["static/index.html", "static/peak.webp"]
+        promoted = tmp_path / "static/peak.webp"
+        assert promoted.read_bytes() == webp_bytes
+        assert (promoted.stat().st_mode & 0o111) == 0
+        cs = ws.build_changeset(base)
+        assert {p.path for p in cs.patches} == {"static/index.html", "static/peak.webp"}
+
+    base2 = ws.capture_file_hashes()
+    with h.StagingWorkspace(ws) as stage:
+        (stage.root / "static/payload.so").write_bytes(b"\x7fELF\x02\x01\x01\x00\xff")
+        with pytest.raises(PolicyViolationError, match="Only UTF-8 edits can be promoted"):
+            h.PromotionGate.promote(
+                stage.root, stage.staging_before, ws, base2, order, spec, m.Phase.EXECUTION
+            )
+    assert not (tmp_path / "static/payload.so").exists()
+
+
+def test_lightweight_mode_merges_disguised_parallel_test_implementer_into_primary(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "offline")
+    monkeypatch.delenv("PM_AUTH_TOKEN", raising=False)
+    executed_orders: list[tuple[str, list[str], list[str]]] = []
+
+    class SplitTestTeam:
+        def __init__(self, policy, workspace, harness_config, **kwargs):
+            self.workspace = workspace
+            self.harness_config = harness_config
+
+        def close(self):
+            pass
+
+        def discussion(self, pid, role, actor, messages, schema, images, session):
+            return schema(
+                reply="计划",
+                plan="重构静态页面并更新测试",
+                write_scope=["src/static", "tests/test_web.py", "tests/test_workbench.py"],
+            )
+
+        def run_pm_intake(self, *, project_id, user_request, available_roles, workspace_files):
+            return m.RequirementBrief(
+                project_id=project_id,
+                user_request=user_request,
+                summary="重构静态页面并更新测试",
+                acceptance_criteria=[
+                    m.AcceptanceCriterion(id="AC-01", description="重建前端页面", verifiable_by="implementer-web"),
+                    m.AcceptanceCriterion(id="AC-02", description="更新前端测试", verifiable_by="implementer-tests"),
+                ],
+                selected_members=[
+                    m.RoleAssignment(
+                        instance_id="implementer-web",
+                        role_id="implementer",
+                        deliverable_owner_for=["AC-01"],
+                        write_scope=["src/static"],
+                        rationale="实现新版前端",
+                    ),
+                    m.RoleAssignment(
+                        instance_id="implementer-tests",
+                        role_id="implementer",
+                        deliverable_owner_for=["AC-02"],
+                        write_scope=["tests/test_web.py", "tests/test_workbench.py"],
+                        rationale="独立回归测试与验收",
+                    ),
+                ],
+            )
+
+        def run_member_execution(self, *, spec, work_order, role, **kwargs):
+            executed_orders.append((work_order.instance_id, list(work_order.write_scope), list(work_order.criteria_ids)))
+            self.workspace.write_file("src/static/index.html", "<div>v2</div>\n",
+                                      write_scope=work_order.write_scope, instance_id=work_order.instance_id)
+            self.workspace.write_file("tests/test_web.py", "assert True\n",
+                                      write_scope=work_order.write_scope, instance_id=work_order.instance_id)
+            snap = self.workspace.compute_snapshot()
+            return m.Deliverable(
+                order_id=work_order.order_id, instance_id=work_order.instance_id, role_id=role.id,
+                spec_version=spec.version, base_snapshot=work_order.base_snapshot, result_snapshot=snap,
+                changed_files=["src/static/index.html", "tests/test_web.py"],
+                summary="已完成页面与测试同步更新", criteria_claimed=work_order.criteria_ids,
+            ), []
+
+    monkeypatch.setattr(server, "RoutingAgentRunner", SplitTestTeam)
+    with TestClient(server.create_app(tmp_path)) as client:
+        plan = client.post("/api/projects", json=dict(
+            project_id="merge-test", mode="live", user_request="重构前端", sync=True)).json()["workflow"]["plan"]
+        detail = client.post("/api/projects/merge-test/execute", json=dict(plan=plan, sync=True)).json()
+
+        assert detail["view"]["status"] == "completed"
+        assert detail["view"]["code_accepted"] is True
+        assert len(executed_orders) == 1
+        instance_id, scopes, criteria = executed_orders[0]
+        assert instance_id == "implementer-web"
+        assert scopes == ["src/static", "tests/test_web.py", "tests/test_workbench.py"]
+        assert criteria == ["AC-01", "AC-02"]
+

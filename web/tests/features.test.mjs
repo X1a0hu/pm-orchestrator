@@ -18,8 +18,20 @@ const { RightDrawer } = await vite.ssrLoadModule("/src/components/RightDrawer.ts
 const { CollaborationBoard } = await vite.ssrLoadModule("/src/components/CollaborationBoard.tsx");
 await vite.close();
 
-const disabledFeatures = { devops_enabled: false, qa_enabled: false, work_orders_enabled: false };
-const fullFeatures = { devops_enabled: true, qa_enabled: true, work_orders_enabled: true };
+const disabledFeatures = {
+  devops_enabled: false,
+  qa_enabled: false,
+  security_enabled: false,
+  docs_enabled: false,
+  work_orders_enabled: false,
+};
+const fullFeatures = {
+  devops_enabled: true,
+  qa_enabled: true,
+  security_enabled: true,
+  docs_enabled: true,
+  work_orders_enabled: true,
+};
 
 test("feature toggle API client reads and writes /api/features", async t => {
   const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ settings: disabledFeatures }));
@@ -132,7 +144,7 @@ test("ChatStage, RightDrawer and CollaborationBoard hide rework, work orders and
     config: { workspace: "/repo", llm: { configured: false, provider_mode: "unconfigured" }, demo_scenarios: [], features: disabledFeatures },
   }));
   assert.doesNotMatch(chatHtml, /每单自动返工上限/);
-  assert.match(chatHtml, /轻量直接执行模式/);
+  assert.match(chatHtml, /轻量直接执行模式（已停用运维、测试、安全审查、文档、工单返工/);
   assert.match(chatHtml, /确认并开工/);
 
   const execDetail = {

@@ -36,11 +36,19 @@ class FeatureSettings(StrictModel):
     model_config = ConfigDict(frozen=True, strict=True)
     devops_enabled: bool = False
     qa_enabled: bool = False
+    security_enabled: bool = False
+    docs_enabled: bool = False
     work_orders_enabled: bool = False
 
     @classmethod
     def full(cls) -> "FeatureSettings":
-        return cls(devops_enabled=True, qa_enabled=True, work_orders_enabled=True)
+        return cls(
+            devops_enabled=True,
+            qa_enabled=True,
+            security_enabled=True,
+            docs_enabled=True,
+            work_orders_enabled=True,
+        )
 
     @classmethod
     def from_env(cls) -> "FeatureSettings":
@@ -49,6 +57,8 @@ class FeatureSettings(StrictModel):
         return cls(
             devops_enabled=_env_bool("PM_ENABLE_DEVOPS", base.devops_enabled),
             qa_enabled=_env_bool("PM_ENABLE_QA", base.qa_enabled),
+            security_enabled=_env_bool("PM_ENABLE_SECURITY", base.security_enabled),
+            docs_enabled=_env_bool("PM_ENABLE_DOCS", base.docs_enabled),
             work_orders_enabled=_env_bool("PM_ENABLE_WORK_ORDERS", base.work_orders_enabled),
         )
 
@@ -59,6 +69,10 @@ class FeatureSettings(StrictModel):
             disabled.add("devops")
         if not self.qa_enabled:
             disabled.add("qa")
+        if not self.security_enabled:
+            disabled.add("security")
+        if not self.docs_enabled:
+            disabled.add("docs")
         return frozenset(disabled)
 
     @property

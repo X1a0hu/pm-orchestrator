@@ -544,6 +544,8 @@ export interface DemoScenarioMeta {
 export interface FeatureSettings {
   devops_enabled: boolean;
   qa_enabled: boolean;
+  security_enabled: boolean;
+  docs_enabled: boolean;
   work_orders_enabled: boolean;
 }
 

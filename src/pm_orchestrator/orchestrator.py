@@ -45,6 +45,25 @@ def _is_verifier(role: m.RoleManifest) -> bool:
     return m.Phase.VERIFICATION in role.phases and m.Phase.EXECUTION not in role.phases
 
 
+_TEST_DIRS = frozenset({"tests", "test", "__tests__", "e2e", "spec"})
+_TEST_FILE = re.compile(r"^(?:test_.+|.+_test\.[^.]+|.+\.(?:test|spec)\.[^.]+)$", re.IGNORECASE)
+
+
+def _is_test_only_scope(scopes: list[str]) -> bool:
+    if not scopes:
+        return False
+    for scope in scopes:
+        parts = [p for p in Path(normalize_relative(scope, pattern=True)).parts if p not in {"", "."}]
+        if not parts:
+            return False
+        if any(part.casefold() in _TEST_DIRS for part in parts):
+            continue
+        if _TEST_FILE.match(parts[-1]):
+            continue
+        return False
+    return True
+
+
 def _reassessed_qa_batches(previous, report, evidence, order, prior_ids, before):
     """Retain the original findings, but resolve an inconclusive aggregate after a full reinspection."""
     if (not previous or previous.verdict != m.AuditVerdict.BLOCKED or len(previous.rework_instructions) != 1
@@ -564,11 +583,20 @@ class PMOrchestrator:
                     batch_base_files=self.workspace.capture_file_hashes(),
                     batch_base_snapshot=self.workspace.compute_snapshot())
         implemented = []
+        source_orders = []
         active_members = [
             member for member in members
             if member.role_id not in self.features.disabled_roles and self.registry.has(member.role_id)
         ]
-        for member in sorted(active_members, key=lambda a: _is_verifier(self.registry.get(a.role_id))):
+
+        def _order_priority(member: m.RoleAssignment) -> tuple[int, int]:
+            role = self.registry.get(member.role_id)
+            verifier = _is_verifier(role)
+            if verifier:
+                return (2, 0)
+            return (1 if _is_test_only_scope(member.write_scope) else 0, 0)
+
+        for member in sorted(active_members, key=_order_priority):
             role = self.registry.get(member.role_id)
             verifier = _is_verifier(role)
             if self.features.lightweight_execution and verifier:
@@ -588,10 +616,14 @@ class PMOrchestrator:
                     and (m.RiskCategory.PRODUCTION_RELEASE in brief.risk_signals
                          or any(w in goal.lower() for w in ("deploy", "release", "部署", "发布", "上线")))):
                 phase, goal = m.Phase.RELEASE, f"受控 release：{goal}"
-            order = self._order(spec, member, goal, ids, phase, implemented.copy() if verifier else [],
+            test_only = not verifier and phase == m.Phase.EXECUTION and _is_test_only_scope(member.write_scope)
+            deps = implemented.copy() if verifier else (source_orders.copy() if test_only else [])
+            order = self._order(spec, member, goal, ids, phase, deps,
                                 read_only=verifier and not role.default_write_scope)
             if not verifier and phase != m.Phase.RELEASE:
                 implemented.append(order.order_id)
+                if not test_only:
+                    source_orders.append(order.order_id)
 
     def _active_orders(self, pid: str) -> list[m.WorkOrder]:
         _, orders = self.get_status(pid).current_batch(self.store.list_events(pid))

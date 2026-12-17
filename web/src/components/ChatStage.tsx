@@ -155,10 +155,14 @@ export function ChatStage({
   const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
   const devopsEnabled = config?.features?.devops_enabled ?? true;
   const qaEnabled = config?.features?.qa_enabled ?? true;
+  const securityEnabled = config?.features?.security_enabled ?? true;
+  const docsEnabled = config?.features?.docs_enabled ?? true;
   const lightweight = live && !workOrdersEnabled;
   const disabledModuleNames = [
     !devopsEnabled && "运维",
     !qaEnabled && "测试",
+    !securityEnabled && "安全审查",
+    !docsEnabled && "文档",
     !workOrdersEnabled && "工单返工",
   ].filter(Boolean) as string[];
   const [selectedMode, setSelectedMode] = useState<DialogMode | null>(null);
