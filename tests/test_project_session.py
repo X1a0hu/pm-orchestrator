@@ -14,6 +14,28 @@ from pm_orchestrator.state import StateStore
 from test_mvp_workflow import team
 
 
+@pytest.mark.default_features
+def test_cli_demo_all_reports_each_scenario_and_new_activity(monkeypatch, capsys):
+    list_events = StateStore.list_events
+
+    def with_extra_activity(store, project_id):
+        events = list_events(store, project_id)
+        for i, event in enumerate(events):
+            if event.event_type == 'proposal.requested':
+                events.insert(i + 1, event.model_copy(update={'event_type': 'progress.received'}))
+                break
+        return events
+
+    monkeypatch.setattr(StateStore, 'list_events', with_extra_activity)
+    assert main(['demo', '--scenario', 'all']) == 0
+    output = capsys.readouterr().out
+    assert '[3/5] proposal.requested' in output
+    assert '[3/5] progress.received' in output
+    assert '[4/5] approval.decided' in output
+    assert output.count('[5/5] project.completed') == 4
+    assert output.count('completed  code_accepted=True') == 4
+
+
 def test_cli_approval_keeps_web_workspace_scope_and_database(tmp_path, team, monkeypatch, capsys):
     target = tmp_path / 'repo'
     target.mkdir()

@@ -529,6 +529,7 @@ export interface ProjectDetailResponse {
   executing: boolean;
   discussing: boolean;
   resume_available?: boolean;
+  workspace_busy?: boolean;
   current_step: number;
   awaiting_input: AwaitingInput | null;
 }

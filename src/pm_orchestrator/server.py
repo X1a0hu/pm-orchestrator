@@ -27,6 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from pm_orchestrator import __version__, models as m
@@ -48,7 +49,7 @@ from pm_orchestrator.policy import PolicyEngine
 from pm_orchestrator.project_session import WorkspacePathError, WorkspacePaths, approval_scope
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.state import StateStore
-from pm_orchestrator.workspace import WorkspaceManager
+from pm_orchestrator.workspace import WorkspaceManager, _opaque_path
 
 
 class TokenLogin(m.StrictModel):
@@ -130,6 +131,33 @@ SCENARIOS = {
     'devops': ('受控发布', '人工审批后模拟发布候选版本'), 'full_team': ('全角色协作', '澄清权限需求，协商、实现并独立复核'),
 }
 HEARTBEAT_SECONDS = 15
+
+
+def _public_event(event: m.ProjectEvent) -> m.ProjectEvent:
+    # The file inventory belongs to the server's diff/recovery checkpoint.
+    # Sending it with every detail and SSE replay exposes sensitive filenames
+    # and adds one hash per repository file per batch to the client's history.
+    if 'batch_base_files' not in event.payload:
+        return event
+    payload = {key: value for key, value in event.payload.items() if key != 'batch_base_files'}
+    return event.model_copy(update={'payload': payload})
+
+
+def _public_detail(detail: m.ProjectDetailResponse) -> m.ProjectDetailResponse:
+    detail.events = [_public_event(event) for event in detail.events]
+    return detail
+
+
+@contextmanager
+def _check_workspace(path: str):
+    """Don't consume a confirmation or stall an HTTP request behind another build."""
+    workspace = WorkspaceManager(path)
+    if not workspace.lock.acquire(blocking=False):
+        raise HTTPException(409, '同一工作区有任务正在运行，请在结束后重试。原计划和断点已保留。')
+    try:
+        yield workspace
+    finally:
+        workspace.lock.release()
 
 
 class EventBroker:
@@ -254,14 +282,18 @@ class WorkspaceContext(NamedTuple):
 
 class SPAFiles(StaticFiles):
     async def get_response(self, path, scope):
-        if Path(path).parts[:1] == ('api',):
+        prefix = Path(path).parts[:1]
+        if prefix == ('api',):
             raise HTTPException(404)
         try:
-            return await super().get_response(path, scope)
+            response = await super().get_response(path, scope)
         except StarletteHTTPException as exc:
-            if exc.status_code != 404:
+            if exc.status_code != 404 or prefix == ('assets',):
                 raise
-            return await super().get_response('index.html', scope)
+            response = await super().get_response('index.html', scope)
+        if response.headers.get('content-type', '').startswith('text/html'):
+            response.headers['Cache-Control'] = 'no-cache'
+        return response
 
 
 def _resolve_token(root: Path, token: str | None, file: Path | str | None, auto: bool) -> str | None:
@@ -363,6 +395,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
     app = FastAPI(title='PM Orchestrator', version=__version__, lifespan=lifespan,
                   docs_url='/api/docs', redoc_url=None, openapi_url='/api/openapi.json')
+    # Historical sessions can be several MB. Starlette leaves event streams
+    # uncompressed so the proxy can forward each update immediately.
+    app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
     session = (hmac.new(expected_token.encode(), b'pm-orchestrator-web-session-v1', hashlib.sha256).hexdigest()
                if expected_token else None)
     failures: deque[tuple[float, str]] = deque()
@@ -555,7 +590,11 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     resources.callback(runner.close)
                     runner.sessions = sessions
                 if not follow_up:
-                    resources.enter_context(workspace.lock)
+                    # A different project can own this directory for an entire
+                    # build. Keep a queued user's Stop effective during the wait.
+                    while not workspace.lock.acquire(timeout=0.2):
+                        checkpoint()
+                    resources.callback(workspace.lock.release)
                 checkpoint()
                 return action(PMOrchestrator(registry, store, policy, workspace, runner, features=active_features))
 
@@ -599,7 +638,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         entries = []
         try:
             for child in sorted(target.iterdir(), key=lambda p: p.name.casefold()):
-                if child.name.startswith('.') or child.name in {'node_modules', '__pycache__'} or not child.is_dir():
+                if (child.name.startswith('.') or child.name in {'node_modules', '__pycache__'}
+                        or _opaque_path(child.name) or not child.is_dir()):
                     continue
                 try:
                     folder = paths.resolve(str(child), root)
@@ -719,7 +759,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
         response.status_code = 201 if body.sync else 202
         detail = jobs.run(pid, body.sync, prepare, lane=lane)
-        return enrich(detail, root) if body.sync else detail
+        return enrich(detail, root) if body.sync else _public_detail(detail)
 
     @app.get('/api/projects/{project_id}')
     def project(project_id: str) -> m.ProjectDetailResponse:
@@ -733,11 +773,13 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         detail.workspace_path = str(target)
         marker = detail.view.batch_boundary(detail.events)
         batch = marker.payload if marker and marker.event_type == 'batch.started' else {}
-        if (('batch_base_files' in batch or detail.view.status in {'blocked', 'stopped'})
+        if (('batch_base_files' in batch or detail.view.status in {'blocked', 'stopped', 'plan'})
                 and target.is_dir() and not detail.executing):
             workspace = WorkspaceManager(target)
             if workspace.lock.acquire(blocking=False):
                 try:
+                    if detail.view.status == 'plan' and 'batch_base_files' not in batch:
+                        return _public_detail(detail)
                     if 'batch_base_files' in batch:
                         detail.latest_changeset = workspace.build_changeset(
                             batch['batch_base_files'], max_patch_chars=8000, max_total_chars=32000)
@@ -751,7 +793,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         detail, snapshot, features=current_features)
                 finally:
                     workspace.lock.release()
-        return detail
+            else:
+                detail.workspace_busy = True
+        return _public_detail(detail)
 
     def mutate(pid, sync, response, validate, action, *, lane='execution', follow_up=False, approval=False,
                on_admit=None):
@@ -780,7 +824,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
         response.status_code = 200 if sync else 202
         detail = jobs.run(pid, sync, prepare, lane=lane, follow_up=follow_up, approval=approval)
-        return enrich(detail, root) if sync else detail
+        return enrich(detail, root) if sync else _public_detail(detail)
 
     @app.post('/api/projects/{project_id}/stop')
     def stop(project_id: str, lane: Literal['discussion', 'execution'] | None = None):
@@ -823,10 +867,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         def validate(view, store):
             validate_conversation(view, store)
             flow = store.workflow(project_id)
-            if (view.status != 'plan' or flow.mode != 'plan' or flow.plan != body.plan
-                    or WorkspaceManager(store.get_project_meta(project_id)['workspace_path']).compute_snapshot()
-                    != body.plan.snapshot):
-                raise HTTPException(409, '计划已失效或工作区已变更，请重新规划并确认')
+            with _check_workspace(store.get_project_meta(project_id)['workspace_path']) as workspace:
+                if (view.status != 'plan' or flow.mode != 'plan' or flow.plan != body.plan
+                        or workspace.compute_snapshot() != body.plan.snapshot):
+                    raise HTTPException(409, '计划已失效或工作区已变更，请重新规划并确认')
             cfg = store.get_project_meta(project_id)['harness_config']
             if cfg.resolve('pm').backend == m.HarnessBackend.CODEX and codex_sandbox() is False:
                 raise HTTPException(409, 'Codex 沙箱实测未通过，仅支持对话和规划。请先修复隔离环境或更换执行引擎。')
@@ -845,10 +889,13 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             detail = store.get_project_detail(project_id)
             if not detail.workspace_path or not Path(detail.workspace_path).is_dir():
                 raise HTTPException(409, '工作区不存在，无法安全续跑')
-            workspace = WorkspaceManager(detail.workspace_path)
+            flags = feature_controller.settings
+            if not flags.matches_execution_mode(detail.events):
+                raise HTTPException(409, '工单系统开关已变化，请恢复原设置后继续，或重新规划')
             try:
-                plan = recovery.resolve_resume(detail, workspace, review_command=review_command, extra=extra,
-                                               qa_recheck=qa_recheck, features=feature_controller.settings)
+                with _check_workspace(detail.workspace_path) as workspace:
+                    plan = recovery.resolve_resume(detail, workspace, review_command=review_command, extra=extra,
+                                                   qa_recheck=qa_recheck, features=flags)
             except WorkspaceChangedError as exc:
                 raise HTTPException(409, str(exc)) from exc
             if not plan:
@@ -885,6 +932,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 raise HTTPException(400, '审批人不能为空')
             if not any(r.approval_id == approval_id for r in store.list_approval_requests(project_id)):
                 raise HTTPException(400, '项目中没有该审批申请')
+            if body.approved and not feature_controller.settings.matches_execution_mode(store.list_events(project_id)):
+                raise HTTPException(409, '工单系统开关已变化，请恢复原设置后审批，或拒绝操作并重新规划')
 
         def resume(pm):
             return pm.approve_and_resume(project_id, approval_id, approved=body.approved,
@@ -933,7 +982,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         return
                     for event in batch:
                         cursor = event.seq
-                        yield f'event: project_event\nid: {cursor}\ndata: {event.model_dump_json()}\n\n'
+                        yield f'event: project_event\nid: {cursor}\ndata: {_public_event(event).model_dump_json()}\n\n'
                     if state != previous:
                         previous = state
                         yield f'event: project_state\ndata: {json.dumps(state)}\n\n'

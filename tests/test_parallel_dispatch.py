@@ -5,7 +5,7 @@ from threading import Barrier, Event
 import pytest
 
 from pm_orchestrator import models as m
-from pm_orchestrator.cancellation import stop_signal
+from pm_orchestrator.cancellation import Stopped, stop_signal
 from pm_orchestrator.concurrency import ConcurrencySettings
 from pm_orchestrator.cli import DemoRunner
 from pm_orchestrator.harness_rpc import HarnessRateLimit, HarnessTimeout, is_rate_limit
@@ -141,6 +141,26 @@ def test_codex_rate_limit_applies_to_the_shared_queue_only_once(batch, monkeypat
     assert status["active"]["total"] == 0
     assert status["effective"]["codex"] == 3
     assert status["effective"]["antigravity"] == 2
+
+
+@pytest.mark.parametrize("failure", [HarnessRateLimit, Stopped])
+def test_host_side_interruption_is_never_a_discarded_attempt(batch, monkeypatch, failure):
+    pm, spec = batch
+    order = pm._active_orders("p")[0]
+
+    def interrupt(**kwargs):
+        raise failure()
+
+    monkeypatch.setattr(pm.runner, "run_member_execution", interrupt)
+    if failure is Stopped:
+        with pytest.raises(Stopped):
+            pm._execute(spec, order)
+    else:
+        assert pm._execute(spec, order) is None
+    assert order.status == m.WorkOrderStatus.BLOCKED
+    event = pm.store.list_events("p")[-1]
+    assert event.event_type == "work.blocked" and event.payload["reason"]
+    assert event.payload["transient"] is False
 
 
 def test_confirmed_mvp_skips_proposals_but_checks_required_signatures(batch, monkeypatch):

@@ -240,10 +240,14 @@ def test_http_persistence_answer_approval_iteration_and_sse_replay(tmp_path):
         assert detail['view']['deployed_to_production'] and detail['external_operations'][0]['status'] == 'confirmed_succeeded'
         assert next(msg for msg in detail['messages'] if msg['kind'] == 'approval_decision')['actor'] == '发布负责人'
         assert detail['approval_decisions'][0]['approved']
-        assert client.get('/api/projects/release').json() == detail
+        compressed = client.get('/api/projects/release', headers={'Accept-Encoding': 'gzip'})
+        assert compressed.headers['content-encoding'] == 'gzip' and compressed.json() == detail
+        plain = client.get('/api/projects/release', headers={'Accept-Encoding': 'identity'})
+        assert 'content-encoding' not in plain.headers and plain.json() == detail
         events = detail['events']
         after = events[-4]['seq']
         stream = client.get(f'/api/projects/release/events/stream?after_seq={after}&once=true')
+        assert 'content-encoding' not in stream.headers
         assert stream.headers['content-type'].startswith('text/event-stream')
         assert stream.headers['cache-control'] == 'no-cache' and stream.headers['x-accel-buffering'] == 'no'
         frames = stream.text.strip().split('\n\n')
@@ -317,7 +321,9 @@ def test_serve_static_assets_and_spa_fallback(tmp_path, monkeypatch):
         assert (host, port) == ('127.0.0.1', 8765)
         with TestClient(app) as client:
             assert client.get('/').text == client.get('/projects/deep/link').text == '<main>PM</main>'
+            assert client.get('/projects/deep/link').headers['cache-control'] == 'no-cache'
             assert client.get('/assets/main.js').text == 'const ready = true'
+            assert client.get('/assets/missing.js').status_code == 404
             assert client.get('/api/unknown').status_code == 404
 
     monkeypatch.setattr(uvicorn, 'run', run)

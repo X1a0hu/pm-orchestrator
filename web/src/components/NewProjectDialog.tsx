@@ -131,6 +131,7 @@ export function NewProjectDialog({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
+    if (submitting) return;
     if (mode === "live" && !userRequest.trim()) {
       setError("请填写需求描述。");
       requestRef.current?.focus();
@@ -170,15 +171,15 @@ export function NewProjectDialog({
       aria-labelledby="new-project-title"
       onCancel={(event) => {
         event.preventDefault();
-        onClose();
+        if (!submitting) onClose();
       }}
       onClick={(event) => {
-        if (event.target === dialogRef.current) {
+        if (!submitting && event.target === dialogRef.current) {
           onClose();
         }
       }}
     >
-      <div className="dialog-head">
+      <div className="dialog-head" inert={submitting}>
         <h2 id="new-project-title" className="ask-card-title">新建会话</h2>
         <div className="dialog-modes" role="group" aria-label="运行模式">
           <button type="button" aria-pressed={mode === "live"}
@@ -196,8 +197,8 @@ export function NewProjectDialog({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit}>
-        <div className="dialog-body">
+      <form onSubmit={handleSubmit} aria-busy={submitting}>
+        <div className="dialog-body" inert={submitting}>
           {open && mode === "live" && <PathFields {...{ path, setPath, create, setCreate }} />}
           {mode === "demo" ? (
             <div className="field">
@@ -289,7 +290,7 @@ export function NewProjectDialog({
         </div>
 
         <div className="dialog-foot">
-          <button type="button" className="btn" onClick={onClose}>
+          <button type="button" className="btn" disabled={submitting} onClick={onClose}>
             取消
           </button>
           <button

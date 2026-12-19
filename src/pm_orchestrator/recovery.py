@@ -55,6 +55,29 @@ def _matches_plan(event: m.ProjectEvent, plan: m.DraftPlan) -> bool:
             and event.payload.get("snapshot") == plan.snapshot)
 
 
+def _can_resume_dispatch(detail: m.ProjectDetailResponse, snapshot: str, flags: FeatureSettings) -> bool:
+    """Only retry the interrupted, read-only selection of a team for this confirmation."""
+    view, flow = detail.view, detail.workflow
+    plan = flow.plan
+    if (detail.mode != "live" or detail.session_state != "active" or detail.running or detail.executing
+            or detail.discussing or detail.awaiting_input or view.pending_approvals
+            or view.status not in {"stopped", "blocked"} or flow.mode != "execute" or not plan
+            or not plan.write_scope or plan.revision != flow.revision
+            or not snapshot or snapshot != view.current_snapshot or snapshot != plan.snapshot
+            or any(op.status in {m.ExternalOpStatus.PENDING_DISPATCH, m.ExternalOpStatus.DISPATCHED_UNKNOWN}
+                   for op in detail.external_operations)):
+        return False
+    auth = view.batch_boundary(detail.events)
+    if (not auth or auth.event_type != "plan.confirmed" or not _matches_plan(auth, plan)
+            or auth.payload.get("rework_limit") != (0 if flags.lightweight_execution else flow.rework_limit)):
+        return False
+    last = next((e for e in reversed(detail.events) if e.seq > auth.seq
+                 and e.event_type not in {"project.error", "project.stopped", "harness.activity"}
+                 and not e.event_type.startswith(("conversation.", "consult."))), None)
+    return bool(last and last.actor == "pm" and last.event_type == "plan.dispatch_interrupted"
+                and last.payload.get("features") == flags.model_dump() and last.payload.get("token") == plan.token)
+
+
 def can_resume_review(detail: m.ProjectDetailResponse, snapshot: str) -> bool:
     """Match a signed, blocked review to the exact draft the user confirmed."""
     spec = _resumable_spec(detail, snapshot, m.SpecStatus.BLOCKED)
@@ -257,7 +280,7 @@ def pending_rework(detail: m.ProjectDetailResponse, snapshot: str,
 def available_rework(detail: m.ProjectDetailResponse, snapshot: str, *,
                      features: FeatureSettings | None = None) -> list[str]:
     """Advertise only grants that the resume endpoint would admit right now."""
-    if features is not None and not features.work_orders_enabled:
+    if features is not None and (not features.work_orders_enabled or not features.matches_execution_mode(detail.events)):
         return []
     saved = _reviewed_batch(detail, snapshot)
     if not saved:
@@ -339,8 +362,8 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
     last = next((d for d in reversed(detail.deliverables) if d.order_id in active), None)
     if snapshot != (last.result_snapshot if last else plan.snapshot):
         return []
-    started, blocked = {}, {}
-    stopped = False
+    started, blocked, deferred = {}, {}, {}
+    stopped = None
     for event in detail.events:
         if event.seq <= batch.seq:
             continue
@@ -348,8 +371,10 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
             started[event.payload.get("order_id")] = event
         elif event.event_type == "work.blocked":
             blocked[event.payload.get("order_id")] = event
+        elif event.event_type == "work.deferred":
+            deferred[event.payload.get("order_id")] = event
         elif event.event_type == "project.stopped":
-            stopped = True
+            stopped = event
         elif event.event_type == "review.invalidated":
             return []
     if view.status == "stopped" and not stopped:
@@ -369,12 +394,26 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
             pending.append(order)
             continue
         start, failure = started.get(oid), blocked.get(oid)
-        if (order.status != m.WorkOrderStatus.BLOCKED or not failure or not start or failure.seq <= start.seq
-                or start.actor != order.instance_id or failure.actor != order.instance_id
-                or start.payload.get("version") != spec.version or failure.payload.get("reason") != order.blocked_reason):
+        if (not start or start.project_id != view.project_id or start.actor != order.instance_id
+                or start.payload.get("version") != spec.version):
             return []
         backend = detail.harness_config.resolve(order.role_id, order.instance_id).backend
         if backend not in {m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
+            return []
+        if order.status == m.WorkOrderStatus.PENDING:
+            # Only a discarded isolated copy can return to pending after it started.
+            # A generic stop (including one during a host command) is insufficient.
+            discard = deferred.get(oid)
+            if (view.status != "stopped" or not stopped or not discard or stopped.actor != "system"
+                    or stopped.project_id != view.project_id or discard.project_id != view.project_id
+                    or not start.seq < discard.seq < stopped.seq or discard.actor != order.instance_id
+                    or discard.payload.get("version") != spec.version or discard.payload.get("discarded") is not True
+                    or (failure and failure.seq > start.seq)):
+                return []
+            pending.append(order)
+            continue
+        if (order.status != m.WorkOrderStatus.BLOCKED or not failure or failure.seq <= start.seq
+                or failure.actor != order.instance_id or failure.payload.get("reason") != order.blocked_reason):
             return []
         # Earlier releases did not record a typed timeout. Only accept the exact
         # staging-runner interruption, never a partial match on user or tool text.
@@ -391,7 +430,7 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
 
 @dataclass(frozen=True)
 class ResumePlan:
-    phase: Literal["review", "planning", "rework", "orders", "qa_recheck"]
+    phase: Literal["dispatch", "review", "planning", "rework", "orders", "qa_recheck"]
     members: list[m.RoleAssignment] | list[m.WorkOrder]
     repair: ReworkPlan | None = None
     recheck: ValidatedRecheck | None = None
@@ -403,6 +442,8 @@ def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager,
                    features: FeatureSettings | None = None) -> ResumePlan | None:
     """Select the same checkpoint for display, request admission and execution under the lock."""
     flags = features or FeatureSettings.full()
+    if not flags.matches_execution_mode(detail.events):
+        return None
     if qa_recheck:
         if not flags.qa_enabled or not flags.work_orders_enabled:
             raise WorkspaceChangedError("测试（QA）或工单系统已停用，当前不支持 QA 补验")
@@ -422,6 +463,8 @@ def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager,
         return ResumePlan("review", detail.brief.selected_members)
     if review_command:
         raise WorkspaceChangedError("当前没有可直接恢复的技术评审，请核对工作区与待决事项")
+    if not extra and _can_resume_dispatch(detail, snapshot, flags):
+        return ResumePlan("dispatch", [])
     if not extra and can_resume_planning(detail, snapshot):
         if any(a.role_id in disabled for a in detail.brief.selected_members):
             return None
@@ -454,6 +497,9 @@ def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None 
     snapshot = detail.view.current_snapshot
     plan = detail.workflow.plan
     pm.workspace.authorized_scope = plan.write_scope
+    if decision.phase == "dispatch":
+        from pm_orchestrator.conversation import execute
+        return execute(pm, pid, plan, resume_dispatch=True)
     if decision.phase in {"review", "planning"}:
         if review_command:
             pm._message(pid, "answer", review_command, role="user", actor="user", mode="review")

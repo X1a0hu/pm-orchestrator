@@ -6,13 +6,74 @@ import pytest
 from fastapi.testclient import TestClient
 
 from pm_orchestrator import models as m, recovery, server
+from pm_orchestrator.cancellation import Stopped
 from pm_orchestrator.cli import DemoRunner
-from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessTimeout
+from pm_orchestrator.features import FeatureSettings
+from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessRateLimit, HarnessTimeout
 from pm_orchestrator.interfaces import OrchestratorError
 from pm_orchestrator.orchestrator import create_orchestrator
 
 
 URL = "/api/projects/planning"
+
+
+@pytest.mark.default_features
+@pytest.mark.parametrize("failure", [HarnessRateLimit(), HarnessInterrupted("codex"),
+                                     HarnessTimeout("codex", "idle", True), Stopped()])
+def test_resume_only_the_interrupted_read_only_dispatch(tmp_path, monkeypatch, failure):
+    class Team(DemoRunner):
+        attempts = 0
+
+        def __init__(self, policy, workspace, harness_config, **kwargs):
+            super().__init__("button", workspace, policy)
+            self.harness_config = harness_config
+
+        def close(self):
+            pass
+
+        def discussion(self, pid, role, actor, messages, schema, images, session):
+            return schema(reply="计划", plan="保存按钮", write_scope=["frontend/result.txt"])
+
+        def run_pm_intake(self, **kwargs):
+            Team.attempts += 1
+            if Team.attempts == 1:
+                raise failure
+            return super().run_pm_intake(**kwargs)
+
+    monkeypatch.delenv("PM_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(server, "probe_codex", lambda: SimpleNamespace(available=True, authenticated=True))
+    monkeypatch.setattr(server, "codex_sandbox", lambda: True)
+    monkeypatch.setattr("pm_orchestrator.harnesses.codex_sandbox", lambda: True)
+    monkeypatch.setattr(server, "RoutingAgentRunner", Team)
+    with TestClient(server.create_app(tmp_path)) as client:
+        plan = client.post("/api/projects", json=dict(mode="live", project_id="planning",
+            user_request="更新按钮", harness_config=dict(default_backend="codex"), sync=True)).json()["workflow"]["plan"]
+        result = client.post(URL + "/execute", json=dict(plan=plan, sync=True))
+        assert result.status_code == (200 if isinstance(failure, Stopped) else 500)
+        detail = m.ProjectDetailResponse.model_validate(client.get(URL).json())
+        assert detail.resume_available and not detail.view.work_orders and not detail.brief
+        assert not recovery._can_resume_dispatch(detail, plan["snapshot"], FeatureSettings.full())
+        for change in (lambda d: d.workflow.plan.write_scope.append("extra"),
+                       lambda d: setattr(d.workflow.plan, "token", "changed"),
+                       lambda d: setattr(d, "running", True),
+                       lambda d: setattr(d, "session_state", "archived")):
+            changed = detail.model_copy(deep=True)
+            change(changed)
+            assert not recovery._can_resume_dispatch(changed, plan["snapshot"], FeatureSettings())
+        (tmp_path / "external.txt").touch()
+        assert not client.get(URL).json()["resume_available"]
+        assert client.post(URL + "/resume", json={"sync": True}).status_code == 409
+        (tmp_path / "external.txt").unlink()
+    with TestClient(server.create_app(tmp_path)) as client:
+        assert Team.attempts == 1 and client.get(URL).json()["resume_available"]
+        after = client.post(URL + "/resume", json={"sync": True})
+        after.raise_for_status()
+        data = after.json()
+        assert data["view"]["status"] == "completed" and Team.attempts == 2
+        assert sum(e["event_type"] == "plan.confirmed" for e in data["events"]) == 1
+        assert sum(msg["kind"] == "confirmation" for msg in data["messages"]) == 1
+        assert (tmp_path / "frontend/result.txt").read_text() == "保存"
+        assert client.post(URL + "/resume", json={"sync": True}).status_code == 409
 
 
 @pytest.fixture

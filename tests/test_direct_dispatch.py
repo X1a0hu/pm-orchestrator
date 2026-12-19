@@ -1,10 +1,13 @@
 """Confirmed, independent work reaches implementation without another design round."""
 
+from concurrent.futures import ThreadPoolExecutor
+
 import pytest
 from fastapi.testclient import TestClient
 
 from pm_orchestrator import conversation, models as m, server
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
+from pm_orchestrator.workspace import WorkspaceManager
 
 
 REQUEST = DEMO_REQUESTS["button"]
@@ -95,6 +98,18 @@ def test_direct_dispatch_keeps_qa_and_demands_new_evidence(team):
     assert second["view"]["current_snapshot"] == first["view"]["current_snapshot"]
     assert second["view"]["status"] == "blocked" and not second["view"]["code_accepted"]
     assert next(e for e in second["evidence"] if e["evidence_id"] == "qa-check")["stale"]
+
+
+def test_busy_workspace_preserves_unconsumed_plan(team, tmp_path):
+    client, plan, calls, _ = team
+    with ThreadPoolExecutor() as pool, WorkspaceManager(tmp_path).lock:
+        result = pool.submit(client.post, URL + "/execute", json={"plan": plan}).result(timeout=3)
+        assert result.status_code == 409 and "已保留" in result.json()["detail"]
+        detail = client.get(URL).json()
+        assert detail["workspace_busy"] and not detail["running"] and not calls
+        assert detail["workflow"]["mode"] == "plan" and detail["workflow"]["plan"] == plan
+    assert not client.get(URL).json()["workspace_busy"]
+    assert execute(client, plan)["view"]["code_accepted"]
 
 
 def test_risky_plan_still_requires_review(team, monkeypatch):

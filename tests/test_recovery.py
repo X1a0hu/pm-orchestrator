@@ -1,14 +1,20 @@
 """Exercise manual recovery against a local-only, interruptible team."""
 
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from pm_orchestrator import models as m, recovery, server
+from pm_orchestrator.cancellation import checkpoint, stop_signal
 from pm_orchestrator.cli import DemoRunner
+from pm_orchestrator.harness_rpc import HarnessRateLimit
+from pm_orchestrator.harnesses import CodexHarnessRunner, RoutingAgentRunner
 from pm_orchestrator.interfaces import OrchestratorError
+from pm_orchestrator.state import StateStore
+from pm_orchestrator.workspace import WorkspaceManager
 
 
 URL = "/api/projects/resumable"
@@ -92,6 +98,23 @@ def test_resume_refuses_modified_workspace(tmp_path, interrupted):
         assert interrupted.attempts == ["backend", "frontend"]
 
 
+def test_busy_workspace_and_switched_acceptance_mode_preserve_original_checkpoint(tmp_path, interrupted):
+    with TestClient(server.create_app(tmp_path)) as client:
+        with ThreadPoolExecutor() as pool, WorkspaceManager(tmp_path).lock:
+            blocked = pool.submit(client.post, URL + "/resume", json={}).result(timeout=3)
+            assert blocked.status_code == 409 and "已保留" in blocked.json()["detail"]
+            assert client.get(URL).json()["workspace_busy"]
+        assert client.get(URL).json()["resume_available"]
+        settings = client.get("/api/features").json()["settings"]
+        client.put("/api/features", json={**settings, "work_orders_enabled": False}).raise_for_status()
+        assert not client.get(URL).json()["resume_available"]
+        blocked = client.post(URL + "/resume", json={})
+        assert blocked.status_code == 409 and "工单系统" in blocked.json()["detail"]
+        client.put("/api/features", json=settings).raise_for_status()
+        assert client.get(URL).json()["resume_available"]
+        assert interrupted.attempts == ["backend", "frontend"]
+
+
 def test_current_batch_is_shared_but_displayed_ids_never_authorize_resume(tmp_path, interrupted):
     with TestClient(server.create_app(tmp_path)) as client:
         detail = m.ProjectDetailResponse.model_validate(client.get(URL).json())
@@ -146,3 +169,86 @@ def test_resume_rejects_non_transient_and_unsafe_work(tmp_path, interrupted):
         work_order_id=interrupted_order.order_id, approval_id="approval", operation="release",
         target_environment="production", artifact_version=snapshot, status="dispatched_unknown"))
     assert not recovery.resume_orders(detail, snapshot)
+
+
+@pytest.mark.default_features
+@pytest.mark.parametrize("interruption", ["stop", "parallel_stop", "parallel_partial_stop", "rate_limit"])
+def test_isolated_worker_can_resume_only_after_safe_interruption(tmp_path, monkeypatch, interruption):
+    actors = ["frontend", "backend"] if interruption.startswith("parallel") else ["frontend"]
+    completed = ["frontend"] if interruption == "parallel_partial_stop" else []
+    pending = [a for a in actors if a not in completed]
+    staged = Barrier(len(actors), timeout=5)
+    committed = Event()
+    attempts = []
+
+    save = StateStore.save_deliverable
+
+    def record_delivery(self, pid, delivery):
+        save(self, pid, delivery)
+        if delivery.instance_id in completed:
+            committed.set()
+
+    def discussion(self, pid, role, actor, messages, schema, images, session):
+        return schema(reply="Plan", plan="Create files", write_scope=actors)
+
+    def intake(self, *, project_id, user_request, **kwargs):
+        return m.RequirementBrief(project_id=project_id, user_request=user_request, summary="Create files",
+            acceptance_criteria=[m.AcceptanceCriterion(id=a, description=a, verifiable_by=a) for a in actors],
+            selected_members=[m.RoleAssignment(instance_id=a, role_id="implementer", rationale=a,
+                deliverable_owner_for=[a], write_scope=[a]) for a in actors])
+
+    def invoke(self, root, messages, schema, writable):
+        assert writable and root != tmp_path
+        attempts.append(self.actor)
+        (root / self.actor).write_text("done")
+        if attempts.count(self.actor) == 1:
+            if interruption == "rate_limit":
+                raise HarnessRateLimit()
+            staged.wait()
+            if self.actor in pending:
+                if completed:
+                    assert committed.wait(5)
+                stop_signal.get().set()
+                checkpoint()
+        return schema(summary="done", criteria_claimed=[self.actor])
+
+    monkeypatch.delenv("PM_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(server, "probe_codex", lambda: SimpleNamespace(available=True, authenticated=True))
+    monkeypatch.setattr(server, "codex_sandbox", lambda: True)
+    monkeypatch.setattr("pm_orchestrator.harnesses.codex_sandbox", lambda: True)
+    monkeypatch.setattr(RoutingAgentRunner, "discussion", discussion)
+    monkeypatch.setattr(RoutingAgentRunner, "run_pm_intake", intake)
+    monkeypatch.setattr(CodexHarnessRunner, "_invoke", invoke)
+    monkeypatch.setattr(StateStore, "save_deliverable", record_delivery)
+    with TestClient(server.create_app(tmp_path)) as client:
+        plan = client.post("/api/projects", json=dict(mode="live", project_id="resumable",
+            user_request="Create files", harness_config=dict(default_backend="codex"), sync=True)).json()["workflow"]["plan"]
+        result = client.post(URL + "/execute", json=dict(plan=plan, sync=True))
+        result.raise_for_status()
+        detail = m.ProjectDetailResponse.model_validate(result.json())
+        assert detail.view.status == ("blocked" if interruption == "rate_limit" else "stopped")
+        assert detail.resume_available and [d.instance_id for d in detail.deliverables] == completed
+        assert sorted(attempts) == sorted(actors)
+        assert all(not (tmp_path / a).exists() for a in pending)
+        assert all((tmp_path / a).read_text() == "done" for a in completed)
+        if interruption != "rate_limit":
+            discarded = [e for e in detail.events if e.event_type == "work.deferred"]
+            assert sorted(e.actor for e in discarded) == sorted(pending)
+            snapshot = detail.view.current_snapshot
+            discard = discarded[0]
+            for update in ({"actor": "other"}, {"project_id": "other"}, {"seq": 0}):
+                changed = detail.model_copy(deep=True)
+                index = detail.events.index(discard)
+                changed.events[index] = discard.model_copy(update=update)
+                assert not recovery.resume_orders(changed, snapshot)
+            discarded[0].payload.pop("discarded")
+            assert not recovery.resume_orders(detail, snapshot)
+
+    with TestClient(server.create_app(tmp_path)) as client:
+        assert client.get(URL).json()["resume_available"]
+        resumed = client.post(URL + "/resume", json=dict(sync=True))
+        resumed.raise_for_status()
+        assert resumed.json()["view"]["status"] == "completed"
+        assert sorted(attempts) == sorted(actors + pending)
+        assert all((tmp_path / a).read_text() == "done" for a in actors)
+        assert client.post(URL + "/resume", json=dict(sync=True)).status_code == 409

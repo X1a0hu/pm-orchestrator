@@ -10,7 +10,7 @@ from threading import Lock
 from pydantic import ConfigDict, ValidationError
 
 from pm_orchestrator.interfaces import OrchestratorError
-from pm_orchestrator.models import StrictModel
+from pm_orchestrator.models import ProjectEvent, StrictModel
 from pm_orchestrator.workspace import _linked
 
 
@@ -78,6 +78,12 @@ class FeatureSettings(StrictModel):
     @property
     def lightweight_execution(self) -> bool:
         return not self.work_orders_enabled
+
+    def matches_execution_mode(self, events: list[ProjectEvent]) -> bool:
+        """A confirmed batch must retain its original acceptance and rework rules."""
+        confirmed = next((e for e in reversed(events) if e.event_type == "plan.confirmed"), None)
+        # Confirmations predating lightweight mode always used full work orders.
+        return confirmed is None or confirmed.payload.get("lightweight", False) is self.lightweight_execution
 
 
 class FeatureController:

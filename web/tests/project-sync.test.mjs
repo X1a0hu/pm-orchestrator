@@ -6,7 +6,7 @@ import { runnerImport } from "vite";
 
 const load = async path => (await runnerImport(fileURLToPath(new URL(path, import.meta.url)), {configFile: false})).module;
 const { projectSync } = await load("../src/api/projectSync.ts");
-const { getRoles } = await load("../src/api/client.ts");
+const { getRoles, sendDialog } = await load("../src/api/client.ts");
 const { roleTargets, updateModel } = await load("../src/utils/modelConfig.ts");
 
 const state = {status: "execution", running: true, executing: true, discussing: false, current_step: 4};
@@ -14,14 +14,15 @@ const event = (seq, event_type = "harness.activity") => ({seq, project_id: "demo
 const project = {...state, view: {status: state.status, pending_approvals: []}, events: [event(1)]};
 const done = {...project, running: false, executing: false, view: {...project.view, status: "completed"}};
 
-async function setup(t) {
+async function setup(t, initial = async () => project) {
   const detail = t.mock.fn(), list = t.mock.fn(), closed = t.mock.fn(), connected = t.mock.fn();
-  let timeout, interval, stream;
+  const errors = [];
+  let timeout, interval, delay, stream;
   globalThis.window = {
     setTimeout(fn) { timeout = fn; return 1; },
     clearTimeout() { timeout = undefined; },
-    setInterval(fn) { interval = fn; return 1; },
-    clearInterval() { interval = undefined; },
+    setInterval(fn, ms) { interval = fn; delay = ms; return 1; },
+    clearInterval() { interval = undefined; delay = undefined; },
   };
   globalThis.EventSource = class {
     static CLOSED = 2;
@@ -29,20 +30,22 @@ async function setup(t) {
     addEventListener(name, fn) { this[name] = data => fn({data: JSON.stringify(data)}); }
     close() { this.readyState = 2; }
   };
-  const reads = t.mock.fn(async () => project);
-  t.mock.method(globalThis, "fetch", async url => Response.json(
-    url === "/api/auth/status" ? {authenticated: true} : await reads()
-  ));
+  const reads = t.mock.fn(initial);
+  t.mock.method(globalThis, "fetch", async url => {
+    const result = url === "/api/auth/status" ? {authenticated: true} : await reads();
+    return result instanceof Response ? result : Response.json(result);
+  });
   const session = projectSync("demo", {onDetail: detail, onListChange: list, onConnected: connected,
-    onClosed: closed, onError: message => assert.equal(message, "")});
+    onClosed: closed, onError: message => errors.push(message)});
   t.after(() => {
     session.close();
     delete globalThis.window;
     delete globalThis.EventSource;
   });
   await session.refresh();
-  stream.onopen();
-  return {session, stream, reads, detail, list, closed, connected,
+  stream?.onopen();
+  return {session, get stream() { return stream; }, reads, detail, list, closed, connected, errors,
+    delay: () => delay,
     latest: () => detail.mock.calls.at(-1).arguments[0],
     flush: async () => { const fn = timeout; timeout = undefined; fn?.(); await setImmediate(); },
     poll: async () => { interval?.(); await setImmediate(); }};
@@ -125,9 +128,111 @@ test("poll a disconnected job and reconcile once on reconnect", async t => {
   assert.equal(reads.mock.callCount(), 2);
   stream.onopen();
   await flush();
-  await poll();
   assert.equal(reads.mock.callCount(), 3);
   assert.deepEqual(connected.mock.calls.map(call => call.arguments[0]), [true, false, true]);
+});
+
+test("initial transient failures back off, recover the stream and stop polling once idle", async t => {
+  const ctx = await setup(t, async () => new Response("unavailable", {status: 503}));
+  assert.equal(ctx.stream, undefined);
+  assert.equal(ctx.delay(), 1500);
+  await ctx.poll();
+  assert.equal(ctx.delay(), 3000);
+  ctx.reads.mock.mockImplementation(async () => done);
+  await ctx.poll();
+  assert.equal(ctx.latest().running, false);
+  ctx.stream.onopen();
+  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.errors.at(-1), "");
+  await ctx.poll();
+  assert.equal(ctx.reads.mock.callCount(), 3);
+});
+
+test("a stalled open stream recovers completion even if the last snapshot read failed", async t => {
+  const ctx = await setup(t);
+  assert.equal(ctx.delay(), 15000);
+  ctx.reads.mock.mockImplementationOnce(async () => { throw new TypeError("offline"); });
+  ctx.stream.project_state({...state, running: false});
+  await ctx.flush();
+  assert.match(ctx.errors.at(-1), /连接中断/);
+  assert.equal(ctx.delay(), 1500);
+  ctx.reads.mock.mockImplementation(async () => done);
+  await ctx.poll();
+  assert.equal(ctx.latest().running, false);
+  assert.equal(ctx.delay(), undefined);
+});
+
+test("an idle session rechecks its checkpoint after another project releases the workspace", async t => {
+  const ctx = await setup(t, async () => ({...done, workspace_busy: true}));
+  assert.equal(ctx.delay(), 5000);
+  ctx.reads.mock.mockImplementation(async () => ({...done, workspace_busy: false, resume_available: true}));
+  await ctx.poll();
+  assert.equal(ctx.latest().resume_available, true);
+  assert.equal(ctx.delay(), undefined);
+});
+
+test("slow reads don't pile up from fallback polling or survive navigation", async t => {
+  const ctx = await setup(t);
+  ctx.stream.onerror();
+  let finish;
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  await ctx.poll();
+  await ctx.poll();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+  finish(project);
+  await setImmediate();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+  ctx.session.close();
+  assert.equal(ctx.delay(), undefined);
+});
+
+test("permanent request errors don't start an automatic retry loop", async t => {
+  const ctx = await setup(t, async () => new Response("", {status: 403}));
+  assert.equal(ctx.delay(), undefined);
+  assert.match(ctx.errors.at(-1), /403/);
+  await ctx.poll();
+  assert.equal(ctx.reads.mock.callCount(), 1);
+});
+
+test("a lost action reply reconciles server state without resubmission", async t => {
+  const ctx = await setup(t);
+  ctx.reads.mock.mockImplementation(async () => done);
+  const send = t.mock.fn(async () => { throw new Error("connection lost"); });
+  await assert.rejects(ctx.session.update(send), /connection lost/);
+  await setImmediate();
+  assert.equal(ctx.latest().running, false);
+  assert.equal(send.mock.callCount(), 1);
+});
+
+test("validation errors identify fields without exposing submitted values", async t => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    detail: [{loc: ["body", "api_key"], msg: "invalid", input: "private"}],
+  }, {status: 422}));
+  await assert.rejects(getRoles(), error =>
+    error.status === 422 && error.message.includes("api_key") && !error.message.includes("private"));
+});
+
+test("a hung submission times out once and asks the user to verify the outcome", async t => {
+  let expire;
+  t.mock.method(globalThis, "setTimeout", fn => { expire = fn; return 1; });
+  t.mock.method(globalThis, "clearTimeout", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", (_, {signal}) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+  }));
+  const request = sendDialog("demo", {text: "go", mode: "chat"});
+  expire();
+  await assert.rejects(request, /请求超时.*核对操作结果/);
+  assert.equal(fetch.mock.callCount(), 1);
+});
+
+test("caller cancellation is preserved and never presented as a timeout", async t => {
+  t.mock.method(globalThis, "fetch", (_, {signal}) => new Promise((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason), {once: true});
+  }));
+  const controller = new AbortController();
+  const request = getRoles("demo", controller.signal);
+  controller.abort();
+  await assert.rejects(request, {name: "AbortError"});
 });
 
 test("role settings include target plugins and previously bound roles, with independent overrides", async t => {

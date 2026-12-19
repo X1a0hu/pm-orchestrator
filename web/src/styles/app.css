@@ -7,6 +7,10 @@
 @import url("./board.css");
 
 .error-strip {
+  overflow-wrap: anywhere;
+  max-height: 28dvh;
+  overflow-y: auto;
+  flex-shrink: 0;
   padding: 9px var(--space-md);
   background: var(--color-danger-soft);
   border-bottom: 1px solid rgba(255, 86, 103, 0.35);
@@ -64,6 +68,7 @@
 @media (max-width: 1120px) {
   .right-drawer {
     position: fixed;
+    max-width: 100%;
     top: 0;
     right: 0;
     bottom: 0;
@@ -119,6 +124,20 @@
   .approval-detail-box,
   .approval-inputs {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .welcome-stage {
+    justify-content: safe center;
+    padding: var(--space-sm);
+  }
+  .stage-header {
+    padding-inline: var(--space-xs);
+  }
+  .stage-header-left,
+  .stage-header-right {
+    gap: var(--space-2xs);
+  }
+  .stage-header .header-pill {
+    padding-inline: var(--space-xs);
   }
 }
 

@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import type { ProjectSummary, SessionChange } from "../types/api";
 import { engineLabel, statusLabel } from "../utils/format";
+import { readPreference, savePreference } from "../utils/preferences";
 
 interface Props {
   projects: ProjectSummary[];
@@ -114,11 +115,11 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
   const key = "pm-orch-folders:" + workspace;
   const [folded, setFolded] = useState<string[]>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem(key) ?? "[]");
+      const saved = JSON.parse(readPreference(key) ?? "[]");
       return Array.isArray(saved) ? saved : [];
     } catch { return []; }
   });
-  const [collapsed, setCollapsed] = useState(() => localStorage.getItem("pm-orch-collapse-projects") === "1");
+  const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-collapse-projects") === "1");
   const [bin, setBin] = useState<"archived" | "trashed" | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [error, setError] = useState("");
@@ -140,11 +141,11 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
   const paths = [...groups.keys()];
   function saveFolded(next: string[]) {
     setFolded(next);
-    localStorage.setItem(key, JSON.stringify(next));
+    savePreference(key, JSON.stringify(next));
   }
   function collapse(value: boolean) {
     setCollapsed(value);
-    localStorage.setItem("pm-orch-collapse-projects", value ? "1" : "0");
+    savePreference("pm-orch-collapse-projects", value ? "1" : "0");
   }
   async function move(p: ProjectSummary, action: "archive" | "restore") {
     setBusy(true);

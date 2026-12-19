@@ -27,6 +27,10 @@ class HarnessRateLimit(OrchestratorError):
         super().__init__("上游请求受限（429），未自动重发")
 
 
+class StagedRateLimit(HarnessRateLimit):
+    """The rate-limited worker only ran in a disposable copy."""
+
+
 def is_rate_limit(error):
     # Inspect only transport errors, never command output or model text.
     return bool(error and re.search(r"\b429\b|rate[_ -]?limit|too many requests|usageLimitExceeded",

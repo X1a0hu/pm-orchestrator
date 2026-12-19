@@ -6,6 +6,7 @@ import difflib
 import fnmatch
 import hashlib
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -33,6 +34,7 @@ from pm_orchestrator.models import (
 
 _IGNORED = {'.git', '.pm-agent', '.venv', '__pycache__', '.pytest_cache', 'node_modules'}
 _PROTECTED = {'.git', '.pm-agent'}
+_INVALID_TEXT = re.compile(r'[\x00-\x1f\ud800-\udfff]')
 _BASE_ENV = {
     'PATH', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'COMSPEC', 'TEMP', 'TMP', 'TMPDIR',
     'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PYTHONPATH', 'VIRTUAL_ENV',
@@ -49,10 +51,15 @@ def normalize_relative(value: str, *, pattern: bool = False) -> str:
         raise PolicyViolationError(f'Expected a workspace-relative path: {value!r}')
     for part in posix.parts:
         if (part == '..' or part.endswith(('.', ' ')) or ':' in part
-                or any(ord(c) < 32 for c in part) or PureWindowsPath(part).is_reserved()
+                or _INVALID_TEXT.search(part) or PureWindowsPath(part).is_reserved()
                 or (not pattern and os.name == 'nt' and any(c in part for c in '*?<>"|'))):
             raise PolicyViolationError(f'Unsafe workspace path: {value!r}')
     return posix.as_posix()
+
+
+def _opaque_path(name: str) -> bool:
+    """Native paths which cannot round-trip through the JSON file tools."""
+    return '\\' in name or bool(_INVALID_TEXT.search(name))
 
 
 def _path_key(path: str) -> str:
@@ -232,7 +239,7 @@ class WorkspaceManager:
             except (ValueError, OrchestratorError):
                 pass
         return [name for name in self._inventory(glob_pattern)
-                if not _sensitive(name) and not (ignore and ignore.match_file(name))]
+                if not _opaque_path(name) and not _sensitive(name) and not (ignore and ignore.match_file(name))]
 
     def _text(self, name: str) -> str:
         path = self._path(name)
@@ -475,6 +482,18 @@ class WorkspaceManager:
         hashes = {}
         for name in self._inventory():
             path = self._root / name
+            if _opaque_path(name):
+                # Track drift without exposing an undecodable name to JSON, copying
+                # its contents into the blob store, or allowing edits via an alias.
+                key = '.pm-agent/opaque/' + hashlib.sha256(os.fsencode(name)).hexdigest()
+                if _linked(path):
+                    hashes[key] = 'link:' + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+                else:
+                    if path.resolve() != path or not path.is_file():
+                        raise PolicyViolationError('Invalid workspace entry')
+                    with path.open('rb') as file:
+                        hashes[key] = hashlib.file_digest(file, 'sha256').hexdigest()
+                continue
             if _linked(path):
                 target = os.fsencode(os.readlink(path))
                 hashes[name] = 'link:' + hashlib.sha256(target).hexdigest()

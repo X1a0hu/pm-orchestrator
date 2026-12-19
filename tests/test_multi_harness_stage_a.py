@@ -3,6 +3,7 @@
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -244,6 +245,62 @@ def test_gate(tmp_path, case):
             assert (tmp_path / "src/add").stat().st_mode & 0o111
             assert {p.change_type for p in ws.build_changeset(base).patches} == {"added", "modified", "deleted"}
             assert "-old" in ws.diff_file("src/edit", base_files=base).unified_diff
+
+
+def test_python_self_check_does_not_prevent_asset_promotion(tmp_path):
+    ws = WorkspaceManager(tmp_path)
+    base = ws.capture_file_hashes()
+    order = SimpleNamespace(instance_id="web", write_scope=["static/**", "tests/**"])
+    spec = SimpleNamespace(shared_file_owners={})
+    with h.StagingWorkspace(ws) as stage:
+        (stage.root / "static").mkdir()
+        (stage.root / "tests").mkdir()
+        asset = b"RIFF\x00\x00\x00\x00WEBPVP8 "
+        (stage.root / "static/peak.webp").write_bytes(asset)
+        (stage.root / "tests/test_asset.py").write_text(
+            'from pathlib import Path\ndef test_asset():\n    assert Path("static/peak.webp").read_bytes()[8:12] == b"WEBP"\n')
+        subprocess.run([sys.executable, "-I", "-m", "pytest", "-q"], cwd=stage.root,
+                       check=True, timeout=30, env={**os.environ, "PYTEST_ADDOPTS": ""})
+        assert (stage.root / "tests/__pycache__").is_dir() and (stage.root / ".pytest_cache").is_dir()
+        args = stage.root, stage.staging_before, ws, base, order, spec, m.Phase.EXECUTION
+        assert h.PromotionGate.promote(*args) == ["static/peak.webp", "tests/test_asset.py"]
+        assert (tmp_path / "static/peak.webp").read_bytes() == asset
+        assert not (tmp_path / "tests/__pycache__").exists() and not (tmp_path / ".pytest_cache").exists()
+
+
+@pytest.mark.parametrize("name", ["__pycache__", ".pytest_cache"])
+def test_cache_symlinks_still_rejected(tmp_path, name):
+    ws = WorkspaceManager(tmp_path)
+    with h.StagingWorkspace(ws) as stage:
+        (stage.root / name).symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(PolicyViolationError, match="Forbidden staging entry"):
+            list(h._files(stage.root, reject=True))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native byte filenames")
+@pytest.mark.parametrize("raw", [b"\xffbad", b"\x01control", b"src\\edit"])
+def test_unaddressable_entries_are_audited_but_never_copied(tmp_path, raw):
+    ws = WorkspaceManager(tmp_path)
+    name = os.fsdecode(raw)
+    path = tmp_path / name
+    path.write_bytes(b"original")
+    base = ws.capture_file_hashes()
+    assert json.dumps(base, ensure_ascii=False).encode()
+    assert ws.list_files() == [] and ws.diff_since_snapshot(base) == []
+    key, = base
+    with pytest.raises(PolicyViolationError):
+        ws.write_file(key, "tamper", write_scope=["."])
+    with h.StagingWorkspace(ws) as stage:
+        assert not stage.staging_before and not (stage.root / name).exists()
+        (stage.root / name).touch()
+        with pytest.raises(PolicyViolationError):
+            list(h._files(stage.root, reject=True))
+    assert path.read_bytes() == b"original"
+    path.write_bytes(b"new")
+    assert ws.compute_snapshot() != ws.snapshot_for(base)
+    assert ws.diff_since_snapshot(base) == [key]
+    patch, = ws.build_changeset(base).patches
+    assert patch.truncated and not patch.unified_diff
 
 
 def test_mixed(fakes):

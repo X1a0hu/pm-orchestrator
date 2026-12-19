@@ -13,8 +13,9 @@ from pydantic import Field, model_validator
 
 from pm_orchestrator import models as m
 from pm_orchestrator.agent_runner import _messages, _role_catalog
-from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cancellation import Stopped, checkpoint
 from pm_orchestrator.features import FeatureSettings
+from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessRateLimit, HarnessTimeout
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.orchestrator import _is_test_only_scope, _is_verifier, _overlaps, _scope_roots
 from pm_orchestrator.policy import review_paths
@@ -198,6 +199,7 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
     store, workspace = pm.store, pm.workspace
     flow = store.workflow(pid)
     prior = flow.plan
+    revising_execution = not follow_up and turn.mode == "plan" and flow.mode == "execute" and prior is not None
     if not follow_up:
         flow.mode, flow.plan, flow.consultants = turn.mode, None, []
         if change_intent:
@@ -226,9 +228,13 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
                   change_intent=flow.change_intent, original_request=view.user_request[:2000],
                   attachments=documents, recent=recent, previous_plan=prior.content if prior else None,
                   progress=[(o.instance_id, o.status) for o in view.work_orders[-12:]])
-    if follow_up:
+    replanning = revising_execution and view.status in {"blocked", "stopped"}
+    if follow_up or replanning:
         shared["review_context"] = _review_context(store, view)
         shared["progress"] = [(o["member"], o["status"]) for o in shared["review_context"]["work_orders"]]
+    if replanning:
+        shared["previous_scope"] = prior.write_scope
+        shared["workspace_changed"] = snapshot != view.current_snapshot
 
     def ask(role_id, context, schema, instruction):
         actor = "pm" if role_id == "pm" else f"consult:{role_id}"
@@ -256,6 +262,12 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
     context = dict(shared, available_roles=_role_catalog(pm.registry.list_roles()))
     features = getattr(pm, "features", FeatureSettings.full())
     instruction = _FOLLOW_UP if follow_up else _PM
+    if replanning:
+        instruction += (
+            "上一轮已停止或受阻。review_context 仅提供历史线索，请对照当前文件核实已完成的部分。"
+            "按用户最新要求规划剩余工作，避免重复已完成的改动。解释如何处理上次阻塞，"
+            "不假定历史证据仍有效。新草稿须重新确认，不自动重放已执行或待核对的操作。"
+        )
     if not follow_up and (features.lightweight_execution or not features.qa_enabled):
         instruction += (
             "当前已停用独立测试（QA）与工单返工流程：计划聚焦功能实现与必要改动，"
@@ -296,7 +308,7 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
     if (turn.mode == "plan" and not any(q.strip() for q in result.blocking_questions)
             and not (result.plan.strip() and result.write_scope)):
         result = ask("pm", dict(context, incomplete_reply=(result.reply + result.plan)[:4000]), Reply,
-                     _PM + "上一答复缺少计划或写入范围。补齐 plan 和 write_scope；如确实无法规划，"
+                     instruction + "上一答复缺少计划或写入范围。补齐 plan 和 write_scope；如确实无法规划，"
                      "一次列齐 blocking_questions。consult 留空。")
     checkpoint()
     content = result.reply.strip()
@@ -346,40 +358,33 @@ def _prepare_team(registry, brief: m.RequirementBrief,
                and (a.write_scope or registry.get(a.role_id).default_write_scope)]
     if not writers:
         return False
-    if flags.lightweight_execution:
-        # Merge test-only writers into the primary writer so they never run in parallel on stale code.
+    if flags.lightweight_execution or not flags.qa_enabled:
+        # One implementation owner can update tests with the code. With multiple
+        # owners, keep tests separate: _create_orders waits for all source edits.
         primary = [w for w in writers if not _is_test_only_scope(w.write_scope)]
-        test_only = [w for w in writers if _is_test_only_scope(w.write_scope)]
-        if primary and test_only:
+        tests = [w for w in writers if _is_test_only_scope(w.write_scope)]
+        merged = set()
+        if len(primary) == 1 and tests:
             lead = primary[0]
-            lead.write_scope = list(dict.fromkeys([*lead.write_scope, *(p for t in test_only for p in t.write_scope)]))
+            scope = lead.write_scope or registry.get(lead.role_id).default_write_scope
+            lead.write_scope = list(dict.fromkeys([*scope, *(p for t in tests for p in t.write_scope)]))
             lead.deliverable_owner_for = list(dict.fromkeys([
-                *lead.deliverable_owner_for, *(cid for t in test_only for cid in t.deliverable_owner_for)
+                *lead.deliverable_owner_for, *(cid for t in tests for cid in t.deliverable_owner_for)
             ]))
+            merged = {t.instance_id for t in tests}
             writers = primary
-        for writer in writers:
-            writer.review_focus = []
-        brief.selected_members = writers
-        fallback = writers[0].role_id
+        if flags.lightweight_execution:
+            for writer in writers:
+                writer.review_focus = []
+            brief.selected_members = writers
+        else:
+            brief.selected_members = [a for a in members if a.instance_id not in merged]
         for criterion in brief.acceptance_criteria:
-            if criterion.verifiable_by.strip().casefold() in flags.disabled_roles:
-                criterion.verifiable_by = fallback
-        return True
-    if not flags.qa_enabled:
-        primary = [w for w in writers if not _is_test_only_scope(w.write_scope)]
-        test_only = [w for w in writers if _is_test_only_scope(w.write_scope)]
-        if primary and test_only:
-            lead = primary[0]
-            lead.write_scope = list(dict.fromkeys([*lead.write_scope, *(p for t in test_only for p in t.write_scope)]))
-            lead.deliverable_owner_for = list(dict.fromkeys([
-                *lead.deliverable_owner_for, *(cid for t in test_only for cid in t.deliverable_owner_for)
-            ]))
-            dropped = {t.instance_id for t in test_only}
-            brief.selected_members = [a for a in brief.selected_members if a.instance_id not in dropped]
-        fallback = writers[0].role_id
-        for criterion in brief.acceptance_criteria:
-            if criterion.verifiable_by.strip().casefold() in flags.disabled_roles:
-                criterion.verifiable_by = fallback
+            verifier = criterion.verifiable_by.strip()
+            if verifier in merged:
+                criterion.verifiable_by = writers[0].instance_id
+            elif verifier.casefold() in flags.disabled_roles:
+                criterion.verifiable_by = writers[0].role_id
         return True
     # A developer's self-report alone cannot satisfy the evidence gate.
     if not any(_is_verifier(registry.get(a.role_id)) for a in members):
@@ -473,17 +478,21 @@ def confirm_plan(store, pid: str, plan: m.DraftPlan, rework_limit: int = 5):
     store.update_project_status(pid, status="planning", code_accepted=False)
 
 
-def execute(pm, pid: str, plan: m.DraftPlan):
+def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False):
     store = pm.store
     flow = store.workflow(pid)
     features = getattr(pm, "features", FeatureSettings.full())
     if flow.mode != "execute" or flow.plan != plan or pm.workspace.compute_snapshot() != plan.snapshot:
         raise WorkspaceChangedError("计划或工作区已变更，请重新规划并确认")
     pm.workspace.authorized_scope = plan.write_scope
-    pm._message(pid, "confirmation", f"确认执行计划 v{plan.revision}", role="user", actor="user")
-    pm._event(pid, "plan.confirmed", revision=plan.revision, snapshot=plan.snapshot, scope=plan.write_scope,
-              rework_limit=0 if features.lightweight_execution else flow.rework_limit,
-              lightweight=features.lightweight_execution)
+    if resume_dispatch:
+        store.update_project_status(pid, status="planning")
+        pm._event(pid, "project.resumed", phase="dispatch", snapshot=plan.snapshot)
+    else:
+        pm._message(pid, "confirmation", f"确认执行计划 v{plan.revision}", role="user", actor="user")
+        pm._event(pid, "plan.confirmed", revision=plan.revision, snapshot=plan.snapshot, scope=plan.write_scope,
+                  rework_limit=0 if features.lightweight_execution else flow.rework_limit,
+                  lightweight=features.lightweight_execution)
     pm._event(pid, "plan.dispatching", revision=plan.revision)
     approved = f"仅执行以下已确认计划，不扩大范围：\n{plan.content}\n写入范围：{plan.write_scope}"
     if features.lightweight_execution:
@@ -503,9 +512,15 @@ def execute(pm, pid: str, plan: m.DraftPlan):
                    "涉及接口、权限、迁移、核心流程或发布时明确 risk_signals，按需指定专业评审者。"
                    "不要重复访谈，不能安全决定的事项列入 open_questions。")
     for attempt in range(2):
-        checkpoint()
-        brief = pm.runner.run_pm_intake(project_id=pid, user_request=request,
-            available_roles=pm.registry.list_roles(), workspace_files=pm.workspace.list_files())
+        try:
+            checkpoint()
+            brief = pm.runner.run_pm_intake(project_id=pid, user_request=request,
+                available_roles=pm.registry.list_roles(), workspace_files=pm.workspace.list_files())
+            checkpoint()
+        except (HarnessInterrupted, HarnessRateLimit, HarnessTimeout, Stopped):
+            # Only this read-only call can be retried before a team has been saved.
+            pm._event(pid, "plan.dispatch_interrupted", features=features.model_dump(), token=plan.token)
+            raise
         if brief.project_id == pid and _prepare_team(pm.registry, brief, features):
             break
         pm._event(pid, "team.replanning", attempt=attempt+1)

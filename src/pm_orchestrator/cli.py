@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from pm_orchestrator import demo_team, models as m
-from pm_orchestrator.features import FeatureController, FeatureSettings
+from pm_orchestrator.features import FeatureController
 from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, WorkspaceManagerProtocol
 from pm_orchestrator.orchestrator import PMOrchestrator, create_orchestrator
 from pm_orchestrator.registry import RoleRegistry
@@ -21,6 +21,13 @@ DEMO_REQUESTS = {
     "contract": "统一前后端列表接口，约定空列表与错误的返回值。",
     "devops": "完成前后端功能，验证候选版本并受控发布。",
     "full_team": "重构用户权限设置页并补齐接口契约、安全审查与使用文档。",
+}
+
+_DEMO_STEPS = {
+    "project.started": 1, "team": 2,
+    "project.planning": 3, "proposal": 3, "spec": 3,
+    "batch": 4, "work": 4, "diff": 4, "help": 4, "approval": 4,
+    "project.reviewed": 5, "project.completed": 5,
 }
 
 
@@ -165,11 +172,11 @@ def _demo(scenario: str) -> int:
                 print(f"模拟人工审批前　{view.status}  code_accepted={view.code_accepted}  "
                       f"deployed_to_production={view.deployed_to_production}")
                 view = pm.approve_and_resume(name, view.pending_approvals[0].approval_id, approved=True, approver="demo")
-            steps = {"project": 1, "team": 2, "spec": 3, "batch": 4, "work": 4, "diff": 4, "help": 4, "approval": 4}
+            step = 1
             for event in store.list_events(name):
-                step = 5 if event.event_type in {"project.reviewed", "project.completed"} else steps[event.event_type.split('.')[0]]
-                if event.event_type == 'project.planning':
-                    step = 3
+                # New activity events inherit the current phase until a known transition.
+                group = event.event_type.partition(".")[0]
+                step = _DEMO_STEPS.get(event.event_type, _DEMO_STEPS.get(group, step))
                 print(f"[{step}/5] {event.event_type} ({event.actor}) {json.dumps(event.payload, ensure_ascii=False)}")
             print(f"{view.status}  code_accepted={view.code_accepted}  deployed_to_production={view.deployed_to_production}")
             if view.status != "completed":

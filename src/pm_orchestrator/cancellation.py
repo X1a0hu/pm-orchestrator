@@ -8,6 +8,10 @@ class Stopped(Exception):
     pass
 
 
+class StagedExecutionStopped(Stopped):
+    """The isolated worker stopped before promotion or any host-side operations."""
+
+
 stop_signal: ContextVar[Event | None] = ContextVar("project_stop", default=None)
 
 

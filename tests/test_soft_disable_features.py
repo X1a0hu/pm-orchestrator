@@ -7,10 +7,12 @@ import json
 import pytest
 from fastapi.testclient import TestClient
 
-from pm_orchestrator import models as m, server
+from pm_orchestrator import conversation, models as m, server
 from pm_orchestrator.cli import DemoRunner, main
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.interfaces import ApprovalRequiredError
+from pm_orchestrator.harnesses import CodexHarnessRunner
+from pm_orchestrator.orchestrator import create_orchestrator
 from pm_orchestrator.registry import RoleRegistry
 
 
@@ -349,6 +351,13 @@ def test_lightweight_execution_preserves_high_risk_approval_gate(tmp_path, monke
         assert len(paused["view"]["pending_approvals"]) == 1
         approval_id = paused["view"]["pending_approvals"][0]["approval_id"]
 
+        flags = client.get("/api/features").json()["settings"]
+        client.put("/api/features", json={**flags, "work_orders_enabled": True}).raise_for_status()
+        changed = client.post(f"/api/projects/risk-lite/approvals/{approval_id}",
+                              json={"approved": True, "approver": "admin", "sync": True})
+        assert changed.status_code == 409 and "工单系统" in changed.json()["detail"]
+        assert not (tmp_path / "app.py").exists()
+        client.put("/api/features", json=flags).raise_for_status()
         resumed = client.post(
             f"/api/projects/risk-lite/approvals/{approval_id}",
             json={"approved": True, "approver": "admin", "reason": "确认安全", "sync": True},
@@ -556,4 +565,61 @@ def test_lightweight_mode_merges_disguised_parallel_test_implementer_into_primar
         assert instance_id == "implementer-web"
         assert scopes == ["src/static", "tests/test_web.py", "tests/test_workbench.py"]
         assert criteria == ["AC-01", "AC-02"]
+        assert detail["brief"]["acceptance_criteria"][1]["verifiable_by"] == "implementer-web"
+
+
+@pytest.mark.parametrize("work_orders", [True, False])
+def test_merging_tests_preserves_default_source_scope(work_orders):
+    flags = FeatureSettings(work_orders_enabled=work_orders)
+    registry = RoleRegistry.load_default(disabled_roles=flags.disabled_roles)
+    brief = m.RequirementBrief(project_id="p", user_request="edit", summary="edit",
+        acceptance_criteria=[dict(id="A", description="update", verifiable_by="test-writer")],
+        selected_members=[
+            dict(instance_id="test-writer", role_id="implementer", rationale="tests", write_scope=["tests/**"]),
+            dict(instance_id="dev", role_id="implementer", rationale="code", deliverable_owner_for=["A"]),
+        ])
+    assert conversation._prepare_team(registry, brief, flags)
+    owner, = brief.selected_members
+    assert owner.write_scope == [*registry.get("implementer").default_write_scope, "tests/**"]
+    assert brief.acceptance_criteria[0].verifiable_by == "dev"
+
+
+def test_test_writer_with_two_source_owners_waits_for_both_copies(tmp_path, monkeypatch):
+    pm = create_orchestrator(tmp_path, harness_config=m.ProjectHarnessConfig(default_backend="codex"))
+    actors = ["tests", "backend", "frontend"]
+    snapshot = pm.workspace.compute_snapshot()
+    plan = m.DraftPlan(revision=1, token="plan", snapshot=snapshot, content="edit", write_scope=actors)
+    brief = m.RequirementBrief(project_id="p", user_request="edit", summary="edit",
+        acceptance_criteria=[dict(id=a, description=a, verifiable_by=a) for a in actors],
+        selected_members=[dict(instance_id=a, role_id="implementer", rationale=a, deliverable_owner_for=[a],
+                               write_scope=[a]) for a in actors])
+    assert conversation._prepare_team(pm.registry, brief, pm.features)
+    spec = conversation._direct_spec(brief, plan, None, pm.features)
+    spec.status = m.SpecStatus.LOCKED
+
+    def invoke(self, root, messages, schema, writable):
+        assert writable and root != tmp_path
+        if self.actor == "tests":
+            assert (root / "frontend/peak.webp").read_bytes() == b"RIFF\0\0\0\0WEBPVP8 "
+            assert (root / "backend/main.py").read_text() == "ok = True"
+        (root / self.actor).mkdir()
+        if self.actor == "frontend":
+            (root / "frontend/peak.webp").write_bytes(b"RIFF\0\0\0\0WEBPVP8 ")
+        else:
+            (root / self.actor / "main.py").write_text("ok = True")
+        return schema(summary="done", criteria_claimed=[self.actor])
+
+    monkeypatch.setattr(CodexHarnessRunner, "_invoke", invoke)
+    with pm.store:
+        pm.store.create_project("p", "edit", snapshot)
+        pm.store.save_brief(brief)
+        pm.store.save_spec(spec)
+        pm.workspace.authorized_scope = plan.write_scope
+        pm._create_orders(brief, spec, brief.selected_members)
+        pm._advance(brief, spec)
+        orders = pm.store.list_work_orders("p")
+        assert pm.get_status("p").status == "completed"
+        assert orders[-1].instance_id == "tests"
+        assert orders[-1].dependencies == [o.order_id for o in orders[:2]]
+    pm.runner.close()
 

@@ -45,8 +45,29 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   let queued: ProjectEvent[] = [];
   let dirty = false;
   let poll: number | undefined;
+  let pollDelay = 0;
+  let connected = false;
+  let reading = false;
+  let failures = 0;
   let reconnect = false;
   let firstState = true;
+
+  function watchProgress() {
+    if (signal.aborted) return;
+    // Even an open EventSource can stall behind a proxy. Reconcile active
+    // jobs periodically and back off when the snapshot endpoint is down.
+    const delay = failures ? Math.min(30_000, 1500 * 2 ** (failures - 1))
+      : snapshot?.workspace_busy ? 5000
+      : connected ? (snapshot?.running ? 15_000 : 0) : snapshot?.running ? 1500 : 5000;
+    if (poll !== undefined && pollDelay === delay) return;
+    window.clearInterval(poll);
+    poll = undefined;
+    pollDelay = delay;
+    if (!delay) return;
+    poll = window.setInterval(() => {
+      if (!reading && !signal.aborted) void refresh();
+    }, delay);
+  }
 
   function publish(next: ProjectDetailResponse) {
     // Activity may have arrived while the server was preparing this snapshot.
@@ -57,6 +78,8 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     const prev = snapshot;
     snapshot = next;
     revision++;
+    failures = 0;
+    watchProgress();
     handlers.onDetail(next);
     handlers.onError("");
     if (prev && (prev.view.status !== next.view.status || prev.running !== next.running ||
@@ -70,19 +93,29 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   const refresh = coalesceReads(async () => {
     if (signal.aborted) return;
     const before = revision;
+    reading = true;
     try {
       const next = await getProject(id, signal);
       if (signal.aborted) return;
       if (revision === before) publish(next);
       else schedule();
-      if (!unsubscribe) {
+      if (!unsubscribe && typeof EventSource !== "undefined") {
         unsubscribe = subscribeProjectEvents(id, next.events.at(-1)?.seq ?? 0, stream);
       }
     } catch (err) {
       if (!signal.aborted && revision === before) {
         if (err instanceof ApiError && err.status === 404) return stream.onClosed();
         handlers.onError(err instanceof Error ? err.message : "加载项目详情失败");
+        if (!(err instanceof ApiError) || err.status >= 500 || [408, 429].includes(err.status)) {
+          failures++;
+          watchProgress();
+        } else {
+          window.clearInterval(poll);
+          poll = undefined;
+        }
       }
+    } finally {
+      reading = false;
     }
   });
 
@@ -106,20 +139,19 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   const stream: StreamHandlers = {
     onOpen() {
       if (signal.aborted) return;
+      connected = true;
       handlers.onConnected(true);
-      window.clearInterval(poll);
-      poll = undefined;
+      watchProgress();
       if (reconnect) schedule();
       reconnect = false;
     },
     onError(closed) {
       if (signal.aborted) return;
+      connected = false;
       handlers.onConnected(false);
       reconnect = true;
       if (closed) unsubscribe = undefined;
-      poll ??= window.setInterval(() => {
-        if (!unsubscribe || snapshot?.running) void refresh();
-      }, 1500);
+      watchProgress();
     },
     onClosed() {
       if (signal.aborted) return;
@@ -147,7 +179,15 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   async function update(action: (id: string) => Promise<ProjectDetailResponse>) {
     if (signal.aborted) return;
     const before = revision;
-    const next = await action(id);
+    let next: ProjectDetailResponse;
+    try {
+      next = await action(id);
+    } catch (error) {
+      // A missing acknowledgement does not mean a mutation was rejected.
+      // Reconcile without ever replaying the action.
+      if (!signal.aborted) void refresh();
+      throw error;
+    }
     if (signal.aborted) return;
     // POST responses may be placeholders from before a fast job completed.
     if (before !== revision) return refresh();

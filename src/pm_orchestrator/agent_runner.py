@@ -262,7 +262,8 @@ class AgentRunner:
         messages = _messages(
             pm, "将需求拆成有稳定 ID 的可测验收项，verifiable_by 填验证人的角色或实例 ID。按风险选角，一项交付一名负责人，"
             "不拉无关角色。为每个成员分配唯一 instance_id、交付物和最小写入范围。"
-            "修改代码须有能写入的开发成员；高风险另配独立验证者。已确认的范围不要重复询问。",
+            "修改代码须有能写入的开发成员。按当前启用的角色和执行模式分工，"
+            "高风险且启用独立验证时另配验证者。已确认的范围不要重复询问。",
             project_id=project_id, user_request=user_request, available_roles=_role_catalog(available_roles),
             workspace_files=workspace_files[:200],
             **self._repository(pm, Phase.INTAKE, 6, user_request=user_request),

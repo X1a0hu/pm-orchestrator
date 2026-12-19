@@ -174,6 +174,7 @@ export function ChatStage({
   const scopeLocked = live && (executing || approvalPending);
   const executionView = detail?.workflow.mode === "execute" || scopeLocked;
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
+  const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const mode = scopeLocked ? "chat" : selectedMode ?? (!detail || detail.workflow.mode === "plan" ? "plan" : "chat");
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
@@ -181,34 +182,39 @@ export function ChatStage({
   const [files, setFiles] = useState<Attachment[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
   const [queue, setQueue] = useState<Turn[]>([]);
+  const [queueError, setQueueError] = useState("");
   const [stoppingExecution, setStoppingExecution] = useState(false);
   const [stoppingDiscussion, setStoppingDiscussion] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
   const composerEnabled = !busy && !submitting && !readingFiles && !stoppingDiscussion && isPmChannel &&
-    (!detail ? !!engines : live || (!detail.running && (canAnswer || canIterate)));
+    (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
   const hasDraft = !!composerText.trim() || !!files.length;
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queue.length;
-  const canExecute = canManagePlan && !!plan && !hasDraft;
+  const canExecute = canManagePlan && !!plan && !hasDraft && !detail?.workspace_busy;
 
   useEffect(() => { if (!executing) setStoppingExecution(false); }, [executing]);
   useEffect(() => { if (!discussing) setStoppingDiscussion(false); }, [discussing]);
   useEffect(() => {
     if (discussing) return;
-    if (!detail || !composerEnabled || !queue.length || composerError) return;
+    if (!detail || !composerEnabled || !queue.length || queueError) return;
     const next = queue[0];
     if (scopeLocked && next.mode === "plan") return;
     setSubmitting(true);
     void onDialog(next).then(() => setQueue(items => items.filter(item => item !== next)))
-      .catch(err => setComposerError(err.message)).finally(() => setSubmitting(false));
-  }, [discussing, scopeLocked, composerEnabled, queue, composerError]);
+      .catch(err => setQueueError(err instanceof Error ? err.message : "发送失败"))
+      .finally(() => setSubmitting(false));
+  }, [discussing, scopeLocked, composerEnabled, queue, queueError]);
 
   async function stop(lane: "execution" | "discussion") {
     if (!detail) return;
     const setStopping = lane === "execution" ? setStoppingExecution : setStoppingDiscussion;
     setStopping(true);
-    if (lane === "discussion") setQueue([]);
     try {
       const result = await stopProject(detail.view.project_id, lane);
+      if (lane === "discussion") {
+        setQueue([]);
+        setQueueError("");
+      }
       if (!result.stopping) { setStopping(false); onRefresh(); }
     }
     catch (err) { setComposerError(String(err)); setStopping(false); }
@@ -237,17 +243,19 @@ export function ChatStage({
 
   const defaults = defaultHarness(engines);
   const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
-  const needsSetup = !detail && !!engines && !canStartLive;
+  const needsSetup = !detail && (!engines || !canStartLive);
+  const shouldQueue = discussing || queue.length > 0;
 
   const composerPlaceholder = needsSetup ? "输入需求，配置引擎后发送，或选择上方离线演练…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
-    discussing ? "补充消息，排队发送…" : mode === "plan" ?
+    shouldQueue ? "补充消息，排队发送…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
 
   async function sendMessage(generatePlan = false) {
     if (generatePlan && !canManagePlan) return;
     const text = composerText.trim() || (generatePlan
-      ? hasConfirmedPlan ? "请根据后续讨论和补充需求，整理下一版方案。" : "请根据已有讨论生成最小可行计划。"
+      ? replan ? "请核对上次未完成的原因和当前文件，保留已完成的改动，重新规划剩余工作。"
+        : hasConfirmedPlan ? "请根据后续讨论和补充需求，整理下一版方案。" : "请根据已有讨论生成最小可行计划。"
       : files.length ? "请查看附件" : "");
     if (!text || !composerEnabled) return;
     setComposerError("");
@@ -269,7 +277,7 @@ export function ChatStage({
         });
       } else if (live) {
         const turn: Turn = {text, mode: generatePlan ? "plan" : mode, attachments: files};
-        if (discussing) setQueue(items => [...items, turn]);
+        if (shouldQueue) setQueue(items => [...items, turn]);
         else await onDialog(turn);
         if (generatePlan) setSelectedMode("plan");
       } else if (canAnswer) {
@@ -481,15 +489,16 @@ export function ChatStage({
                 type="button"
                 className="starter-card"
                 disabled={busy}
-                onClick={() =>
+                onClick={() => {
+                  setComposerError("");
                   void onQuickCreate({
                     mode: "demo",
                     demo_scenario: item.id,
                     user_request: item.request,
                     interactive: item.supports_interactive,
                     sync: false,
-                  })
-                }
+                  }).catch(err => setComposerError(err instanceof Error ? err.message : "启动演示失败"));
+                }}
               >
                 <div className="starter-card-head">
                   <span>{item.title}</span>
@@ -663,16 +672,29 @@ export function ChatStage({
               <Square size={12} fill="currentColor"/>{stoppingExecution ? "正在停止" : "停止施工"}
             </button>}
           </div>}
+          {isPmChannel && live && detail?.workspace_busy && !detail.running &&
+            <div className="execution-strip" role="status">工作区正忙，空闲后会自动刷新。</div>}
           {isPmChannel && live && detail?.resume_available && !approvalPending && !detail.running &&
             <div className="execution-strip">
               <span>{resumePhase}已暂停 · 可从断点继续</span>
               <button type="button" className="resume-execution" disabled={!canManagePlan}
                 onClick={() => void resumeExecution()}><Play size={13} />继续{resumePhase}</button>
             </div>}
-          {queue.map((item,i) => <div className="pending-turn" key={i}>
-            <span>排队中 · {item.text}</span>
-            <button type="button" className="icon-btn" title="取消排队" onClick={() => setQueue(items => items.filter((_,n) => i !== n))}><X size={14}/></button>
-          </div>)}
+          {queue.length > 0 && <div className="pending-turns">
+            {queue.map((item,i) => <div className="pending-turn" key={i}>
+              <span>{i === 0 && queueError ? "已暂停" : i === 0 && submitting ? "发送中" :
+                scopeLocked && item.mode === "plan" ? "等待解除规划限制" : "排队中"} · {item.text}</span>
+              {i === 0 && queueError && <button type="button" className="btn"
+                disabled={!composerEnabled || discussing || (scopeLocked && item.mode === "plan")}
+                onClick={() => setQueueError("")}>重试发送</button>}
+              <button type="button" className="icon-btn" title="取消排队" disabled={i === 0 && submitting}
+                onClick={() => {
+                  setQueue(items => items.filter((_,n) => i !== n));
+                  if (i === 0) setQueueError("");
+                }}><X size={14}/></button>
+            </div>)}
+          </div>}
+          {queueError && <div role="alert" className="composer-hint composer-hint--error">排队已暂停，{queueError}</div>}
           <div className="composer-pill">
             {files.map((file,i) => <button type="button" className="btn" key={i}
               onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>{file.name}<X size={14}/></button>)}
@@ -721,7 +743,7 @@ export function ChatStage({
                     onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>查看计划</button>
                 ) : (
                   <button type="button" disabled={!canManagePlan} onClick={() => void sendMessage(true)}>
-                    {plan ? "更新计划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}
+                    {plan ? "更新计划" : replan ? "重新规划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}
                   </button>
                 ))}
                 </>}
@@ -737,7 +759,7 @@ export function ChatStage({
             ) : <button
               type="submit"
               className="send-circle-btn"
-              aria-label={discussing ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}
+              aria-label={shouldQueue ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}
               disabled={!composerEnabled || !hasDraft}
             >
               <ArrowUpIcon size={16} />

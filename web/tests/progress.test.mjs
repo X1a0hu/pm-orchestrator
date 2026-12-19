@@ -83,6 +83,10 @@ test("resume distinguishes technical review, interrupted planning and unfinished
     view: {work_orders: [order("old", "accepted")]},
   };
   assert.equal(resumeLabel(detail), "规划");
+  detail.events.push(event("plan.dispatch_interrupted"), event("project.error"), event("conversation.completed"));
+  assert.equal(resumeLabel(detail), "派工");
+  detail.events.push(event("team.selected"));
+  assert.equal(resumeLabel(detail), "规划");
   detail.specs.push({status: "blocked"});
   assert.equal(resumeLabel(detail), "评审");
   detail.events.push(event("project.resumed", "pm", {phase: "review"}));

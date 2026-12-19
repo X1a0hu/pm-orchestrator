@@ -12,6 +12,7 @@ const vite = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 const { getFeatures, saveFeatures } = await vite.ssrLoadModule("/src/api/client.ts");
+const { readPreference, savePreference } = await vite.ssrLoadModule("/src/utils/preferences.ts");
 const { Sidebar } = await vite.ssrLoadModule("/src/components/Sidebar.tsx");
 const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 const { RightDrawer } = await vite.ssrLoadModule("/src/components/RightDrawer.tsx");
@@ -44,6 +45,19 @@ test("feature toggle API client reads and writes /api/features", async t => {
   assert.equal(write[0], "/api/features");
   assert.equal(write[1].method, "PUT");
   assert.deepEqual(JSON.parse(write[1].body), fullFeatures);
+});
+
+test("unavailable browser storage does not prevent startup or preference changes", t => {
+  const originalWindow = globalThis.window;
+  t.after(() => {
+    if (originalWindow === undefined) delete globalThis.window;
+    else globalThis.window = originalWindow;
+  });
+  globalThis.window = {get localStorage() { throw new DOMException("disabled", "SecurityError"); }};
+  assert.equal(readPreference("theme"), null);
+  assert.doesNotThrow(() => savePreference("theme", "daylight"));
+  globalThis.window = {localStorage: {setItem() { throw new DOMException("full", "QuotaExceededError"); }}};
+  assert.doesNotThrow(() => savePreference("theme", "midnight"));
 });
 
 test("Sidebar hides work-orders nav item when work_orders_enabled is false", () => {
@@ -159,6 +173,7 @@ test("ChatStage, RightDrawer and CollaborationBoard hide rework, work orders and
     config: { workspace: "/repo", llm: { configured: false, provider_mode: "unconfigured" }, demo_scenarios: [], features: disabledFeatures },
   }));
   assert.match(execChatHtml, /直接执行/);
+  assert.match(execChatHtml, /重新规划/);
   assert.doesNotMatch(execChatHtml, /生产部署/);
   assert.doesNotMatch(execChatHtml, /追加返工/);
 

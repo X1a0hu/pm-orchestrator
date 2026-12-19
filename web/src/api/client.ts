@@ -29,7 +29,25 @@ export class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function requestJson<T>(url: string, init?: RequestInit, timeoutMs = init?.method ? 90_000 : 30_000): Promise<T> {
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  if (init?.signal?.aborted) cancel();
+  else init?.signal?.addEventListener("abort", cancel, {once: true});
+  const timer = globalThis.setTimeout(cancel, timeoutMs);
+  try {
+    return await fetchJson<T>(url, {...init, signal: controller.signal});
+  } catch (error) {
+    if (init?.signal?.aborted || error instanceof ApiError) throw error;
+    const message = controller.signal.aborted ? "请求超时" : "连接中断或服务响应异常";
+    throw new Error(init?.method ? message + "，请先刷新核对操作结果，避免重复提交" : message + "，请检查连接");
+  } finally {
+    globalThis.clearTimeout(timer);
+    init?.signal?.removeEventListener("abort", cancel);
+  }
+}
+
+async function fetchJson<T>(url: string, init: RequestInit): Promise<T> {
   const response = await fetch(url, {
     ...init,
     credentials: "same-origin",
@@ -47,6 +65,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       const data = (await response.json()) as { detail?: unknown };
       if (typeof data.detail === "string" && data.detail.trim()) {
         message = data.detail;
+      } else if (response.status === 422 && Array.isArray(data.detail)) {
+        // Pydantic errors may also include credentials, file bodies or an entire request in "input".
+        const issue = data.detail[0];
+        const path = Array.isArray(issue?.loc) ? issue.loc.filter((key: unknown) => key !== "body").join(".") : "";
+        const reason = typeof issue?.msg === "string" ? issue.msg : "请检查输入内容";
+        message = path ? `参数 ${path} 有误，${reason}` : reason;
       }
     } catch {
       // Fall back to HTTP status text when body is not JSON.
@@ -184,7 +208,7 @@ export function sendDialog(projectId: string, action: import("../types/api").Dia
 
 export function checkEngine(backend: string, model: string) {
   return requestJson<{connected:boolean; read:boolean; write:boolean; command:boolean; sandbox:boolean|null; transport?:string}>(
-    `/api/harnesses/${backend}/check?model=${encodeURIComponent(model)}`, {method:"POST"});
+    `/api/harnesses/${backend}/check?model=${encodeURIComponent(model)}`, {method:"POST"}, 30 * 60_000);
 }
 
 export function stopProject(projectId: string, lane: "discussion" | "execution") {

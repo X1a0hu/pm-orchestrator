@@ -28,20 +28,21 @@ import httpx
 from pydantic import Field, ValidationError
 
 from pm_orchestrator import models as m
-from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cancellation import StagedExecutionStopped, Stopped, checkpoint
 from pm_orchestrator.agent_runner import (
     AgentRunner, _ExecutionReport, _json, _messages, _phase_for,
 )
 from pm_orchestrator.concurrency import ConcurrencyController
 from pm_orchestrator.harness_rpc import (
-    HarnessRateLimit, HarnessTimeout, TransportUnavailable, TurnDeadline, is_rate_limit, run_primary,
+    HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, is_rate_limit, run_primary,
 )
 from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ToolCallRequest
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
 from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
 from pm_orchestrator.workspace import (
-    WorkspaceManager, _IGNORED, _PROTECTED, _linked, _path_key, _sensitive, _walk_error, normalize_relative,
+    WorkspaceManager, _IGNORED, _PROTECTED, _linked, _opaque_path, _path_key, _sensitive, _walk_error,
+    normalize_relative,
 )
 
 CUSTOM_API_PRESETS = {
@@ -414,6 +415,18 @@ def _files(root: Path, *, reject: bool):
             relative = path.relative_to(root).as_posix()
             info = path.lstat()
             directory_entry = name in dirs
+            # Python test runs create these directories even in a clean copy.
+            # They are never part of the workspace snapshot or promoted.
+            if (directory_entry and _path_key(name) in {"__pycache__", ".pytest_cache"}
+                    and not _linked(path)):
+                dirs.remove(name)
+                continue
+            if _opaque_path(relative):
+                if reject:
+                    raise PolicyViolationError("隔离副本含无法安全写入的文件名，请使用有效的 UTF-8 路径")
+                if directory_entry:
+                    dirs.remove(name)
+                continue
             unsafe = (_linked(path) or _path_key(name) in _IGNORED | _PROTECTED or _sensitive(relative)
                       or (name.lower().startswith(".env") and name.lower() not in
                           {".env.example", ".env.sample", ".env.template"})
@@ -833,7 +846,8 @@ class _ExternalRunner(AgentRunner):
             "这些操作仅在对应能力已列出时授权，编辑严格限制于 write_scope。"
             "不要求工具名称与能力名称相同。run_command 专指其他命令和申请宿主执行，"
             "其缺失不影响上述已授权文件操作。不得以此运行脚本、访问外部或执行越权操作。"
-            "优先按 rework_feedback 逐项修复，后续验证交给 QA，非阻塞事项不用等待其他成员。"
+            "优先按 rework_feedback 逐项修复，在授权范围内自检。仅在已安排 QA 时交接独立验证，"
+            "非阻塞事项不用等待其他成员。"
             "确有交付依赖时才设置 blocks_current_order=true，suggested_role_id 填对应角色或成员实例。"
             "在隔离副本内完成当前工单，未经授权不得发布或执行高风险操作。"
             "requested_operations 默认留空，仅在任务需要且已列入 effective_tools 时申请受控操作。"
@@ -896,9 +910,18 @@ class _ExternalRunner(AgentRunner):
                 regression = self._candidate_regression(spec, order, role, snapshot)
                 commands.append(regression)
             with (nullcontext(prepared[0]) if prepared else StagingWorkspace(self.workspace)) as stage:
-                report = (prepared[1].result() if prepared else
-                          self._stage_execution(stage, spec, order, role, latest_baseline, regression))
-                checkpoint()
+                try:
+                    report = (prepared[1].result() if prepared else
+                              self._stage_execution(stage, spec, order, role, latest_baseline, regression))
+                    checkpoint()
+                except Stopped as exc:
+                    if commands:
+                        raise
+                    raise StagedExecutionStopped() from exc
+                except HarnessRateLimit as exc:
+                    if commands:
+                        raise
+                    raise StagedRateLimit() from exc
                 PromotionGate.promote(stage.root, stage.staging_before, self.workspace, base, order, spec, phase)
             for op in report.requested_operations:
                 if op.tool_name == "run_command" and self._defer_verification(

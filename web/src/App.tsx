@@ -27,6 +27,7 @@ import { NewProjectDialog } from "./components/NewProjectDialog";
 import { HarnessSettingsDialog } from "./components/HarnessSettingsDialog";
 import { ModelDialog } from "./components/ModelPicker";
 import { defaultHarness } from "./utils/format";
+import { readPreference, savePreference } from "./utils/preferences";
 import { RightDrawer } from "./components/RightDrawer";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SpecView } from "./components/SpecView";
@@ -77,7 +78,7 @@ async function initializeAuth() {
 
 export function App() {
   const [skin, setSkin] = useState<"midnight" | "daylight">(() => {
-    const saved = window.localStorage.getItem("pm-orch-skin");
+    const saved = readPreference("pm-orch-skin");
     return saved === "daylight" ? "daylight" : "midnight";
   });
   const [auth, setAuth] = useState<AuthStatusResponse | null>(null);
@@ -87,7 +88,7 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute("data-skin", skin);
-    window.localStorage.setItem("pm-orch-skin", skin);
+    savePreference("pm-orch-skin", skin);
   }, [skin]);
 
   useEffect(() => {
@@ -151,6 +152,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [bootLoading, setBootLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState("");
+  const [listError, setListError] = useState("");
   const [actionBusy, setActionBusy] = useState(false);
   const [streamConnected, setStreamConnected] = useState(false);
   const [newSession, setNewSession] = useState<{ path?: string; demo?: boolean } | null>(null);
@@ -186,9 +188,15 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const reloadProjects = useMemo(() => coalesceReads(async () => {
     const version = listVersion.current;
     const list = await listProjects();
-    if (version === listVersion.current) setProjects(list);
+    if (version === listVersion.current) {
+      setProjects(list);
+      setListError("");
+    }
     return list;
   }), []);
+  const refreshList = useCallback(() => {
+    void reloadProjects().catch(() => setListError("会话列表同步失败，请刷新列表"));
+  }, [reloadProjects]);
 
   const selectProject = useCallback((projectId: string | null, view: "chat" | "board" = "chat") => {
     if (projectId !== selectedProjectId) {
@@ -219,7 +227,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         selectProject(null);
       }
     }
-    await reloadProjects();
+    refreshList();
   };
 
   useEffect(() => {
@@ -287,10 +295,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       onDetail: setDetail,
       onConnected: setStreamConnected,
       onError: setErrorMessage,
-      onListChange: () => { void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败")); },
+      onListChange: refreshList,
       onClosed: () => {
         selectProject(null);
-        void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败"));
+        refreshList();
       },
     });
     sync.current = session;
@@ -299,7 +307,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       sync.current = null;
       session.close();
     };
-  }, [selectedProjectId, config?.workspace, selectProject, reloadProjects]);
+  }, [selectedProjectId, config?.workspace, selectProject, refreshList]);
 
   async function handleCreateProject(payload: CreateProjectPayload) {
     const version = generation.current;
@@ -310,8 +318,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         selectProject(created.view.project_id);
         setDetail(created);
       }
-      await reloadProjects();
     } finally {
+      // The server may have accepted the request even when the reply was lost.
+      // A failed list refresh must never turn a successful creation into a retry.
+      refreshList();
       if (version === generation.current) setActionBusy(false);
     }
   }
@@ -388,15 +398,15 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       />
 
       <div className="main-stage">
-        {errorMessage ? (
+        {errorMessage || listError ? (
           <div className="error-strip" role="alert">
-            <span>{errorMessage}</span>
+            <span>{errorMessage || listError}</span>
             <button
               type="button"
               className="btn"
-              onClick={() => void refreshAll()}
+              onClick={() => errorMessage ? void refreshAll() : refreshList()}
             >
-              重连
+              {errorMessage ? "重连" : "刷新列表"}
             </button>
           </div>
         ) : null}
@@ -411,11 +421,14 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           </div>
         ) : showList ? (
           <div className="welcome-stage">
-            {!errorMessage && <span className="welcome-desc">未选择会话</span>}
+            {!errorMessage && <>
+              <span className="welcome-desc">选择已有会话，或向 PM 描述新需求</span>
+              <button type="button" className="btn btn--primary" onClick={() => openView("chat")}>打开 PM 主控室</button>
+            </>}
           </div>
         ) : resolvedView === "chat" || resolvedView === "board" ? (
           <>
-            {detail && <ChatStage
+            {(detail || resolvedView === "chat") && <ChatStage
               hidden={resolvedView === "board"}
               onOpenBoard={() => openView("board")}
               key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
@@ -539,7 +552,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               const session = sync.current;
               await saveModels(config.workspace, next, project);
               void session?.refresh();
-              void reloadProjects().catch(() => setErrorMessage("刷新会话列表失败"));
+              refreshList();
             } else {
               await saveModels(config.workspace, next);
               setEngines(prev => prev && {...prev, defaults: next});
@@ -549,7 +562,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       {settingsOpen && <HarnessSettingsDialog
         engines={engines} probing={probing} probeError={probeError}
         onRefresh={refreshEngines} onClose={() => setSettingsOpen(false)}
-        onFeaturesChange={() => { void loadWorkspaceMeta(); }}
+        onFeaturesChange={features => {
+          setConfig(previous => previous && {...previous, features});
+          void refreshAll();
+        }}
         onSave={async payload => {
           const data = await updateCustomAPI(payload);
           setEngines(data);

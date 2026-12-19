@@ -10,6 +10,7 @@ import type {
 } from "../types/api";
 import { defaultHarness, engineLabel, formatTime, memberLabel, modelLabel, roleLabel } from "../utils/format";
 import { currentOrders } from "../utils/progress";
+import { readPreference, savePreference } from "../utils/preferences";
 import { SessionTree } from "./SessionTree";
 import { BotAvatar, type BotMood } from "./BotAvatar";
 import {
@@ -99,15 +100,12 @@ export function Sidebar({
 }: SidebarProps) {
   const [query, setQuery] = useState("");
   const [rosterCollapsed, setRosterCollapsed] = useState<boolean>(
-    () => window.localStorage.getItem("pm-orch-collapse-roster") === "1"
+    () => readPreference("pm-orch-collapse-roster") === "1"
   );
 
   function toggleRoster() {
-    setRosterCollapsed((prev) => {
-      const next = !prev;
-      window.localStorage.setItem("pm-orch-collapse-roster", next ? "1" : "0");
-      return next;
-    });
+    setRosterCollapsed(!rosterCollapsed);
+    savePreference("pm-orch-collapse-roster", rosterCollapsed ? "0" : "1");
   }
 
   const needle = query.trim().toLowerCase();

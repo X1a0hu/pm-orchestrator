@@ -12,9 +12,9 @@ from typing import Callable, Protocol, cast
 from uuid import uuid4
 
 from pm_orchestrator import models as m
-from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cancellation import StagedExecutionStopped, Stopped, checkpoint
 from pm_orchestrator.features import FeatureController, FeatureSettings
-from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessTimeout
+from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessTimeout, StagedRateLimit
 from pm_orchestrator.interfaces import (
     AgentRunnerProtocol, ApprovalRequiredError, LLMClientProtocol, OrchestratorError,
     PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceChangedError, WorkspaceManagerProtocol,
@@ -808,6 +808,12 @@ class PMOrchestrator:
         self._event(spec.project_id, "work.started", order.instance_id, order_id=order.order_id,
                     version=spec.version, snapshot=snapshot)
 
+    def _defer_order(self, order: m.WorkOrder, *, discarded: bool) -> None:
+        order.status = m.WorkOrderStatus.PENDING
+        self.store.save_work_order(order)
+        self._event(order.project_id, "work.deferred", order.instance_id, order_id=order.order_id,
+                    version=order.spec_version, discarded=discarded)
+
     def _execute(self, spec: m.UnifiedSpec, order: m.WorkOrder, *, approval: m.ApprovalDecision | None = None,
                  request: m.ApprovalRequest | None = None, staged=None, recheck_only=False) -> m.Deliverable | None:
         checkpoint()
@@ -826,6 +832,9 @@ class PMOrchestrator:
             deliverable, evidence = execute(spec=spec, work_order=order,
                 role=self.registry.get(order.role_id), approvals=[approval] if approval else [],
                 approval_requests=[request] if request else [], **context)
+        except StagedExecutionStopped:
+            self._defer_order(order, discarded=True)
+            raise
         except Exception as exc:
             # A tool can change files before the next tool asks for approval or fails.
             snapshot = self.workspace.compute_snapshot()
@@ -847,7 +856,9 @@ class PMOrchestrator:
                             snapshot=snapshot, operation=pending.operation)
                 self._block(order, f"等待审批 {pending.approval_id}：{pending.operation}")
                 return None
-            self._block(order, str(exc), transient=isinstance(exc, (HarnessInterrupted, HarnessTimeout)))
+            transient = isinstance(exc, (HarnessInterrupted, HarnessTimeout, StagedRateLimit))
+            reason = "已停止，无法确认本次操作是否完成，请核对改动后重新规划" if isinstance(exc, Stopped) else str(exc)
+            self._block(order, reason, transient=transient)
             if isinstance(exc, OrchestratorError):
                 return None
             raise
@@ -962,17 +973,17 @@ class PMOrchestrator:
                         return
                     for future in wait(pending, timeout=1, return_when=FIRST_COMPLETED).done:
                         checkpoint()
-                        order, finish, stage = pending.pop(future)
+                        order, finish, stage = pending[future]
                         self._execute(spec, order, staged=finish)
+                        del pending[future]
                         stage.close()
             finally:
                 # Unpromoted stages are discarded on cancellation. Never leave
                 # siblings marked as running after the coordinator has exited.
+                unpromoted = {order.order_id for order, _, _ in pending.values()}
                 for order in batch:
                     if order.status == m.WorkOrderStatus.IN_PROGRESS:
-                        order.status = m.WorkOrderStatus.PENDING
-                        self.store.save_work_order(order)
-                        self._event(pid, "work.deferred", order.instance_id, order_id=order.order_id)
+                        self._defer_order(order, discarded=order.order_id in unpromoted)
 
     def _dispatch_ready(self, spec: m.UnifiedSpec) -> list[m.WorkOrder]:
         while True:
@@ -1366,6 +1377,8 @@ class PMOrchestrator:
         if operations or request.status != m.ApprovalStatus.PENDING:
             # An unknown external outcome is reconciled externally, never automatically replayed.
             return self.get_status(pid)
+        if approved and not self.features.matches_execution_mode(self.store.list_events(pid)):
+            raise WorkspaceChangedError("工单系统开关已变化，请恢复原设置后审批，或拒绝操作并重新规划")
         brief, spec = self._context(pid)
         order = self.store.get_work_order(request.work_order_id)
         if not order or order.project_id != pid or order.spec_version != spec.version or order.status != m.WorkOrderStatus.BLOCKED:

@@ -47,6 +47,11 @@ export function currentOrders(detail: ProjectDetailResponse) {
 
 export function resumeLabel(detail: ProjectDetailResponse) {
   if (!currentOrders(detail).length) {
+    for (let i = detail.events.length - 1; i >= 0; i--) {
+      const type = detail.events[i].event_type;
+      if (type === "plan.dispatch_interrupted") return "派工";
+      if (["plan.confirmed", "team.selected", "batch.started"].includes(type)) break;
+    }
     const status = detail.specs.at(-1)?.status;
     if (status === "blocked") return "评审";
     if (status === "reviewing") return "规划";

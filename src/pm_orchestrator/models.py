@@ -618,6 +618,7 @@ class ProjectSummary(StrictModel):
 
 
 class ProjectDetailResponse(StrictModel):
+    workspace_busy: bool = False
     extra_rework_order_ids: list[str] = Field(default_factory=list)
     current_order_ids: list[str] = Field(default_factory=list)
     executing: bool = False

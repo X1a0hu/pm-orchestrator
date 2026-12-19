@@ -87,6 +87,22 @@ def test_review_context_includes_objections_for_pm_and_consultants(review_pm, mo
     assert not review_pm.store.list_work_orders("p")
 
 
+def test_replan_uses_redacted_objections_and_current_workspace_without_replaying(review_pm, monkeypatch):
+    def discussion(pid, role, actor, messages, schema, images, session):
+        prompt = json.loads(messages[-1]["content"])
+        assert prompt["previous_scope"] == ["src"] and prompt["previous_plan"] == "MVP"
+        assert prompt["workspace_changed"] is True
+        assert prompt["execution_status"] == "blocked" and prompt["review_context"]["objector_count"] == 7
+        assert all(s not in str(messages) for s in ("SECRETKEY", "PRIVATE_PLAN_TOKEN", "obsolete"))
+        return schema(reply="保留已交付部分", plan="更新剩余实现", write_scope=["src/new.py"])
+
+    monkeypatch.setattr(review_pm.runner, "discussion", discussion)
+    conversation.discuss(review_pm, "p", conversation.Turn(mode="plan", text="重新规划"))
+    flow = review_pm.store.workflow("p")
+    assert flow.mode == "plan" and flow.plan.revision == 2 and flow.plan.write_scope == ["src/new.py"]
+    assert not review_pm.store.list_work_orders("p")
+
+
 def test_distinguish_product_decisions_and_approvals_from_internal_issues(review_pm):
     spec = review_pm.store.get_latest_spec("p")
     spec.user_decisions_needed = ["Keep offline mode?"]

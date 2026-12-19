@@ -1,3 +1,5 @@
+import os
+import time
 from threading import Event
 
 import pytest
@@ -8,6 +10,7 @@ from pm_orchestrator.orchestrator import PMOrchestrator
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.server import create_app
 from pm_orchestrator.state import StateStore
+from pm_orchestrator.workspace import WorkspaceManager
 
 
 def add_role(root):
@@ -21,6 +24,8 @@ def test_browse_and_validate(tmp_path):
     for name in ['z', 'a', '.git', '.venv', '.hidden', 'node_modules', '__pycache__', '.pytest_cache']:
         (tmp_path / name).mkdir()
     (tmp_path / 'file').touch()
+    if os.name == "posix":
+        (tmp_path / os.fsdecode(b"\xff")).mkdir()
     (tmp_path / 'a/.git').mkdir()
     with TestClient(create_app(tmp_path)) as client:
         result = client.get('/api/workspaces/browse').json()
@@ -120,10 +125,15 @@ def test_live_project_binding_baseline_and_diff(tmp_path, monkeypatch, intent):
         body = {'project_id': 'live', 'mode': 'live', 'workspace_path': 'target', 'sync': True,
                 'change_intent': intent, 'user_request': 'edit'}
         assert client.post('/api/projects', json=body).status_code == 400
-        client.post('/api/projects', json={**body, 'create_workspace_if_missing': True}).raise_for_status()
+        created = client.post('/api/projects', json={**body, 'create_workspace_if_missing': True})
+        created.raise_for_status()
+        assert 'batch_base_files' not in created.text
         assert client.get('/api/projects').json()['projects'][0]['workspace_path'] == str(target)
         client.post('/api/workspace', json={'workspace': 'other', 'create_if_missing': True}).raise_for_status()
         detail = client.get('/api/projects/live').json()
+        assert all('batch_base_files' not in event['payload'] for event in detail['events'])
+        stream = client.get('/api/projects/live/events/stream?once=true').text
+        assert 'batch.started' in stream and 'batch_base_files' not in stream
         assert detail['workspace_path'] == str(target)
         assert detail['baseline_runs'][0]['commands'][0]['exit_code'] == 0
         patch = detail['latest_changeset']['patches'][0]
@@ -131,6 +141,27 @@ def test_live_project_binding_baseline_and_diff(tmp_path, monkeypatch, intent):
         assert '-before' in patch['unified_diff'] and '+after' in patch['unified_diff']
         client.post('/api/projects/live/answer', json={'answer': 'ok', 'sync': True}).raise_for_status()
         assert (target / 'answer.txt').read_text() == 'ok'
+
+
+def test_stop_queued_discussion_does_not_wait_for_workspace(tmp_path, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail('queued discussion must not call the model')
+
+    monkeypatch.setenv('OPENAI_API_KEY', 'offline')
+    monkeypatch.setattr('pm_orchestrator.conversation.discuss', unexpected)
+    with TestClient(create_app(tmp_path)) as client, WorkspaceManager(tmp_path).lock:
+        queued = client.post('/api/projects', json={
+            'project_id': 'queued', 'mode': 'live', 'user_request': 'test'})
+        assert queued.status_code == 202 and queued.json()['discussing']
+        assert client.post('/api/projects/queued/stop?lane=discussion').json()['stopping']
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            detail = client.get('/api/projects/queued').json()
+            if not detail['running']:
+                break
+            time.sleep(.05)
+        assert not detail['running'] and detail['view']['status'] == 'stopped'
+        assert detail['events'][-1]['event_type'] == 'project.stopped'
 
 
 def test_background_job_survives_switch(tmp_path, monkeypatch):
