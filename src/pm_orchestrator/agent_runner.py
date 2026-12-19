@@ -106,6 +106,12 @@ class _DeployRelease(StrictModel):
 
 
 _READ_TOOLS = {"list_files", "read_file", "diff_file", "search_files"}
+_REPORT_GUIDANCE = (
+    "unresolved_issues 的每一项都会阻断交付。当前工单的真实缺陷、未满足的交付要求、"
+    "必验失败或无法完成的必验项必须列入。仅当工单明确允许等价验证且替代检查实际通过时，"
+    "将替代方法、结果和原检查未执行的原因写入 summary。工单范围外或明确由其他阶段负责的"
+    "检查也在 summary 说明验证边界，不作为本工单阻断项。没有阻断项时返回空列表，未实测不得声称通过。"
+)
 _EXECUTION_GUIDANCE = (
     "只使用 effective_tools 明列的工具，在 write_scope 内交付。优先按 rework_feedback 逐项修复已指出的缺陷。"
     "支援请求的 suggested_role_id 填已知角色 ID，未确定时留空。仅当前工单确实无法交付时才设置 "
@@ -131,7 +137,7 @@ class _ExecutionReport(StrictModel):
     summary: str = Field(min_length=1)
     criteria_claimed: list[str] = Field(default_factory=list)
     help_requests: list[HelpRequest] = Field(default_factory=list)
-    unresolved_issues: list[str] = Field(default_factory=list)
+    unresolved_issues: list[str] = Field(default_factory=list, description=_REPORT_GUIDANCE)
     verification_passed: bool = False
     test_cases: list[str] = Field(default_factory=list)
     expected_vs_actual: str = ""
@@ -418,17 +424,20 @@ class AgentRunner:
         bound_requests = [r for r in approval_requests or [] if r.project_id == work_order.project_id
                           and r.work_order_id == work_order.order_id and r.requested_by == work_order.instance_id]
         approved_ids = {d.approval_id for d in approvals or [] if d.approved}
-        messages = _messages(
-            role, "执行当前工单。通过授权工具取得真实结果，遵守共享文件归属。恢复已审批操作时使用原始操作、"
-            "环境与制品版本，再次通过受控工具校验。在本轮结束时报告完成情况和阻塞。"
-            "基线仅供比较，具备命令权限的重构 QA 必须实际运行回归命令。" + _EXECUTION_GUIDANCE,
-            phase=phase, work_order=work_order, base_snapshot=base_snapshot,
-            effective_tools=sorted(allowed),
-            latest_baseline=latest_baseline, preservation_contract=spec.preservation_contract,
-            approved_operations=[r for r in bound_requests if r.approval_id in approved_ids],
+        requirements = dict(
             clauses=_clauses_for(spec, work_order.instance_id, role.id),
             contracts=[c for c in spec.contracts if c.contract_id in work_order.contract_ids],
             acceptance_criteria=[c for c in spec.acceptance_criteria if c.id in work_order.criteria_ids],
+            preservation_contract=spec.preservation_contract,
+        )
+        messages = _messages(
+            role, "执行当前工单。通过授权工具取得真实结果，遵守共享文件归属。恢复已审批操作时使用原始操作、"
+            "环境与制品版本，再次通过受控工具校验。在本轮结束时报告完成情况和阻塞。"
+            "基线仅供比较，具备命令权限的重构 QA 必须实际运行回归命令。" + _EXECUTION_GUIDANCE + _REPORT_GUIDANCE,
+            phase=phase, work_order=work_order, base_snapshot=base_snapshot,
+            effective_tools=sorted(allowed),
+            latest_baseline=latest_baseline, **requirements,
+            approved_operations=[r for r in bound_requests if r.approval_id in approved_ids],
         )
         commands: list[CommandExecutionRecord] = []
         policy_issues: list[str] = []
@@ -476,9 +485,9 @@ class AgentRunner:
         changed_files = self.workspace.diff_since_snapshot(base_files)
         report = self.llm.complete_json(_messages(
             role, "按工单验收项汇报，区分完成项和阻塞。核对工具的实际返回，仅申领已覆盖的 criteria_ids。"
-            "若负责验证，说明实际运行的用例及预期与实际结果，未验证的项不能报告通过。",
+            "若负责验证，说明实际运行的用例及预期与实际结果，未验证的项不能报告通过。" + _REPORT_GUIDANCE,
             work_order=work_order, transcript=messages[2:], changed_files=changed_files,
-            result_snapshot=result_snapshot, last_observed_snapshot=observed_snapshot, commands=commands,
+            result_snapshot=result_snapshot, last_observed_snapshot=observed_snapshot, commands=commands, **requirements,
             policy_issues=policy_issues,
         ), _ExecutionReport, model=role.recommended_model)
         return self._finish_execution(report, work_order, role, spec, phase, verifier, base_snapshot,

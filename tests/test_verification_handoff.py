@@ -1,12 +1,13 @@
 """Host verification requests never grant the originating worker more permissions."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from pm_orchestrator import models as m
 from pm_orchestrator.agent_runner import AgentRunner
-from pm_orchestrator.harnesses import CodexHarnessRunner
+from pm_orchestrator.harnesses import CodexHarnessRunner, _export_strict_schema
 from pm_orchestrator.interfaces import ApprovalRequiredError, PolicyViolationError, ToolCallRequest
 from pm_orchestrator.policy import PolicyEngine
 from pm_orchestrator.registry import RoleRegistry
@@ -30,6 +31,44 @@ def setup_order(tmp_path, role_id="implementer", phase="execution", tools=("read
 def operation(command="echo should-not-run", env="isolated", tool="run_command"):
     return dict(tool_name=tool, operation=command, target_environment=env,
                 diff_summary="test", impact="test", rollback_plan="none")
+
+
+@pytest.mark.parametrize("backend", ["codex", "api"])
+@pytest.mark.parametrize("alternative", [True, False])
+def test_report_preserves_verification_requirements(tmp_path, monkeypatch, backend, alternative):
+    runner, args = setup_order(tmp_path)
+    spec = args["spec"]
+    clause = "可直接调用新增测试函数，全量回归交由主控" if alternative else "必须运行完整回归"
+    spec.clauses[0].details = clause
+    spec.acceptance_criteria[0].description = "验证摄影署名"
+    spec.acceptance_criteria.append(spec.acceptance_criteria[0].model_copy(update={"id": "B"}))
+    limitation = "隔离环境无 pytest，未运行全量回归"
+
+    def report(messages, schema, **kwargs):
+        context = json.loads(messages[1]["content"])
+        requirements = context["spec"] if backend == "codex" else context
+        assert requirements["clauses"][0]["details"] == clause
+        assert requirements["acceptance_criteria"][0]["description"] == "验证摄影署名"
+        if backend == "api":
+            assert [c["id"] for c in requirements["acceptance_criteria"]] == ["A"]
+        guidance = _export_strict_schema(schema)["properties"]["unresolved_issues"]["description"]
+        assert guidance in messages[0]["content"]
+        assert "必验失败" in guidance and "等价验证" in guidance and "summary" in guidance
+        return schema(summary="直接调用测试通过。" + limitation if alternative else "缺少测试依赖",
+                      criteria_claimed=["A"] if alternative else [],
+                      unresolved_issues=[] if alternative else [limitation])
+
+    if backend == "codex":
+        monkeypatch.setattr(runner, "_invoke", lambda root, messages, schema, writable: report(messages, schema))
+    else:
+        client = SimpleNamespace(chat_with_tools=lambda *a, **kw: SimpleNamespace(content="", tool_calls=[]),
+                                 complete_json=report)
+        runner = AgentRunner(client, runner.policy, runner.workspace)
+    delivery, evidence = runner.run_member_execution(**args)
+    assert not evidence and not delivery.self_check_commands
+    assert delivery.unresolved_issues == ([] if alternative else [limitation])
+    if alternative:
+        assert limitation in delivery.summary
 
 
 def assert_handoff(deliverable, evidence):

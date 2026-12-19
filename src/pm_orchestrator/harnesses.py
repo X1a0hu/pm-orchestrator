@@ -30,7 +30,7 @@ from pydantic import Field, ValidationError
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import StagedExecutionStopped, Stopped, checkpoint
 from pm_orchestrator.agent_runner import (
-    AgentRunner, _ExecutionReport, _json, _messages, _phase_for,
+    AgentRunner, _ExecutionReport, _REPORT_GUIDANCE, _json, _messages, _phase_for,
 )
 from pm_orchestrator.concurrency import ConcurrencyController
 from pm_orchestrator.harness_rpc import (
@@ -856,8 +856,9 @@ class _ExternalRunner(AgentRunner):
             "每项只含一条可自动退出的独立命令，不含说明、Markdown、命令串、常驻服务或交互步骤。"
             "host_regression 是宿主在本次候选副本的本地回归结果，仅申领实际覆盖的验收项。"
             "本地测试不代表真实上游、浏览器或部署通过。"
-            "QA 请将缺少授权或环境而无法核实的项列入 unresolved_issues，不要把验证请求再转交给自己。"
-            "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。",
+            "QA 不能把验证请求再转交给自己。缺少授权或环境导致无法核实本工单必验项时必须报告阻断。"
+            "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。"
+            + _REPORT_GUIDANCE,
             spec=spec, work_order=order,
             phase=phase, latest_baseline=latest_baseline, host_regression=regression,
             effective_tools=sorted(allowed), writable=writable)
