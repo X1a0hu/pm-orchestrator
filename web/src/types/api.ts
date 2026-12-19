@@ -490,7 +490,9 @@ export interface AwaitingInput {
 
 export type DialogMode = "chat" | "plan";
 export type Attachment = { name: string; mime: string; data: string };
-export type Turn = { text: string; mode: DialogMode; attachments: Attachment[] };
+export type Turn = { text: string; attachments: Attachment[] } & (
+  {mode: "chat"; auto_execute?: never} | {mode: "plan"; auto_execute?: true}
+);
 export type DraftPlan = { revision: number; token: string; snapshot: string; content: string; write_scope: string[] };
 export interface ExtraRework {
   review_id: string;
@@ -499,9 +501,20 @@ export interface ExtraRework {
   attempts: number;
   note?: string;
 }
-export type DialogAction = Turn | { plan: DraftPlan; rework_limit?: number } | { resume: true; extra_rework?: ExtraRework };
+export type DialogAction = Turn | { plan: DraftPlan; rework_limit?: number } |
+  { resume: true; extra_rework?: ExtraRework } | { deliver: true };
+
+export interface Delivery {
+  status: "running" | "failed" | "completed";
+  stage: string;
+  summary: string;
+  commit?: string | null;
+  retryable: boolean;
+}
 
 export interface ProjectDetailResponse {
+  auto_delivery_enabled?: boolean;
+  delivery?: Delivery | null;
   extra_rework_order_ids?: string[];
   current_order_ids?: string[];
   workflow: { mode: DialogMode | "execute"; plan: DraftPlan | null; consultants: string[]; follow_up: string };
@@ -555,6 +568,7 @@ export interface FeaturesResponse {
 }
 
 export interface ConfigResponse {
+  auto_delivery_enabled?: boolean;
   custom_api: Omit<CustomAPIConfigView, "masked_api_key"> & { masked_api_key?: string };
   default_workspace: string;
   recent_workspaces: string[];
@@ -571,6 +585,7 @@ export interface ConfigResponse {
 
 export interface CreateProjectPayload {
   workflow?: DialogMode;
+  auto_execute?: true;
   attachments?: Attachment[];
   harness_config?: ProjectHarnessConfig;
   workspace_path?: string;

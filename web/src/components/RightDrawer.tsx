@@ -9,6 +9,7 @@ import {
   statusLabel,
 } from "../utils/format";
 import { currentOrders } from "../utils/progress";
+import { deliveryInfo } from "../utils/delivery";
 import { BotAvatar } from "./BotAvatar";
 import { CloseIcon } from "./Icons";
 
@@ -34,6 +35,7 @@ export function RightDrawer({
 
   if (!open) return null;
   const orders = detail ? currentOrders(detail) : [];
+  const delivery = detail && deliveryInfo(detail);
 
   return (
     <aside className="right-drawer" aria-label="项目实时检查器抽屉">
@@ -124,7 +126,12 @@ export function RightDrawer({
                         : workOrdersEnabled ? "未验收" : "未完成"}
                     </span>
                   </div>
-                  {(devopsEnabled || detail.view.deployed_to_production || detail.mode === "demo") && (
+                  {delivery && <div className="activity-detail" role="status">
+                    <strong>{delivery.title}</strong>
+                    {detail.delivery?.summary && <p>{detail.delivery.summary}</p>}
+                    {detail.delivery?.commit && <code title={detail.delivery.commit}>提交 {detail.delivery.commit.slice(0, 8)}</code>}
+                  </div>}
+                  {(detail.auto_delivery_enabled || devopsEnabled || detail.view.deployed_to_production || detail.mode === "demo") && (
                     <div className="activity-order-row">
                       <span>生产部署</span>
                       <span

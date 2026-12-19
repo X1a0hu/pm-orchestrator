@@ -6,7 +6,8 @@ import { runnerImport } from "vite";
 
 const load = async path => (await runnerImport(fileURLToPath(new URL(path, import.meta.url)), {configFile: false})).module;
 const { projectSync } = await load("../src/api/projectSync.ts");
-const { getRoles, sendDialog } = await load("../src/api/client.ts");
+const { getRoles, sendDialog, createProject } = await load("../src/api/client.ts");
+const { creationOptions } = await load("../src/utils/delivery.ts");
 const { roleTargets, updateModel } = await load("../src/utils/modelConfig.ts");
 
 const state = {status: "execution", running: true, executing: true, discussing: false, current_step: 4};
@@ -169,6 +170,39 @@ test("an idle session rechecks its checkpoint after another project releases the
   await ctx.poll();
   assert.equal(ctx.latest().resume_available, true);
   assert.equal(ctx.delay(), undefined);
+});
+
+test("delivery events and fallback polling keep the final release state in sync", async t => {
+  const initial = {...done, view: {...done.view, deployed_to_production: false}};
+  const ctx = await setup(t, async () => initial);
+  assert.equal(ctx.delay(), undefined);
+  ctx.reads.mock.mockImplementation(async () => ({...initial, delivery: {status: "running", stage: "tests"}}));
+  ctx.stream.project_event(event(2, "delivery.progress"));
+  await ctx.flush();
+  assert.equal(ctx.latest().delivery.stage, "tests");
+  assert.equal(ctx.delay(), 15000);
+  ctx.reads.mock.mockImplementation(async () => ({
+    ...initial, view: {...initial.view, deployed_to_production: true}, delivery: {status: "completed"},
+  }));
+  await ctx.poll();
+  assert.equal(ctx.latest().delivery.status, "completed");
+  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.list.mock.callCount(), 1);
+});
+
+test("automatic execution is explicit for a new plan and retry posts only to the delivery endpoint", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({running: true}));
+  assert.deepEqual(creationOptions("chat"), {workflow: "chat"});
+  assert.deepEqual(creationOptions("plan"), {workflow: "plan"});
+  await createProject({mode: "live", ...creationOptions("auto"), user_request: "调整标题"});
+  await sendDialog("p 1", {mode: "plan", text: "调整标题", attachments: [], auto_execute: true});
+  await sendDialog("p 1", {deliver: true});
+  assert.deepEqual(fetch.mock.calls.map(({arguments: [path, init]}) =>
+    [path, init.method, JSON.parse(init.body)]), [
+    ["/api/projects", "POST", {mode: "live", workflow: "plan", auto_execute: true, user_request: "调整标题"}],
+    ["/api/projects/p%201/turn", "POST", {mode: "plan", text: "调整标题", attachments: [], auto_execute: true}],
+    ["/api/projects/p%201/deliver", "POST", {sync: false}],
+  ]);
 });
 
 test("slow reads don't pile up from fallback polling or survive navigation", async t => {

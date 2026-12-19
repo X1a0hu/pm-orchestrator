@@ -56,9 +56,10 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     if (signal.aborted) return;
     // Even an open EventSource can stall behind a proxy. Reconcile active
     // jobs periodically and back off when the snapshot endpoint is down.
+    const active = snapshot?.running || snapshot?.delivery?.status === "running";
     const delay = failures ? Math.min(30_000, 1500 * 2 ** (failures - 1))
       : snapshot?.workspace_busy ? 5000
-      : connected ? (snapshot?.running ? 15_000 : 0) : snapshot?.running ? 1500 : 5000;
+      : connected ? (active ? 15_000 : 0) : active ? 1500 : 5000;
     if (poll !== undefined && pollDelay === delay) return;
     window.clearInterval(poll);
     poll = undefined;
@@ -83,6 +84,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     handlers.onDetail(next);
     handlers.onError("");
     if (prev && (prev.view.status !== next.view.status || prev.running !== next.running ||
+      prev.view.deployed_to_production !== next.view.deployed_to_production ||
       prev.discussing !== next.discussing || prev.executing !== next.executing ||
       prev.view.pending_approvals.length !== next.view.pending_approvals.length ||
       prev.view.current_spec_version !== next.view.current_spec_version)) {

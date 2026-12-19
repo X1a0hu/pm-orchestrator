@@ -207,3 +207,41 @@ test("ChatStage, RightDrawer and CollaborationBoard hide rework, work orders and
   assert.doesNotMatch(boardHtml, /查看工单/);
   assert.match(boardHtml, /查看对话/);
 });
+
+test("PM delivery state, stage and retry stay scoped to the accepted live version", () => {
+  const config = {workspace: "/repo", llm: {configured: false}, features: disabledFeatures, auto_delivery_enabled: true};
+  const detail = {
+    mode: "live", auto_delivery_enabled: true, running: false, executing: false, discussing: false,
+    current_step: 5, harness_config: {default_backend: "codex", role_bindings: {}},
+    workflow: {mode: "execute", consultants: []},
+    view: {project_id: "example", status: "completed", work_orders: [], pending_approvals: [], code_accepted: true},
+    messages: [], events: [], evidence: [], specs: [], proposals: [], spec_reviews: {}, deliverables: [],
+    approval_requests: [], current_order_ids: [],
+  };
+  const render = (props = {}) => renderToStaticMarkup(createElement(ChatStage,
+    {config, activeBotId: "pm", engines: null, detail: {...detail, ...props}}));
+  const failure = {status: "failed", stage: "push", summary: "远端不可用", retryable: true, commit: "0123456789abcdef"};
+  assert.match(render(), /等待交付.*交付当前版本/s);
+  assert.match(render({delivery: failure}), /交付失败 · 6\/6 推送代码.*提交 01234567.*远端不可用.*重新交付/s);
+  assert.match(render({delivery: failure, workspace_busy: true}), /disabled="">重新交付/);
+  assert.match(render({delivery: failure, view: {...detail.view, deployed_to_production: true}}), /重新交付/);
+  assert.doesNotMatch(render({delivery: {...failure, retryable: false}}), /重新交付/);
+  assert.doesNotMatch(render({view: {...detail.view, code_accepted: false}}), /交付当前版本/);
+  assert.doesNotMatch(render({view: {...detail.view, deployed_to_production: true}}), /交付当前版本/);
+  for (const props of [{mode: "demo"}, {auto_delivery_enabled: false}, {auto_delivery_enabled: undefined}]) {
+    assert.doesNotMatch(render({...props, delivery: failure}), /自动交付|重新交付|远端不可用/);
+  }
+  const running = render({delivery: {status: "running", stage: "verify", summary: "检查服务响应"}});
+  assert.match(running, /交付中 · 5\/6 验证线上服务.*检查服务响应/s);
+  assert.doesNotMatch(running, /重新交付|交付当前版本|确认并开工/);
+  const completed = render({delivery: {status: "completed", stage: "completed", summary: "已部署并推送"}});
+  assert.match(completed, /交付完成.*已部署并推送/s);
+  assert.doesNotMatch(completed, /重新交付|交付当前版本/);
+  const plan = {revision: 1, snapshot: "a", token: "t", write_scope: ["web"]};
+  assert.match(render({workflow: {mode: "plan", plan}, view: {...detail.view, status: "plan", code_accepted: false}}),
+    /验收通过.*部署到生产环境并推送代码.*确认并开工/s);
+  const board = renderToStaticMarkup(createElement(CollaborationBoard,
+    {detail: {...detail, delivery: failure}, features: disabledFeatures, projects: [], connected: true}));
+  assert.match(board, /交付失败.*查看对话.*远端不可用/s);
+  assert.doesNotMatch(board, /本轮交付已完成/);
+});

@@ -8,6 +8,7 @@ import { Readiness } from "./HarnessSettingsDialog";
 import { ModelPicker } from "./ModelPicker";
 import { roleTargets, updateModel, useWorkspaceRoles } from "../utils/modelConfig";
 import { defaultHarness, modelLabel, roleLabel } from "../utils/format";
+import { automaticHint, creationOptions, deliveryHint, type ComposerMode } from "../utils/delivery";
 
 const backends = ["codex", "antigravity", "custom_api"] as const;
 const labels = {codex: "Codex", antigravity: "Antigravity", custom_api: "自定义接口"};
@@ -49,7 +50,7 @@ export function NewProjectDialog({
   const [scenario, setScenario] = useState<string>("full_team");
   const [userRequest, setUserRequest] = useState("");
   const [interactive, setInteractive] = useState(true);
-  const [workflow, setWorkflow] = useState<"chat" | "plan">("plan");
+  const [workflow, setWorkflow] = useState<ComposerMode>("plan");
   const [advanced, setAdvanced] = useState(false);
   const [override, setOverride] = useState<ProjectHarnessConfig | null>(null);
   const harness = override ?? defaultHarness(engines);
@@ -62,6 +63,10 @@ export function NewProjectDialog({
   const [error, setError] = useState("");
 
   const [path, setPath] = useState(initialPath ?? config?.workspace ?? "");
+  const deliveryEnabled = mode === "live" && !!config?.auto_delivery_enabled && path === config.workspace;
+  useEffect(() => {
+    if (!deliveryEnabled && workflow === "auto") setWorkflow("plan");
+  }, [deliveryEnabled, workflow]);
   const [create, setCreate] = useState(false);
   const [intent, setIntent] = useState<ChangeIntent>("auto");
   useEffect(() => {
@@ -143,7 +148,7 @@ export function NewProjectDialog({
       await onCreate({
         mode,
         ...(mode === "live" && {
-          workflow,
+          ...creationOptions(workflow === "auto" && !deliveryEnabled ? "plan" : workflow),
           harness_config: harness,
           workspace_path: path, create_workspace_if_missing: create, change_intent: intent,
         }),
@@ -261,9 +266,12 @@ export function NewProjectDialog({
               <div className="dialog-modes" role="group" aria-label="会话方式">
                 <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>先规划</button>
                 <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>只对话</button>
+                {deliveryEnabled && <button type="button" aria-pressed={workflow === "auto"}
+                  onClick={() => setWorkflow("auto")}>自动交付</button>}
               </div>
               <span className="field-helper">
-                {workflow === "plan" ? "确认计划后才会修改文件。" : "只读讨论，随时可以生成计划。"}
+                {workflow === "chat" ? "只读讨论，随时可以生成计划。" :
+                  !deliveryEnabled ? "确认计划后才会修改文件。" : workflow === "auto" ? automaticHint : deliveryHint}
               </span>
             </div>
             <div className="engine-row new-project-engine">
@@ -298,7 +306,8 @@ export function NewProjectDialog({
             className="btn btn--primary"
             disabled={submitting}
           >
-            {submitting ? "正在创建…" : mode === "demo" ? "启动演示" : workflow === "plan" ? "生成计划" : "发送"}
+            {submitting ? "正在创建…" : mode === "demo" ? "启动演示" :
+              workflow === "auto" && deliveryEnabled ? "发送并自动交付" : workflow === "chat" ? "发送" : "生成计划"}
           </button>
         </div>
       </form>

@@ -567,11 +567,14 @@ class StateStore:
     def list_external_operations(self, project_id: str) -> list[ExternalOperationRecord]:
         return self._list(ExternalOperationRecord, 'SELECT data FROM external_operations WHERE project_id=? ORDER BY rowid', project_id)
 
-    def append_event(self, event: ProjectEvent) -> ProjectEvent:
+    def append_event(self, event: ProjectEvent, *, mark_deployed: bool = False) -> ProjectEvent:
         with self._transaction() as db:
             seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE project_id=?', (event.project_id,)).fetchone()[0]
             saved = event.model_copy(update={'seq': seq})
             db.execute('INSERT INTO events(project_id,seq,data) VALUES(?,?,?)', (event.project_id, seq, saved.model_dump_json()))
+            if mark_deployed:
+                # Keep the user's deployment flag and terminal event on the same side of a crash.
+                db.execute('UPDATE projects SET deployed_to_production=1 WHERE project_id=?', (event.project_id,))
             self._touch(event.project_id)
             listeners = tuple(self._listeners)
         for listener in listeners:

@@ -201,9 +201,11 @@ export async function getProject(projectId: string, signal?: AbortSignal): Promi
 }
 
 export function sendDialog(projectId: string, action: import("../types/api").DialogAction) {
-  const route = "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
+  const route = "deliver" in action ? "deliver" : "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
+  const body = "deliver" in action ? {sync: false} :
+    "resume" in action ? {sync: false, extra_rework: action.extra_rework} : action;
   return requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
-    {method: "POST", body: JSON.stringify("resume" in action ? {sync: false, extra_rework: action.extra_rework} : action)});
+    {method: "POST", body: JSON.stringify(body)});
 }
 
 export function checkEngine(backend: string, model: string) {

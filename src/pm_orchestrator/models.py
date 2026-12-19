@@ -617,7 +617,17 @@ class ProjectSummary(StrictModel):
     updated_at: str = ""
 
 
+class Delivery(StrictModel):
+    status: Literal["running", "failed", "completed"]
+    stage: str
+    summary: str
+    commit: str | None = None
+    retryable: bool = False
+
+
 class ProjectDetailResponse(StrictModel):
+    auto_delivery_enabled: bool = False
+    delivery: Delivery | None = None
     workspace_busy: bool = False
     extra_rework_order_ids: list[str] = Field(default_factory=list)
     current_order_ids: list[str] = Field(default_factory=list)

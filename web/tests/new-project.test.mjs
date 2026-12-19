@@ -21,6 +21,16 @@ test("live sessions start with workspace and request, planning selected and adva
   assert.doesNotMatch(html, /<details[^>]* open|model-picker|demo-scenario-select/);
 });
 
+test("automatic delivery is opt-in and only available for the authorized live workspace", () => {
+  const config = {workspace: "/current", auto_delivery_enabled: true};
+  const html = dialog({config});
+  assert.match(html, /aria-pressed="true">先规划.*aria-pressed="false">自动交付/s);
+  assert.match(html, /验收通过.*部署到生产环境并推送代码.*type="submit"[^>]*>生成计划/s);
+  for (const props of [{}, {config, initialPath: "/other"}, {config, initialDemo: true}]) {
+    assert.doesNotMatch(dialog(props), /自动交付|部署到生产环境/);
+  }
+});
+
 test("saved model and unready role engines remain visible when settings are collapsed", () => {
   const defaults = {default_backend: "codex", default_model: "saved", default_effort: "high",
     role_bindings: {qa: {backend: "custom_api"}}};

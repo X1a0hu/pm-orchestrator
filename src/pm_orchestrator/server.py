@@ -31,7 +31,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from pm_orchestrator import __version__, models as m
-from pm_orchestrator import conversation, recovery
+from pm_orchestrator import conversation, delivery, recovery
 from pm_orchestrator.cancellation import Stopped, checkpoint, stop_signal
 from pm_orchestrator.concurrency import ConcurrencyController, ConcurrencySettings
 from pm_orchestrator.features import FeatureController, FeatureSettings
@@ -42,7 +42,7 @@ from pm_orchestrator.harnesses import (
     Sub2APICatalog, check_engine, codex_catalog, codex_sandbox, probe_antigravity, probe_codex,
 )
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
-from pm_orchestrator.interfaces import OrchestratorError, ProjectNotFoundError, WorkspaceChangedError
+from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ProjectNotFoundError, WorkspaceChangedError
 from pm_orchestrator.llm import OpenAICompatibleClient
 from pm_orchestrator.orchestrator import PMOrchestrator
 from pm_orchestrator.policy import PolicyEngine
@@ -69,7 +69,12 @@ class UpdateCustomAPI(m.StrictModel):
     timeout_seconds: float | None = None
 
 
+class Deliver(m.StrictModel):
+    sync: bool = False
+
+
 class CreateProject(m.StrictModel):
+    auto_execute: bool = Field(default=False, strict=True)
     workflow: Literal['chat', 'plan'] = 'plan'
     attachments: list[conversation.Attachment] = Field(default_factory=list, max_length=3)
     harness_config: m.ProjectHarnessConfig | None = None
@@ -254,7 +259,7 @@ class ProjectJobs:
                                                        event_type='conversation.error' if follow_up else 'project.error',
                                                        payload=payload))
                 if sync:
-                    raise HTTPException(409 if isinstance(exc, WorkspaceChangedError) else 500, detail) from exc
+                    raise HTTPException(409 if isinstance(exc, (WorkspaceChangedError, PolicyViolationError)) else 500, detail) from exc
             finally:
                 stop_signal.reset(token)
                 release()
@@ -330,6 +335,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     custom_api_store = CustomAPIConfigStore(initial_root, env_file)
     sub2api_catalog = Sub2APICatalog()
     expected_token = _resolve_token(initial_root, auth_token, auth_token_file, auto_token)
+    delivery_config = delivery.configure(bool(expected_token))
     paths = WorkspacePaths(allowed_workspace_roots)
     broker = EventBroker()
     guard = Lock()
@@ -552,8 +558,11 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             raise HTTPException(400, str(exc)) from exc
         return harnesses()
 
-    def project_action(store, target, mode, scenario, harness_cfg, action, *, lane='execution', follow_up=False,
+    def project_action(store, target, mode, scenario, harness_cfg, action, *, pid, auto_execute=False, lane='execution', follow_up=False,
                        authorized_scope=None):
+        can_deliver = delivery.enabled(delivery_config, target, mode)
+        if auto_execute and not can_deliver:
+            raise HTTPException(403, '该工作区未授权自动交付')
         config = None
         if mode == 'live':
             required = {harness_cfg.resolve('pm').backend}
@@ -596,7 +605,32 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         checkpoint()
                     resources.callback(workspace.lock.release)
                 checkpoint()
-                return action(PMOrchestrator(registry, store, policy, workspace, runner, features=active_features))
+                pm = PMOrchestrator(registry, store, policy, workspace, runner, features=active_features)
+                pm.auto_delivery_enabled, pm.auto_execute = can_deliver, auto_execute
+                if not can_deliver or lane != 'execution':
+                    return action(pm)
+                events = store.list_events(pid)
+                cursor = events[-1].seq if events else 0
+                revision = store.workflow(pid).revision
+                action(pm)
+                if auto_execute:
+                    checkpoint()
+                    flow = store.workflow(pid)
+                    plan = flow.plan
+                    if not plan or plan.revision <= revision or flow.mode != 'plan':
+                        return  # A clarification consumes this one-turn authorization.
+                    if not plan.write_scope or not all(delivery.allowed(path) for path in plan.write_scope):
+                        raise PolicyViolationError('自动执行范围限于 src/travel_agent、tests 和 README.md，请调整计划')
+                    if workspace.compute_snapshot() != plan.snapshot:
+                        raise WorkspaceChangedError('规划期间工作区已变化，请重新规划')
+                    if harness_cfg.resolve('pm').backend == m.HarnessBackend.CODEX and codex_sandbox() is False:
+                        raise PolicyViolationError('Codex 沙箱实测未通过，已保留计划')
+                    conversation.confirm_plan(store, pid, plan)
+                    conversation.execute(pm, pid, plan)
+                if any(e.event_type == 'project.completed' for e in store.list_events_after(pid, cursor)):
+                    view = store.get_project_view(pid)
+                    if view.code_accepted and not view.deployed_to_production:
+                        delivery.deliver(store, pid, workspace, delivery_config)
 
         return run
 
@@ -622,6 +656,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         # The legacy environment-backed config endpoint exposes no key metadata.
         public_view = view if custom_api_store.path.exists() else view.model_dump(exclude={'masked_api_key'})
         return {'workspace': str(root), 'default_workspace': str(initial_root), 'custom_api': public_view,
+                'auto_delivery_enabled': delivery.enabled(delivery_config, root),
                 'recent_workspaces': history, 'llm': llm, 'features': feature_controller.settings, 'demo_scenarios': [
             {'id': key, 'title': title, 'request': DEMO_REQUESTS[key], 'description': text, 'supports_interactive': key == 'full_team'}
             for key, (title, text) in SCENARIOS.items()]}
@@ -724,7 +759,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         elif not request:
             raise HTTPException(400, '需求不能为空')
 
-        lane = 'discussion' if body.mode == 'live' else 'execution'
+        if body.auto_execute and (body.mode != 'live' or body.workflow != 'plan'):
+            raise HTTPException(400, '只有真实规划可以自动执行')
+        lane = 'discussion' if body.mode == 'live' and not body.auto_execute else 'execution'
 
         def prepare():
             try:
@@ -741,16 +778,17 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     raise HTTPException(409, '演示目录已存在') from exc
             else:
                 target = paths.resolve(body.workspace_path if body.workspace_path is not None else str(root),
-                                           root, body.create_workspace_if_missing)
+                                           root, body.create_workspace_if_missing and not body.auto_execute)
             harness_cfg = body.harness_config or (store.harness_defaults(str(root)) if body.mode == 'live' else None) or m.ProjectHarnessConfig()
             def start(pm):
                 if body.mode == 'live':
                     return conversation.discuss(pm, pid, conversation.Turn(text=request, mode=body.workflow,
-                                                attachments=body.attachments), body.change_intent)
+                                                attachments=body.attachments, auto_execute=body.auto_execute), body.change_intent)
                 return pm.start_project(request, project_id=pid, interactive=body.interactive,
                                         resume_created=True, change_intent=body.change_intent)
 
-            action = project_action(store, target, body.mode, scenario, harness_cfg, start, lane=lane)
+            action = project_action(store, target, body.mode, scenario, harness_cfg, start, pid=pid,
+                                    lane=lane, auto_execute=body.auto_execute)
             store.create_project(pid, request, '', mode=body.mode, demo_scenario=scenario, workspace_path=str(target),
                                  harness_config=harness_cfg)
             with guard:
@@ -759,7 +797,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
         response.status_code = 201 if body.sync else 202
         detail = jobs.run(pid, body.sync, prepare, lane=lane)
-        return enrich(detail, root) if body.sync else _public_detail(detail)
+        return enrich(detail, root) if body.sync else _public_detail(delivery.present(detail, delivery_config))
 
     @app.get('/api/projects/{project_id}')
     def project(project_id: str) -> m.ProjectDetailResponse:
@@ -771,6 +809,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         meta = {'workspace_path': detail.workspace_path, 'mode': detail.mode}
         target = paths.project(root, detail.view.project_id, meta, allow_missing=True)
         detail.workspace_path = str(target)
+        delivery.present(detail, delivery_config)
         marker = detail.view.batch_boundary(detail.events)
         batch = marker.payload if marker and marker.event_type == 'batch.started' else {}
         if (('batch_base_files' in batch or detail.view.status in {'blocked', 'stopped', 'plan'})
@@ -798,7 +837,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return _public_detail(detail)
 
     def mutate(pid, sync, response, validate, action, *, lane='execution', follow_up=False, approval=False,
-               on_admit=None):
+               on_admit=None, auto_execute=False):
         root, jobs, meta = lookup(pid)
         store = jobs.store
 
@@ -817,14 +856,14 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 raise HTTPException(409, str(exc)) from exc
             job = project_action(store, target, current['mode'], current['demo_scenario'],
                                  current['harness_config'], action, lane=lane, follow_up=follow_up,
-                                 authorized_scope=scope)
+                                 authorized_scope=scope, pid=pid, auto_execute=auto_execute)
             if on_admit:
                 on_admit(store)
             return job
 
         response.status_code = 200 if sync else 202
         detail = jobs.run(pid, sync, prepare, lane=lane, follow_up=follow_up, approval=approval)
-        return enrich(detail, root) if sync else _public_detail(detail)
+        return enrich(detail, root) if sync else _public_detail(delivery.present(detail, delivery_config))
 
     @app.post('/api/projects/{project_id}/stop')
     def stop(project_id: str, lane: Literal['discussion', 'execution'] | None = None):
@@ -844,6 +883,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
     @app.post('/api/projects/{project_id}/turn')
     def turn(project_id: str, body: conversation.Turn, response: Response) -> m.ProjectDetailResponse:
+        if body.auto_execute and body.mode != 'plan':
+            raise HTTPException(400, '只有真实规划可以自动执行')
         if not body.text.strip():
             raise HTTPException(400, '消息不能为空')
         _, jobs, _ = lookup(project_id)
@@ -860,7 +901,31 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if follow_up:
                 return conversation.discuss(pm, project_id, body, follow_up=True)
             return conversation.discuss(pm, project_id, body)
-        return mutate(project_id, body.sync, response, validate, respond, lane='discussion', follow_up=follow_up)
+        return mutate(project_id, body.sync, response, validate, respond, follow_up=follow_up,
+                      lane='execution' if body.auto_execute else 'discussion', auto_execute=body.auto_execute)
+
+    @app.post('/api/projects/{project_id}/deliver', responses={202: {'model': m.ProjectDetailResponse}})
+    def deliver_project(project_id: str, body: Deliver, response: Response) -> m.ProjectDetailResponse:
+        root, jobs, meta = lookup(project_id)
+        target = paths.project(root, project_id, meta)
+        if not delivery.enabled(delivery_config, target, meta['mode']):
+            raise HTTPException(403, '该工作区未授权交付')
+
+        def prepare():
+            detail = jobs.store.get_project_detail(project_id)
+            with _check_workspace(str(target)) as workspace:
+                try:
+                    delivery.accepted(detail, workspace, delivery_config)
+                except delivery.DeliveryError as exc:
+                    raise HTTPException(409, str(exc)) from exc
+
+            def run():
+                with workspace.lock:
+                    delivery.deliver(jobs.store, project_id, workspace, delivery_config)
+            return run
+
+        response.status_code = 200 if body.sync else 202
+        return enrich(jobs.run(project_id, body.sync, prepare), root)
 
     @app.post('/api/projects/{project_id}/execute')
     def confirm(project_id: str, body: conversation.Confirmation, response: Response) -> m.ProjectDetailResponse:

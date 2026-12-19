@@ -535,3 +535,44 @@
 .rework-card .btn { justify-self: start; }
 .rework-row input { margin: 0; width: 16px; height: 16px; accent-color: var(--color-accent); }
 .execution-confirm .rework-row { margin: 8px 0; }
+
+.delivery-note {
+  color: var(--color-accent-text);
+  font-size: 13px;
+  line-height: 1.55;
+}
+.delivery-card {
+  padding: 12px 14px;
+  border: 1px solid var(--color-edge-strong);
+  border-radius: var(--radius-sm);
+  background: var(--color-panel);
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.delivery-card [role="status"], .delivery-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+.delivery-card p { flex-basis: 100%; white-space: pre-wrap; }
+.delivery-actions { margin-top: 8px; justify-content: space-between; }
+.delivery-card code, .delivery-actions { color: var(--color-ink-secondary); }
+.delivery-card[data-status="running"] strong { color: var(--color-accent-text); }
+.delivery-card[data-status="failed"] strong { color: var(--color-danger); }
+.delivery-card[data-status="completed"] strong { color: var(--color-success); }
+.dialog-modes .auto-mode[aria-pressed="true"] {
+  color: var(--color-accent-text);
+  background: var(--color-accent-soft);
+  box-shadow: inset 0 0 0 1px var(--color-accent-border);
+}
+@media (max-width: 440px) {
+  .composer-toolbar .dialog-modes:has(.auto-mode) {
+    flex: 1;
+    min-width: 0;
+    justify-content: center;
+  }
+  .composer-toolbar .dialog-modes:has(.auto-mode) button { padding-inline: 4px; }
+  .composer-toolbar .dialog-modes:has(.auto-mode) + .toolbar-spacer { display: none; }
+}

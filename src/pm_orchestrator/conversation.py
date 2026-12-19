@@ -45,6 +45,7 @@ class Attachment(m.StrictModel):
 
 
 class Turn(m.StrictModel):
+    auto_execute: bool = Field(default=False, strict=True)
     text: str = Field(min_length=1, max_length=32000)
     mode: Literal["chat", "plan"] = "chat"
     attachments: list[Attachment] = Field(default_factory=list, max_length=3)
@@ -262,6 +263,14 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False):
     context = dict(shared, available_roles=_role_catalog(pm.registry.list_roles()))
     features = getattr(pm, "features", FeatureSettings.full())
     instruction = _FOLLOW_UP if follow_up else _PM
+    if getattr(pm, "auto_delivery_enabled", False):
+        instruction += (
+            "当前工作区已配置宿主自动交付。可修改 src/travel_agent、tests、README.md 内的必要文件。"
+            "代码验收后宿主将隔离运行全量回归和浏览器测试、部署、验证并推送。不要安排成员执行发布命令。"
+            "不把成员环境缺少浏览器或项目依赖本身当作功能失败，遇到真实失败如实报告。"
+        )
+        if turn.auto_execute:
+            instruction += "用户已请求本次自动执行，宿主会在安全检查通过后确认有效计划。无需重复询问。"
     if replanning:
         instruction += (
             "上一轮已停止或受阻。review_context 仅提供历史线索，请对照当前文件核实已完成的部分。"
@@ -475,7 +484,7 @@ def confirm_plan(store, pid: str, plan: m.DraftPlan, rework_limit: int = 5):
         raise OrchestratorError("计划已变更，请重新确认")
     flow.mode, flow.rework_limit = "execute", rework_limit
     store.save_workflow(pid, flow)
-    store.update_project_status(pid, status="planning", code_accepted=False)
+    store.update_project_status(pid, status="planning", code_accepted=False, deployed_to_production=False)
 
 
 def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False):
@@ -489,12 +498,19 @@ def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False):
         store.update_project_status(pid, status="planning")
         pm._event(pid, "project.resumed", phase="dispatch", snapshot=plan.snapshot)
     else:
-        pm._message(pid, "confirmation", f"确认执行计划 v{plan.revision}", role="user", actor="user")
+        if getattr(pm, "auto_execute", False):
+            pm._message(pid, "confirmation", f"按本次授权自动执行计划 v{plan.revision}", role="system", actor="system")
+        else:
+            pm._message(pid, "confirmation", f"确认执行计划 v{plan.revision}", role="user", actor="user")
         pm._event(pid, "plan.confirmed", revision=plan.revision, snapshot=plan.snapshot, scope=plan.write_scope,
                   rework_limit=0 if features.lightweight_execution else flow.rework_limit,
                   lightweight=features.lightweight_execution)
     pm._event(pid, "plan.dispatching", revision=plan.revision)
     approved = f"仅执行以下已确认计划，不扩大范围：\n{plan.content}\n写入范围：{plan.write_scope}"
+    if getattr(pm, "auto_delivery_enabled", False):
+        approved += ("\n宿主在代码验收后负责隔离全量 pytest、Chromium、部署、线上验证和推送。"
+                     "成员只负责代码、测试用例和环境内可用的自测。禁止自行执行发布或推送命令。"
+                     "缺少依赖的检查交给宿主复验，不得虚报通过，真实失败必须修复。")
     if features.lightweight_execution:
         request = (approved + "\n当前为轻量直接执行模式（已停用工单返工流程及未启用角色）。"
                    "默认只选 1 名实现成员统一完成本次计划范围内的代码与必要测试修改。"

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Activity } from "lucide-react";
 import type { ProjectDetailResponse } from "../types/api";
 import { currentOrders, duration, executionProgress, isDiscussion } from "../utils/progress";
+import { deliveryStage } from "../utils/delivery";
 import { activityLabel, memberLabel, roleLabel, statusLabel } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 import { ChevronDownIcon, SparkIcon } from "./Icons";
@@ -80,6 +81,9 @@ export function TurnActivity({ detail }: { detail: ProjectDetailResponse }) {
       case "team.selected": return "已组建团队";
       case "project.stopped": return "已停止";
       case "project.error": return "本轮未完成";
+      case "delivery.progress": return "自动交付 · " + deliveryStage(String(e.payload.stage ?? ""));
+      case "delivery.failed": return "交付失败 · " + String(e.payload.summary ?? "");
+      case "delivery.completed": return "交付完成 · " + String(e.payload.summary ?? "");
       case "work.created": return "已分派工单 · " + e.actor;
       case "work.started": return "工单开始 · " + e.actor;
       case "work.finished": return e.actor + " · " + statusLabel(String(e.payload.status ?? "awaiting_review"));

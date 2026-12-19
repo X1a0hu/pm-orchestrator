@@ -172,7 +172,7 @@ def _sensitive(name: str) -> bool:
         if part in {'.env.example', '.env.sample', '.env.template'}:
             continue
         if any(fnmatch.fnmatchcase(part, rule) for rule in
-               ('.env', '.env.*', '*.pem', '*.key', 'id_rsa*', 'id_ed25519*', '*credentials*.json')):
+               ('.env', '.env.*', 'servers_config.json', '*.pem', '*.key', 'id_rsa*', 'id_ed25519*', '*credentials*.json')):
             return True
     return False
 

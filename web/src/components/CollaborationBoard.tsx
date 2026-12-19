@@ -6,6 +6,7 @@ import {
 import type { FeatureSettings, ProjectDetailResponse, ProjectSummary } from "../types/api";
 import { collaboration, groups, type BoardData, type Exchange } from "../utils/collaboration";
 import { activityAction, formatTime, statusLabel } from "../utils/format";
+import { deliveryInfo } from "../utils/delivery";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon } from "./Icons";
 import { ReworkCard, type GrantRework } from "./ReworkCard";
@@ -196,12 +197,14 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
   const needsAttention = new Set([...paused, ...blocked].map(o => o.order_id)).size;
   const working = active.filter(o => o.status === "in_progress");
   const latest = detail.events.at(-1);
-  const showChat = !workOrdersEnabled || pending.length || detail.awaiting_input || !active.length || (detail.view.status === "blocked" && !needsAttention);
+  const delivery = deliveryInfo(detail);
+  const showChat = !!delivery || !workOrdersEnabled || pending.length || detail.awaiting_input || !active.length || (detail.view.status === "blocked" && !needsAttention);
   const insight = pending.length ? `有 ${pending.length} 项操作等待你审批` :
     paused.length ? `${paused.map(o => name(o.instance_id)).join("、")} 已暂停返工，可在上方追加次数并复验` :
     blocked.length ? `${blocked.map(o => name(o.instance_id)).join("、")} ${workOrdersEnabled ? "的工单受阻" : "执行受阻"}` :
     detail.view.status === "blocked" ? "当前流程受阻，请在对话中查看原因" :
     detail.awaiting_input ? "PM 正在等待你确认需求" :
+    delivery ? delivery.title :
     detail.view.status === "completed" ? "本轮交付已完成" :
     detail.executing && working.length ? `${working.map(o => name(o.instance_id)).join("、")} 正在执行` :
     detail.discussing ? "PM 正在处理讨论" : statusLabel(detail.view.status);
@@ -219,6 +222,7 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
           {pending.length ? "处理审批" : showChat ? "查看对话" : "查看工单"}<ChevronRight size={15} />
         </button>
       </div>
+      {delivery && detail.delivery?.summary && <p>{detail.delivery.summary}</p>}
       {detail.running && latest?.event_type === "harness.activity" && <p>
         最近活动 · {name(latest.actor)} · {activityAction(latest)} · {formatTime(latest.created_at)}
       </p>}
