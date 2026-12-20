@@ -11,6 +11,7 @@ import type {
   HarnessLogin,
   UpdateCustomAPIPayload,
   CreateProjectPayload,
+  ConversationMessage,
   ProjectDetailResponse,
   ProjectEvent,
   ProjectSummary,
@@ -261,6 +262,9 @@ export async function submitIterate(
 export interface StreamHandlers {
   onClosed: () => void;
   onEvent: (event: ProjectEvent) => void;
+  onMessage: (seq: number, message: ConversationMessage) => void;
+  onHeartbeat: () => void;
+  onGap: () => void;
   onState: (state: {
     project_id: string;
     status: string;
@@ -276,9 +280,10 @@ export interface StreamHandlers {
 export function subscribeProjectEvents(
   projectId: string,
   afterSeq: number,
+  afterMessageSeq: number,
   handlers: StreamHandlers
 ): () => void {
-  const url = `/api/projects/${encodeURIComponent(projectId)}/events/stream?after_seq=${afterSeq}`;
+  const url = `/api/projects/${encodeURIComponent(projectId)}/events/stream?after_seq=${afterSeq}&after_message_seq=${afterMessageSeq}`;
   const source = new EventSource(url);
   source.addEventListener("session_closed", () => {
     source.close();
@@ -289,12 +294,29 @@ export function subscribeProjectEvents(
     handlers.onOpen?.();
   };
 
+  source.addEventListener("project_heartbeat", handlers.onHeartbeat);
+  source.addEventListener("project_message", (raw) => {
+    try {
+      const {seq, message} = JSON.parse((raw as MessageEvent).data);
+      if (Number.isSafeInteger(seq) && seq > 0 && message?.project_id === projectId &&
+          typeof message.message_id === "string" && typeof message.content === "string" &&
+          typeof message.actor === "string" && typeof message.created_at === "string" &&
+          message.metadata && typeof message.metadata === "object") {
+        handlers.onMessage(seq, message);
+        return;
+      }
+    } catch {
+      // EventSource can advance its cursor even for a malformed frame.
+    }
+    handlers.onGap();
+  });
+
   source.addEventListener("project_event", (raw) => {
     try {
       const parsed = JSON.parse((raw as MessageEvent).data) as ProjectEvent;
       handlers.onEvent(parsed);
     } catch {
-      // Ignore malformed chunk.
+      handlers.onGap();
     }
   });
 
@@ -303,7 +325,7 @@ export function subscribeProjectEvents(
       const parsed = JSON.parse((raw as MessageEvent).data) as Parameters<StreamHandlers["onState"]>[0];
       handlers.onState(parsed);
     } catch {
-      // Ignore malformed chunk.
+      handlers.onGap();
     }
   });
 

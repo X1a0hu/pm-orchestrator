@@ -5,6 +5,7 @@
 @import url("./views.css");
 @import url("./dialogs.css");
 @import url("./board.css");
+@import url("./transcript.css");
 
 .error-strip {
   overflow-wrap: anywhere;

@@ -1,20 +1,51 @@
+import { ChevronDown, Terminal } from "lucide-react";
 import type { ProjectDetailResponse, RoleAssignment } from "../types/api";
-import { memberLabel, shortHash, statusLabel } from "../utils/format";
+import { shortHash, statusLabel } from "../utils/format";
 import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
+import { FileList, TaskContent } from "./TaskContent";
+import { TurnActivity } from "./ChatActivity";
 
-export function MemberThread({ detail, activeBotId, activeMember }: {
+export function MemberThread({ detail, activeBotId, activeMember, connected }: {
   detail: ProjectDetailResponse;
   activeBotId: string;
+  connected: boolean;
   activeMember: { roleId: string; fromBrief?: RoleAssignment } | null;
 }) {
+  const orders = detail.view.work_orders.filter(o => o.instance_id === activeBotId).reverse();
   return (
-    <div className="chat-column">
-      <div className="chat-day-stamp">
-        成员工作轨迹 · {memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
-      </div>
+    <div className="chat-column member-thread">
+      <TurnActivity key={activeBotId} member={activeBotId} detail={detail} connected={connected}/>
+      {orders.map((order) => {
+        const result = [...detail.deliverables].reverse().find(d => d.order_id === order.order_id);
+        return <article key={order.order_id} className="member-task">
+          <header>
+            <span>任务说明 <small>v{order.spec_version}</small></span>
+            <span className={order.status === "accepted" ? "chip chip--ok" :
+              order.status === "blocked" ? "chip chip--bad" : "chip chip--accent"}>
+              {statusLabel(order.status)}
+            </span>
+          </header>
+          {order.blocked_reason && <div className="task-warning"><strong>阻断原因</strong>
+            <AgentMessage text={order.blocked_reason}/></div>}
+          <TaskContent detail={detail} order={order}/>
+          {result && <div className="task-result">
+            <h3>交付结果</h3>
+            <AgentMessage text={result.summary}/>
+            {result.changed_files.length ? <FileList paths={result.changed_files}/> : <small>本次没有文件改动</small>}
+            {result.self_check_commands.length > 0 && <details className="task-fold">
+              <summary><Terminal size={16} aria-hidden/>自测记录 <span>{result.self_check_commands.length} 条</span><ChevronDown size={15}/></summary>
+              {result.self_check_commands.map((cmd, i) => (
+                <pre key={i} className="code-block">
+                  {`$ ${cmd.command}\n[exit=${cmd.exit_code} env=${cmd.environment}] ${cmd.stdout_excerpt || cmd.stderr_excerpt}`}
+                </pre>
+              ))}
+            </details>}
+          </div>}
+        </article>;
+      })}
 
-      {activeMember?.fromBrief ? (
+      {!orders.length && activeMember?.fromBrief ? (
         <div className="bubble-row bubble-row--bot">
           <div className="bubble-author-row">
             <BotAvatar
@@ -86,53 +117,6 @@ export function MemberThread({ detail, activeBotId, activeMember }: {
           )
       )}
 
-      {detail.view.work_orders
-        .filter((o) => o.instance_id === activeBotId)
-        .map((order) => {
-          const deliv = [...detail.deliverables]
-            .reverse()
-            .find((d) => d.order_id === order.order_id);
-          return (
-            <div key={order.order_id} className="ask-card">
-              <div className="ask-card-kicker">
-                <span className="mono-xs">{order.order_id}</span>
-                <span
-                  className={
-                    order.status === "accepted"
-                      ? "chip chip--ok"
-                      : order.status === "blocked"
-                      ? "chip chip--bad"
-                      : "chip chip--accent"
-                  }
-                >
-                  {statusLabel(order.status)}
-                </span>
-              </div>
-              <h3 className="ask-card-title">{order.goal}</h3>
-              {order.blocked_reason ? (
-                <p className="ask-card-subtitle">
-                  阻断原因：{order.blocked_reason}
-                </p>
-              ) : null}
-              {deliv ? (
-                <>
-                  <div className="ask-card-subtitle">
-                    改动文件：
-                    <span className="mono-xs">
-                      {deliv.changed_files.join(", ") || "无文件改动（只读）"}
-                    </span>
-                  </div>
-                  {deliv.self_check_commands.map((cmd, i) => (
-                    <pre key={i} className="code-block">
-                      {`$ ${cmd.command}\n[exit=${cmd.exit_code} env=${cmd.environment}] ${cmd.stdout_excerpt || cmd.stderr_excerpt}`}
-                    </pre>
-                  ))}
-                </>
-              ) : null}
-            </div>
-          );
-        })}
-
       {detail.evidence
         .filter((e) => e.produced_by === activeBotId)
         .map((ev) => (
@@ -153,9 +137,9 @@ export function MemberThread({ detail, activeBotId, activeMember }: {
                 {ev.stale ? "旧快照已失效" : ev.passed ? "验证通过" : "验证失败"}
               </span>
             </div>
-            <h3 className="ask-card-title">{ev.summary}</h3>
+            <AgentMessage text={ev.summary}/>
             {ev.expected_vs_actual ? (
-              <p className="ask-card-subtitle">{ev.expected_vs_actual}</p>
+              <div className="ask-card-subtitle"><AgentMessage text={ev.expected_vs_actual}/></div>
             ) : null}
           </div>
         ))}

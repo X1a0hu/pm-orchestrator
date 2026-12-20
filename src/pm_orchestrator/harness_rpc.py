@@ -188,6 +188,29 @@ def _start_codex(rpc, root, writable, model):
     return thread_id
 
 
+def command_activity(item: dict) -> str:
+    """Expose a fixed action label only. Command lines, paths and output remain private."""
+    actions = item.get("commandActions")
+    if isinstance(actions, list) and actions:
+        kinds = [a.get("type") for a in actions if isinstance(a, dict)]
+        if "search" in kinds:
+            return "search_files"
+        if "read" in kinds:
+            return "read_file"
+        if "listFiles" in kinds:
+            return "list_files"
+    command = item.get("command")
+    if isinstance(command, str):
+        # Recognize only the executable at the start of a simple command.
+        prefix = re.sub(r"^(?:/\S*/)?(?:ba|z)?sh\s+-[lc]+\s+['\"]?", "", command.strip())
+        if re.match(r"^(?:[.\w/-]+/)?(?:pytest|python[.\d]*\s+-m\s+(?:pytest|unittest)|"
+                    r"(?:npm|pnpm|yarn)\s+(?:run\s+)?test|node\s+--test)(?:\s|$|['\"])", prefix):
+            return "test_command"
+        if re.match(r"^(?:npm|pnpm|yarn)\s+(?:run\s+)?build(?:\s|$|['\"])", prefix):
+            return "build_command"
+    return "command_execution"
+
+
 def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier):
     thread_id = rpc.session = rpc.session or _start_codex(rpc, root, writable, model)
     final = None
@@ -214,7 +237,8 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, 
             if kind == "agentMessage" and method == "item/completed":
                 final = item.get("text")
             elif kind in ("commandExecution", "fileChange"):
-                activity(method.replace("/", "."), "command_execution" if kind == "commandExecution" else "file_change")
+                tool = command_activity(item) if kind == "commandExecution" else "file_change"
+                activity(method.replace("/", "."), tool)
             elif kind in ("reasoning", "mcpToolCall", "webSearch", "plan"):
                 activity("turn.progress")
 

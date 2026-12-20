@@ -34,7 +34,8 @@ from pm_orchestrator.agent_runner import (
 )
 from pm_orchestrator.concurrency import ConcurrencyController
 from pm_orchestrator.harness_rpc import (
-    HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, is_rate_limit, run_primary,
+    HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, command_activity,
+    is_rate_limit, run_primary,
 )
 from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ToolCallRequest
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json
@@ -784,6 +785,8 @@ class _ExternalRunner(AgentRunner):
                                 "write_to_file", "edit_file", "replace_file_content", "view_file",
                                 "list_files", "search_files", "grep_search"):
                     tool = ""
+                if tool == "command_execution" and isinstance(item, dict):
+                    tool = command_activity(item)
                 activity(kind, tool)
 
         prompt = "\n".join(msg["content"] for msg in messages)
@@ -999,9 +1002,10 @@ class AntigravityHarnessRunner(_ExternalRunner):
 
 
 class _ModelOverride:
-    def __init__(self, client, binding, concurrency, pm_backend, chat):
+    def __init__(self, client, binding, concurrency, pm_backend, chat, activity):
         self.client = client
         self.concurrency, self.pm_backend, self.chat = concurrency, pm_backend, chat
+        self.activity = activity
         self.options = {}
         if binding.model:
             self.options["model"] = binding.model
@@ -1010,13 +1014,17 @@ class _ModelOverride:
 
     def _call(self, fn, *args, **kwargs):
         with self.concurrency.slot("custom_api", chat=self.chat, pm_backend=self.pm_backend):
+            self.activity("turn.started")
             try:
-                return fn(*args, **(kwargs | self.options))
+                result = fn(*args, **(kwargs | self.options))
             except Exception as exc:
                 if getattr(exc, "status_code", None) == 429:
                     self.concurrency.rate_limited("custom_api")
+                    self.activity("turn.rate_limited")
                     raise HarnessRateLimit() from exc
                 raise
+            self.activity("turn.completed")
+            return result
 
     def complete_json(self, *args, **kwargs):
         return self._call(self.client.complete_json, *args, **kwargs)
@@ -1103,18 +1111,22 @@ class RoutingAgentRunner:
         actor = member.instance_id if member else "pm"
         role_id = member.role_id if member else "pm"
         binding = self.harness_config.resolve(role_id, actor)
+
+        def emit(kind, actor, payload):
+            if self.event_sink:
+                self.event_sink(m.ProjectEvent(project_id=project_id, event_type=kind, actor=actor, payload=payload))
+
         if binding.backend == HarnessBackend.CUSTOM_API:
             with self._settings_lock:
                 if self.llm is None:
                     self.llm = OpenAICompatibleClient(self.config_store.resolve(self.workspace.root_path))
                     self._owns_llm = True
-            client = _ModelOverride(self.llm, binding, self.concurrency, self.pm_backend, chat)
+            def activity(summary):
+                emit("harness.activity", actor, dict(backend="custom_api", summary=summary))
+
+            client = _ModelOverride(self.llm, binding, self.concurrency, self.pm_backend, chat, activity)
             return AgentRunner(client, self.policy, self.workspace, **self.options)
         cls = CodexHarnessRunner if binding.backend == HarnessBackend.CODEX else AntigravityHarnessRunner
-
-        def emit(kind, actor, payload):
-            if self.event_sink:
-                self.event_sink(m.ProjectEvent(project_id=project_id, event_type=kind, actor=actor, payload=payload))
 
         runner = cls(self.policy, self.workspace, actor_name=actor, model=binding.model, event_sink=emit,
                    effort=self._role_effort(binding, role_id, actor), service_tier=binding.service_tier,

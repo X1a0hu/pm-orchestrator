@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { ProjectDetailResponse, WorkOrder } from "../types/api";
 import { shortHash, statusLabel } from "../utils/format";
+import { TaskContent } from "./TaskContent";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon, PlusIcon } from "./Icons";
 import { ReworkCard, type GrantRework } from "./ReworkCard";
@@ -215,7 +216,7 @@ export function WorkOrdersView({
                   <h2 className="ask-card-title">
                     工单详情 · {activeOrder.instance_id}
                   </h2>
-                  <p className="page-desc">{activeOrder.goal}</p>
+
                 </div>
                 <button
                   type="button"
@@ -226,6 +227,7 @@ export function WorkOrdersView({
                 </button>
               </div>
 
+              {detail && <TaskContent detail={detail} order={activeOrder}/>}
               <dl className="approval-detail-box">
                 <div className="approval-kv">
                   <dt>规格版本与基准快照</dt>

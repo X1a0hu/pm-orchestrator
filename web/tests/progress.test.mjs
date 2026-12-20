@@ -8,7 +8,7 @@ import { createServer } from "vite";
 const vite = await createServer({
   root: fileURLToPath(new URL("..", import.meta.url)),
   configFile: false,
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
 const { duration, executionProgress, resumeLabel } = await vite.ssrLoadModule("/src/utils/progress.ts");
@@ -16,6 +16,8 @@ const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 const { AgentMessage } = await vite.ssrLoadModule("/src/components/AgentMessage.tsx");
 const { activityLabel } = await vite.ssrLoadModule("/src/utils/format.ts");
 const { sendDialog, getConcurrency, saveConcurrency } = await vite.ssrLoadModule("/src/api/client.ts");
+const { taskText, taskPreview } = await vite.ssrLoadModule("/src/components/TaskContent.tsx");
+const { activityLog } = await vite.ssrLoadModule("/src/utils/activity.ts");
 await vite.close();
 
 const event = (event_type, actor = "pm", payload = {}) => ({event_type, actor, payload});
@@ -181,4 +183,95 @@ test("manual repair posts the exact review, candidate, selected orders and new b
   await sendDialog("p", {plan:{revision:1}, rework_limit:6});
   assert.equal(fetch.mock.calls[1].arguments[0], "/api/projects/p/execute");
   assert.equal(JSON.parse(fetch.mock.calls[1].arguments[1].body).rework_limit,6);
+});
+
+const assignment = {role_id: "implementer", instance_id: "implementer-rag", rationale: "统一检索链路",
+  deliverable_owner_for: Array.from({length: 12}, (_, i) => "AC-" + String(i + 1).padStart(2, "0"))};
+const planBody = ["## 目标", "提高检索质量", "", "## 实施方案", "1. **统一分节**，保留来源", "2. 优化 `search`", "",
+  "![安全说明](https://tracker.test/)", "<script>alert(1)<\/script>"].join("\n");
+function memberDetail() {
+  const item = {...assignment, order_id: "one", spec_version: 3, status: "in_progress", criteria_ids: assignment.deliverable_owner_for,
+    goal: [assignment.rationale, ...assignment.deliverable_owner_for, planBody].join("\n"), write_scope: ["src/rag.py", "tests", "README.md"]};
+  return {
+    mode: "live", workflow: {mode: "execute"}, harness_config: {default_backend: "custom_api", role_bindings: {}},
+    running: true, executing: true, current_step: 4, current_order_ids: [item.order_id], brief: {selected_members: [assignment]},
+    specs: [{version: 3, clauses: [{owner_instance_id: item.instance_id, details: planBody}],
+      acceptance_criteria: item.criteria_ids.map(id => ({id, description: "核对结果 " + id}))}],
+    view: {project_id: "p", status: "execution", work_orders: [item], pending_approvals: []},
+    events: [], messages: [], evidence: [], proposals: [], spec_reviews: {}, deliverables: [],
+  };
+}
+
+test("member thread formats the assigned plan and keeps IDs and scope in separate disclosures", () => {
+  const detail = memberDetail();
+  const html = renderToStaticMarkup(createElement(ChatStage, {detail, activeBotId: assignment.instance_id, engines: null, config: null}));
+  const [body, ...folds] = html.split('<details class="task-fold">');
+  assert.equal(folds.length, 2);
+  assert.match(body, /<h2>目标<\/h2>.*<p>提高检索质量<\/p>.*<ol>.*<strong>统一分节<\/strong>.*<code>search<\/code>/s);
+  assert.doesNotMatch(body, /AC-01|统一检索链路|## |\*\*|<script|tracker.test/);
+  assert.match(folds[0], /验收明细.*12 项.*核对结果 AC-12/s);
+  assert.match(folds[1], /分工与文件范围.*3 个路径.*统一检索链路.*src\/rag.py/s);
+  assert.doesNotMatch(html, /composer-dock|<textarea/);
+  assert.match(html, /aria-label="回到 PM 对话"/);
+});
+
+test("assignment parsing preserves feedback and references inside the actual plan", () => {
+  const detail = memberDetail();
+  const item = detail.view.work_orders[0];
+  assert.equal(taskPreview(detail, item), "提高检索质量");
+  item.goal = "请补充验证\n" + item.goal;
+  assert.equal(taskText(detail, item), "请补充验证\n\n" + planBody);
+  item.goal = "## 原文\n\n~~~\nAC-01\n统一检索链路\n~~~";
+  assert.equal(taskText(detail, item), item.goal);
+});
+
+test("milestones group repeated tool events, retain parallel discussion and omit raw model output", () => {
+  const detail = memberDetail();
+  const actor = assignment.instance_id;
+  const tool = summary => event("harness.activity", actor, {summary, tool_name: "file_change", text: "private"});
+  detail.events = [event("conversation.started"), event("conversation.read", "pm", {path: "old"}),
+    event("plan.confirmed"), event("work.started", actor), tool("item.started"), tool("item.completed"),
+    tool("item.started"), tool("item.completed"), event("conversation.started", "pm", {follow_up: true}),
+    event("conversation.completed"), event("delivery.progress", "system", {stage: "tests"})];
+  const log = activityLog(detail);
+  assert.equal(log.edits, 2);
+  assert.equal(log.toolCalls, 2);
+  assert.equal(log.reads, 0);
+  assert.equal(log.records.find(entry => entry.text.includes("修改文件")).count, 2);
+  assert.doesNotMatch(JSON.stringify(log.records), /private|old/);
+  assert.match(log.records.at(-1).text, /运行测试/);
+  assert.doesNotMatch(JSON.stringify(activityLog(detail, actor).records), /追问|运行测试/);
+});
+
+test("a new automatic plan cannot present a previous release as current progress", () => {
+  const detail = memberDetail();
+  detail.view.status = "plan";
+  detail.workflow.mode = "plan";
+  detail.auto_delivery_enabled = true;
+  detail.delivery = {status: "completed", stage: "completed", summary: "旧版本已部署"};
+  detail.events = [{...event("conversation.started", "pm", {mode: "plan"}), created_at: new Date().toISOString()}];
+  const html = renderToStaticMarkup(createElement(ChatStage, {detail, activeBotId: "pm", engines: null, config: null}));
+  assert.match(html, /正在规划.*PM 实时进度.*PM 正在分析需求/s);
+  assert.doesNotMatch(html, /旧版本已部署|已完成交付|等待审校/);
+});
+
+test("completed delivery is shown once with the original review available, failures remain visible", () => {
+  const detail = memberDetail();
+  const review = "改进检索。" + "这是成员的本地验证情况。".repeat(20);
+  detail.running = detail.executing = false;
+  detail.view.status = "completed";
+  detail.view.latest_review = {summary: review};
+  detail.view.work_orders[0].status = "accepted";
+  detail.deliverables = [{order_id: "one", summary: review, changed_files: ["src/rag.py"]}];
+  detail.auto_delivery_enabled = true;
+  detail.delivery = {status: "completed", stage: "completed", summary: "已发布并推送当前版本"};
+  const msg = {actor: "system", role: "system", kind: "status", message_id: "notice", metadata: {}, created_at: new Date().toISOString()};
+  detail.messages = [{...msg, actor: "pm", role: "pm", kind: "review_summary", message_id: "review", content: review,
+    metadata: {lightweight: true, code_accepted: true}}, {...msg, content: detail.delivery.summary}];
+  const render = () => renderToStaticMarkup(createElement(ChatStage, {detail, activeBotId: "pm", engines: null, config: null}));
+  const html = render();
+  assert.equal(html.split(detail.delivery.summary).length, 2);
+  assert.match(html, /变更 1 个文件.*改进检索。.*完整执行记录.*本地验证情况/s);
+  detail.messages[0].metadata.code_accepted = false;
+  assert.doesNotMatch(render(), /完整执行记录/);
 });

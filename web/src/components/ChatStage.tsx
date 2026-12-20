@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Network, Paperclip, Play, Square, X } from "lucide-react";
+import { ArrowDown, ArrowLeft, CheckCircle2, ChevronDown, Network, Paperclip, Play, Square, X } from "lucide-react";
 import { stopProject } from "../api/client";
 import { currentOrders, resumeLabel } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
@@ -22,7 +22,6 @@ import {
   formatTime,
   isHumanActor,
   memberLabel,
-  roleLabel,
   shortHash,
   statusLabel,
 } from "../utils/format";
@@ -51,6 +50,24 @@ const LIGHTWEIGHT_STEPS = [
 
 function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailResponse}) {
+  const latest = detail.view.latest_review?.summary === text;
+  const orders = latest ? currentOrders(detail) : [];
+  const byOrder = new Map(detail.deliverables.map(d => [d.order_id, d]));
+  const results = orders.map(o => byOrder.get(o.order_id));
+  const files = new Set(results.flatMap(d => d?.changed_files ?? []));
+  // Keep the full original report, including verification caveats, in the disclosure.
+  const summary = results.length === 1 && results[0]?.summary;
+  const preview = summary && text.includes(summary) && summary.match(/^[^。\n]{1,160}。/)?.[0];
+  return <div className="review-summary">
+    <strong><CheckCircle2 size={16} aria-hidden/>代码已验收{files.size > 0 && <> · 变更 {files.size} 个文件</>}</strong>
+    {preview && <AgentMessage text={preview}/>}
+    <details><summary>完整执行记录<ChevronDown size={14} aria-hidden/></summary>
+      <AgentMessage text={text}/>
+    </details>
+  </div>;
 }
 
 interface ChatStageProps {
@@ -136,19 +153,27 @@ export function ChatStage({
     return { roleId, fromBrief };
   }, [detail, isPmChannel, activeBotId]);
 
-  useEffect(() => {
+  const followBottom = useRef(true);
+  const [unread, setUnread] = useState(false);
+  function showLatest() {
     const el = scrollRef.current;
-    if (el && !hidden) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [
-    detail?.messages.length,
-    detail?.view.pending_approvals.length,
-    detail?.view.status,
-    detail?.delivery?.status,
-    activeBotId,
-    hidden,
-  ]);
+    if (el) el.scrollTop = el.scrollHeight;
+    followBottom.current = true;
+    setUnread(false);
+  }
+
+  useEffect(() => {
+    if (hidden || !scrollRef.current) return;
+    if (isPmChannel) showLatest();
+    else scrollRef.current.scrollTop = 0;
+  }, [activeBotId, hidden, isPmChannel, detail?.view.project_id]);
+
+  useEffect(() => {
+    if (hidden || !isPmChannel) return;
+    if (followBottom.current) showLatest();
+    else setUnread(true);
+  }, [detail?.messages.length, detail?.view.pending_approvals.length, detail?.events.at(-1)?.seq,
+      detail?.view.status, detail?.delivery?.status, detail?.running, isPmChannel, hidden]);
 
   const status = detail?.view.status ?? "empty";
   const canAnswer = status === "clarifying" || status === "waiting_user";
@@ -175,9 +200,11 @@ export function ChatStage({
   const deliveryEnabled = live && (detail ? !!detail.auto_delivery_enabled : !!config?.auto_delivery_enabled);
   const delivery = detail && deliveryInfo(detail);
   const delivering = !!delivery && detail?.delivery?.status === "running";
+  const releaseStep = deliveryEnabled && lightweight;
   const approvalPending = !!detail?.view.pending_approvals.length || ["waiting_approval", "reconciling_operation"].includes(status);
   const scopeLocked = live && (executing || delivering || approvalPending);
-  const executionView = detail?.workflow.mode === "execute" || scopeLocked;
+  const planning = executing && detail?.workflow.mode === "plan" && status === "plan";
+  const executionView = !planning && (detail?.workflow.mode === "execute" || scopeLocked);
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
@@ -318,6 +345,7 @@ export function ChatStage({
       } else if (canIterate) {
         await onIterate(text);
       }
+      showLatest();
       setComposerText("");
       setFiles([]);
     } catch (err) {
@@ -357,7 +385,7 @@ export function ChatStage({
   const demoScenarios = config?.demo_scenarios ?? [];
 
   return (
-    <section className="main-stage" aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
+    <section className={`main-stage chat-stage${isPmChannel ? "" : " is-member"}`} aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
       {/* Grok Bot Top Bar */}
       <header className="stage-header">
         <div className="stage-header-left">
@@ -379,16 +407,16 @@ export function ChatStage({
             <span className="stage-title">
               {isPmChannel
                 ? detail
-                  ? detail.title || "PM 主控室"
+                  ? detail.title || detail.view.user_request || "PM 主控室"
                   : "新会话"
                 : memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
             </span>
             <span className="stage-subtitle">
               {isPmChannel
                 ? detail
-                  ? executionView ? delivery?.title ?? statusLabel(status) : mode === "auto" ? "自动交付" : mode === "chat" ? "对话" : planLabel
+                  ? planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) : mode === "auto" ? "自动交付" : mode === "chat" ? "对话" : planLabel
                   : mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : "对话"
-                : roleLabel(activeMember?.roleId ?? activeBotId)}
+                : detail?.title || detail?.view.user_request || "成员工作记录"}
             </span>
           </div>
         </div>
@@ -399,16 +427,16 @@ export function ChatStage({
           {!isPmChannel && detail ? (
             <button
               type="button"
-              className="header-pill"
+              className="header-pill back-to-pm" aria-label="回到 PM 对话"
               onClick={() => onSelectBot("pm")}
             >
-              回到 PM 对话
+              <ArrowLeft size={14} aria-hidden/>PM
             </button>
           ) : null}
 
           <button
             type="button"
-            className="header-pill"
+            className="header-pill new-task" aria-label="新建任务"
             onClick={onOpenNewDialog}
           >
             <PlusIcon size={13} />
@@ -454,8 +482,10 @@ export function ChatStage({
         <div className="step-rail" aria-label="研发进度与交付状态">
           <ol className="step-rail-steps">
             {(live ? (lightweight ? LIGHTWEIGHT_STEPS : LIVE_STEPS) : STEP_LABELS).map((item, index) => {
-              const done = status === "completed" || item.step < detail.current_step;
-              const current = !done && (index === 0 || item.step === detail.current_step);
+              const release = releaseStep && item.step === 5;
+              const done = release ? detail.delivery?.status === "completed" || detail.view.deployed_to_production
+                : status === "completed" || item.step < detail.current_step;
+              const current = !done && (index === 0 || item.step === detail.current_step || (release && status === "completed"));
               const warn =
                 current &&
                 (detail.view.status === "clarifying" ||
@@ -463,7 +493,7 @@ export function ChatStage({
                   detail.view.status === "waiting_approval");
               const bad =
                 current &&
-                (detail.view.status === "blocked" ||
+                ((release && detail.delivery?.status === "failed") || detail.view.status === "blocked" ||
                   detail.view.status === "reconciling_operation");
               const cls = bad
                 ? "step-pill step-pill--bad"
@@ -477,7 +507,7 @@ export function ChatStage({
               return (
                 <li key={item.step} className={cls} aria-current={current ? "step" : undefined}>
                   <span className="mono-xs">0{index + 1}</span>
-                  <span>{item.title}</span>
+                  <span>{release ? "测试与发布" : item.title}</span>
                 </li>
               );
             })}
@@ -490,7 +520,7 @@ export function ChatStage({
               }
             >
               {lightweight
-                ? `直接执行：${detail.view.code_accepted ? "已完成" : "未完成"}`
+                ? (detail.view.code_accepted ? "代码已完成" : executing ? "研发进行中" : "代码未完成")
                 : `代码验收：${detail.view.code_accepted ? "已通过" : "未完成"}`}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
@@ -551,7 +581,11 @@ export function ChatStage({
           </div>
         </div>
       ) : isPmChannel ? (
-        <div className="chat-scroll" ref={scrollRef}>
+        <div className="chat-scroll" ref={scrollRef} onScroll={event => {
+          const el = event.currentTarget;
+          followBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
+          if (followBottom.current) setUnread(false);
+        }}>
           <div className="chat-column">
             {detail.events[0] ? (
               <div className="chat-day-stamp">
@@ -559,7 +593,10 @@ export function ChatStage({
               </div>
             ) : null}
 
-            {detail.messages.map((msg) => {
+            {detail.messages.map((msg, index) => {
+              // Keep past notices in history when another turn moves the release card away.
+              if (delivery && !planning && index === detail.messages.length - 1 && msg.role === "system" &&
+                  ["status", "error"].includes(msg.kind) && msg.content === detail.delivery?.summary) return null;
               const human = isHumanActor(msg.actor, msg.role);
               const isError = msg.kind === "error";
               const questions = Array.isArray(msg.metadata?.questions)
@@ -581,7 +618,7 @@ export function ChatStage({
                         instanceId={msg.actor}
                         size={16}
                       />
-                      <span>{msg.actor === "pm" ? "PM 主控官" : msg.actor}</span>
+                      <span>{msg.actor === "pm" ? "PM" : msg.actor === "system" ? "系统" : msg.actor}</span>
                       <span className="mono-xs">
                         {formatTime(msg.created_at)}
                       </span>
@@ -594,10 +631,13 @@ export function ChatStage({
                         ? "bubble bubble--error"
                         : human
                         ? "bubble bubble--user"
-                        : "bubble bubble--bot"
+                        : msg.kind === "plan" ? "bubble bubble--bot plan-document" : "bubble bubble--bot"
                     }
                   >
-                    {human || isError ? <div>{msg.content}</div> : <AgentMessage text={msg.content || questions.join("\n")} />}
+                    {human || isError ? <div>{msg.content}</div> :
+                      msg.kind === "review_summary" && msg.metadata.lightweight && msg.metadata.code_accepted && msg.content.length > 220
+                        ? <ReviewSummary text={msg.content} detail={detail}/>
+                        : <AgentMessage text={msg.content || questions.join("\n")} />}
                     {Array.isArray(msg.metadata.attachments) && <small>{msg.metadata.attachments.join(" · ")}</small>}
                     {msg.kind === "plan" && msg.metadata.revision !== plan?.revision && Array.isArray(msg.metadata.scope) && <div className="plan-scope">
                       方案 v{String(msg.metadata.revision)} · 写入范围：{msg.metadata.scope.join("、")}
@@ -612,11 +652,11 @@ export function ChatStage({
               );
             })}
 
-            {(executionView || detail.events.some(e => e.event_type === "conversation.started")) && <TurnActivity detail={detail} />}
+            <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />
             {executionView && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
-            {delivery && <section className="delivery-card" aria-label="自动交付状态"
+            {delivery && !planning && <section className="delivery-card" aria-label="自动交付状态"
               data-status={detail.delivery?.status ?? "pending"}>
               <div role="status" aria-atomic="true">
                 <strong>{delivery.title}</strong>
@@ -674,12 +714,14 @@ export function ChatStage({
         </div>
       ) : (
         <div className="chat-scroll" ref={scrollRef}>
-          <MemberThread detail={detail} activeBotId={activeBotId} activeMember={activeMember} />
+          <MemberThread detail={detail} activeBotId={activeBotId} activeMember={activeMember} connected={streamConnected} />
         </div>
       )}
 
-      {/* Grok Bot Floating Bottom Pill Composer */}
-      <div className="composer-dock">
+      {isPmChannel && <div className="composer-dock">
+        {unread && <button type="button" className="jump-latest" onClick={showLatest}>
+          <ArrowDown size={14} aria-hidden/>有新进展，回到最新
+        </button>}
         <form className="composer-shell" onSubmit={event => { event.preventDefault(); void sendMessage(); }}>
           {activeWorkspacePath ? (
             <div className="composer-context-bar" aria-label="当前工作区与引擎快捷切换">
@@ -713,7 +755,7 @@ export function ChatStage({
           ) : null}
 
           {detail && scopeLocked && isPmChannel && <div className="execution-strip">
-            {delivering ? <strong>{delivery?.title}</strong> :
+            {planning ? <strong>正在规划本次任务</strong> : delivering ? <strong>{delivery?.title}</strong> :
               executing ? <ExecutionProgress detail={detail} lightweight={lightweight}/> : <span>{statusLabel(status)}</span>}
             {executing && <button type="button" title="停止施工，保留对话" aria-label="停止施工"
               disabled={stoppingExecution} onClick={() => void stop("execution")}>
@@ -820,7 +862,7 @@ export function ChatStage({
           </div>
           {composerError && <div role="alert" className="composer-hint composer-hint--error">{composerError}</div>}
         </form>
-      </div>
+      </div>}
     </section>
   );
 }

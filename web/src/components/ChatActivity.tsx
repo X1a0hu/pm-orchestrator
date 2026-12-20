@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
-import { Activity } from "lucide-react";
+import { Activity, ChevronDown } from "lucide-react";
 import type { ProjectDetailResponse } from "../types/api";
-import { currentOrders, duration, executionProgress, isDiscussion } from "../utils/progress";
-import { deliveryStage } from "../utils/delivery";
-import { activityLabel, memberLabel, roleLabel, statusLabel } from "../utils/format";
+import { currentOrders, duration, executionProgress } from "../utils/progress";
+import { activityLog } from "../utils/activity";
+import { memberLabel, statusLabel } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
+import { taskPreview } from "./TaskContent";
 import { ChevronDownIcon, SparkIcon } from "./Icons";
 
 function useClock(running: boolean) {
@@ -43,61 +44,48 @@ export function ExecutionProgress({ detail, lightweight = false }: {
   </div>;
 }
 
-export function TurnActivity({ detail }: { detail: ProjectDetailResponse }) {
-  const [open, setOpen] = useState(false);
-  const now = useClock(detail.running && (!detail.executing || detail.discussing));
-  let start = detail.events.length - 1;
-  const starts = detail.executing && detail.mode === "live"
-    ? ["plan.confirmed", "project.resumed", "project.started"] : ["conversation.started", "plan.confirmed", "project.resumed", "project.started"];
-  while (start >= 0 && !starts.includes(detail.events[start].event_type)) start--;
-  if (start < 0) return detail.running ? <div className="turn-progress">正在连接…</div> : null;
-  const events = detail.events.slice(start);
-  const end = detail.running ? now : Date.parse(events[events.length - 1].created_at);
-  const discussionStart = detail.discussing && detail.executing
-    ? [...events].reverse().find(e => e.event_type === "conversation.started") : undefined;
-  const elapsed = duration(end - Date.parse((discussionStart ?? events[0]).created_at));
-  const lines = events.map(e => {
-    switch (e.event_type) {
-      case "conversation.started": return e.payload.follow_up ? "PM 收到下一版想法" : "PM 收到消息";
-      case "conversation.stopped": return "已停止回复";
-      case "conversation.error": return "本轮讨论未完成";
-      case "conversation.completed": return "PM 已回复";
-      case "plan.confirmed": return "已确认计划";
-      case "plan.dispatching": return "PM 正在拆分任务";
-      case "project.resumed": return e.payload.phase === "review" ? "已继续评审" : "已从断点恢复";
-      case "spec.resolving": return "PM 正在处理评审异议";
-      case "spec.resolved": return "PM 已修订争议条款";
-      case "spec.locked": return e.payload.direct ? "按已确认计划直接派工" : "规格已锁定";
-      case "spec.blocked": return "方案评审已暂停";
-      case "spec.feedback": return e.actor + " 已提交评审意见";
-      case "spec.review_started": return e.actor + " 开始评审";
-      case "conversation.indexed": return "已查看项目目录 · " + e.payload.count + " 个文件";
-      case "conversation.read": return "已读取 " + e.payload.path;
-      case "consult.started": return "正在咨询" + roleLabel(e.actor);
-      case "consult.completed": return roleLabel(e.actor) + "已回复";
-      case "consult.failed": return roleLabel(e.actor) + "暂时不可用";
-      case "conversation.synthesizing": return "正在汇总建议";
-      case "harness.activity": return (isDiscussion(e) ? "讨论 · " : "") + e.actor + " · " + activityLabel(e);
-      case "team.selected": return "已组建团队";
-      case "project.stopped": return "已停止";
-      case "project.error": return "本轮未完成";
-      case "delivery.progress": return "自动交付 · " + deliveryStage(String(e.payload.stage ?? ""));
-      case "delivery.failed": return "交付失败 · " + String(e.payload.summary ?? "");
-      case "delivery.completed": return "交付完成 · " + String(e.payload.summary ?? "");
-      case "work.created": return "已分派工单 · " + e.actor;
-      case "work.started": return "工单开始 · " + e.actor;
-      case "work.finished": return e.actor + " · " + statusLabel(String(e.payload.status ?? "awaiting_review"));
-      case "work.blocked": return "工单阻塞 · " + e.actor;
-      default: return "";
-    }
-  }).filter(Boolean);
-  if (!lines.length) return null;
-  return <details className="turn-progress" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary>{detail.executing
-      ? <>本轮执行记录{discussionStart && ` · PM 正在回复 · ${elapsed}`}</>
-      : <>{detail.discussing ? lines[lines.length - 1] : "本轮活动"} · {elapsed}</>}</summary>
-    {open && lines.map((line, i) => <div key={i}>{line}</div>)}
-  </details>;
+export function TurnActivity({ detail, member, connected, onExpand }: {
+  detail: ProjectDetailResponse; member?: string; connected: boolean; onExpand?: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const running = detail.running && (!member || currentOrders(detail).some(
+    o => o.instance_id === member && o.status === "in_progress"));
+  const now = useClock(running);
+  const {records, start, last, toolCalls, edits, reads} = useMemo(() => activityLog(detail, member), [detail, member]);
+  if (!running && !records.length) return null;
+  const end = running ? now : Date.parse(last?.created_at ?? "");
+  const elapsed = start && duration(end - Date.parse(start.created_at));
+  const quiet = running && last && now - Date.parse(last.created_at) >= 30_000;
+  const latest = records.at(-1);
+  const processing = last?.event_type === "harness.activity" && last.payload.summary === "turn.progress";
+  const visible = expanded ? records : running ? records.slice(-3) : [];
+  const stats = [
+    reads ? `读取 ${reads} 次` : "",
+    toolCalls ? `工具调用 ${toolCalls} 次` : "",
+    edits ? `编辑 ${edits} 次` : "",
+  ].filter(Boolean);
+  return <section className={`progress-feed${running ? " is-running" : ""}`} aria-label={member ? "成员进度" : "PM 进度"}>
+    <button type="button" className="progress-feed-toggle" aria-expanded={expanded}
+      onClick={() => { if (!expanded) onExpand?.(); setExpanded(!expanded); }} disabled={running && records.length <= 3}>
+      <Activity size={15} aria-hidden/>
+      <strong>{running ? (member ? "工作进度" : "PM 实时进度") : "本轮进度"}</strong>
+      {elapsed && <span>{elapsed}</span>}
+      <span className="progress-feed-more">{running && records.length <= 3 ? null :
+        <>{expanded ? "收起" : `查看全部 ${records.length} 条`}<ChevronDown size={14}/></>}</span>
+    </button>
+    {visible.length > 0 && <ol>
+      {visible.map((entry, i) => <li key={i} className={running && entry === latest ? "is-latest" : ""}>
+        <time dateTime={entry.at}>{entry.at && new Date(entry.at).toLocaleTimeString("zh-CN", {hour12: false})}</time>
+        <span>{entry.text}{entry.count > 1 && ` · ${entry.count} 次`}</span>
+      </li>)}
+    </ol>}
+    {running && <div className="progress-feed-foot">
+      <span className="visually-hidden" role="status" aria-atomic="true">{latest?.text || "PM 正在准备"}</span>
+      <span>{!connected ? "正在恢复实时连接" : quiet ? "等待新的工作记录" : processing ? "正在处理" : last ?
+        `最近活动 ${duration(now - Date.parse(last.created_at))} 前` : "等待首次更新"}</span>
+      {stats.length > 0 && <span>{stats.join(" · ")}</span>}
+    </div>}
+  </section>;
 }
 
 export function ActivitySummaryCard({
@@ -154,7 +142,7 @@ export function ActivitySummaryCard({
                 >
                   {memberLabel(order.role_id, order.instance_id)}
                 </button>
-                <span className="roster-preview">{order.goal}</span>
+                <span className="roster-preview">{taskPreview(detail, order)}</span>
               </div>
               <span
                 className={

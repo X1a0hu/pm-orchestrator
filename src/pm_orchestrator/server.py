@@ -22,7 +22,7 @@ from uuid import uuid4
 
 import yaml
 from pydantic import Field
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -366,7 +366,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         path = Path(db_path) if db_path is not None else root / '.pm-agent' / 'state.db'
         with guard:
             if path not in stores:
-                store = StateStore(path)
+                store = StateStore(path, on_message=broker.notify)
                 store.add_event_listener(broker.on_event)
                 stores[path] = (root, ProjectJobs(store, broker))
             remember(root)
@@ -1018,45 +1018,65 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
         return mutate(project_id, body.sync, response, validate, lambda pm: pm.iterate(project_id, body.feedback))
 
-    def stream_batch(jobs, pid, cursor):
+    def stream_batch(jobs, pid, cursor, message_cursor):
         activity = jobs.activity(pid)
         try:
             meta = jobs.store.get_project_meta(pid)
             if meta['session_state'] != 'active':
-                return [], None
-            events, status, step = jobs.store.read_event_batch(pid, cursor)
+                return [], [], None
+            events, messages, status, step = jobs.store.read_stream_batch(pid, cursor, message_cursor)
         except ProjectNotFoundError:
-            return [], None
-        return events, {'project_id': pid, 'status': status, **activity, 'current_step': step}
+            return [], [], None
+        return events, messages, {'project_id': pid, 'status': status, **activity, 'current_step': step}
 
     @app.get('/api/projects/{project_id}/events/stream', response_class=StreamingResponse)
-    async def events(project_id: str, request: Request, after_seq: int = 0, once: bool = False):
+    async def events(project_id: str, request: Request, after_seq: int = Query(0, ge=0, lt=2**63),
+                     after_message_seq: int | None = Query(None, ge=0, lt=2**63), once: bool = False):
         _, jobs, _ = await run_in_threadpool(lookup, project_id)
-        last_id = request.headers.get('Last-Event-ID', '')
-        cursor = max(after_seq, int(last_id) if last_id.isdecimal() else 0)
+        # EventSource resumes the two append-only sequences independently. Keep
+        # numeric IDs for clients that subscribed only to the original event feed.
+        def resume(value, last):
+            return max(value, int(last)) if last.isdecimal() and len(last) <= 18 else value
+
+        last_event, _, last_message = request.headers.get('Last-Event-ID', '').partition('.')
+        cursor = resume(after_seq, last_event)
+        message_cursor = None if after_message_seq is None else resume(after_message_seq, last_message)
+
+        def frame_id():
+            return str(cursor) if message_cursor is None else f'{cursor}.{message_cursor}'
 
         async def stream():
-            nonlocal cursor
+            nonlocal cursor, message_cursor
             previous = None
             with broker.subscribe(project_id) as signal:
                 while True:
                     signal.clear()
-                    batch, state = await run_in_threadpool(stream_batch, jobs, project_id, cursor)
+                    batch, messages, state = await run_in_threadpool(stream_batch, jobs, project_id, cursor, message_cursor)
                     if state is None:
                         yield 'event: session_closed\ndata: {}\n\n'
                         return
+                    if message_cursor is not None:
+                        for message in messages:
+                            message_cursor += 1
+                            data = json.dumps(dict(seq=message_cursor, message=message.model_dump(mode='json')),
+                                              ensure_ascii=False)
+                            yield f'event: project_message\nid: {frame_id()}\ndata: {data}\n\n'
                     for event in batch:
                         cursor = event.seq
-                        yield f'event: project_event\nid: {cursor}\ndata: {_public_event(event).model_dump_json()}\n\n'
+                        yield f'event: project_event\nid: {frame_id()}\ndata: {_public_event(event).model_dump_json()}\n\n'
                     if state != previous:
                         previous = state
                         yield f'event: project_state\ndata: {json.dumps(state)}\n\n'
                     if once:
                         return
                     try:
-                        await asyncio.wait_for(signal.wait(), timeout=HEARTBEAT_SECONDS)
+                        interval = min(5, HEARTBEAT_SECONDS) if message_cursor is not None and state['running'] else HEARTBEAT_SECONDS
+                        await asyncio.wait_for(signal.wait(), timeout=interval)
                     except TimeoutError:
-                        yield ': heartbeat\n\n'
+                        if message_cursor is None:
+                            yield ': heartbeat\n\n'
+                        else:
+                            yield 'event: project_heartbeat\ndata: {}\n\n'
 
         return StreamingResponse(stream(), media_type='text/event-stream', headers={
             'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'})

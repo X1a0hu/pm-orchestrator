@@ -1,6 +1,18 @@
 import { ApiError, getProject, subscribeProjectEvents, type StreamHandlers } from "./client";
 import type { ProjectDetailResponse, ProjectEvent } from "../types/api";
 
+function appendEvents(detail: ProjectDetailResponse, added: ProjectEvent[]) {
+  const next = {...detail, events: detail.events.concat(added)};
+  for (const {event_type, payload} of added) {
+    if (event_type === "delivery.progress" && payload?.status === "running" &&
+        typeof payload.stage === "string" && typeof payload.summary === "string") {
+      next.delivery = {stage: payload.stage, summary: payload.summary, status: "running",
+        retryable: false, commit: typeof payload.commit === "string" ? payload.commit : null};
+    }
+  }
+  return next;
+}
+
 // A burst during a read needs one trailing read. Don't continually discard
 // completed requests when the data changes faster than the network responds.
 export function coalesceReads<T>(read: () => Promise<T>) {
@@ -51,6 +63,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   let failures = 0;
   let reconnect = false;
   let firstState = true;
+  let lastFrame = 0;
 
   function watchProgress() {
     if (signal.aborted) return;
@@ -59,14 +72,24 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     const active = snapshot?.running || snapshot?.delivery?.status === "running";
     const delay = failures ? Math.min(30_000, 1500 * 2 ** (failures - 1))
       : snapshot?.workspace_busy ? 5000
-      : connected ? (active ? 15_000 : 0) : active ? 1500 : 5000;
+      : connected ? (active ? 15_000 : 30_000) : active ? 1500 : 5000;
     if (poll !== undefined && pollDelay === delay) return;
     window.clearInterval(poll);
     poll = undefined;
     pollDelay = delay;
-    if (!delay) return;
     poll = window.setInterval(() => {
-      if (!reading && !signal.aborted) void refresh();
+      if (reading || signal.aborted) return;
+      const working = snapshot?.running || snapshot?.delivery?.status === "running";
+      if (unsubscribe && Date.now() - lastFrame > (working ? 20_000 : 45_000)) {
+        unsubscribe?.();
+        unsubscribe = undefined;
+        connected = false;
+        handlers.onConnected(false);
+        watchProgress();
+      }
+      // Healthy idle connections only need a heartbeat check, no GET.
+      if (connected && !working && !snapshot?.workspace_busy && !failures) return;
+      void refresh();
     }, delay);
   }
 
@@ -74,7 +97,11 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     // Activity may have arrived while the server was preparing this snapshot.
     const seq = next.events.at(-1)?.seq ?? 0;
     if (snapshot && (snapshot.events.at(-1)?.seq ?? 0) > seq) {
-      next = {...next, events: next.events.concat(snapshot.events.filter(event => event.seq > seq))};
+      next = appendEvents(next, snapshot.events.filter(event => event.seq > seq));
+    }
+    // A slow GET or a 202 acknowledgement can predate a message already streamed.
+    if (snapshot && (snapshot.messages?.length ?? 0) > (next.messages?.length ?? 0)) {
+      next = {...next, messages: snapshot.messages};
     }
     const prev = snapshot;
     snapshot = next;
@@ -102,7 +129,8 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       if (revision === before) publish(next);
       else schedule();
       if (!unsubscribe && typeof EventSource !== "undefined") {
-        unsubscribe = subscribeProjectEvents(id, next.events.at(-1)?.seq ?? 0, stream);
+        lastFrame = Date.now();
+        unsubscribe = subscribeProjectEvents(id, next.events.at(-1)?.seq ?? 0, next.messages?.length ?? 0, stream);
       }
     } catch (err) {
       if (!signal.aborted && revision === before) {
@@ -130,7 +158,8 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       const added = queued.filter(event => event.seq > seq);
       queued = [];
       if (snapshot && added.length) {
-        snapshot = {...snapshot, events: snapshot.events.concat(added)};
+        snapshot = appendEvents(snapshot, added);
+        watchProgress();
         handlers.onDetail(snapshot);
       }
       if (dirty) void refresh();
@@ -141,6 +170,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   const stream: StreamHandlers = {
     onOpen() {
       if (signal.aborted) return;
+      lastFrame = Date.now();
       connected = true;
       handlers.onConnected(true);
       watchProgress();
@@ -160,15 +190,39 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       close();
       handlers.onClosed();
     },
+    onHeartbeat() {
+      lastFrame = Date.now();
+    },
+    onGap() {
+      if (!signal.aborted) schedule();
+    },
+    onMessage(seq, message) {
+      if (signal.aborted || !snapshot || message.project_id !== id) return;
+      lastFrame = Date.now();
+      const messages = snapshot.messages ?? [];
+      if (seq <= messages.length) return;
+      if (seq !== messages.length + 1 || messages.some(m => m.message_id === message.message_id)) {
+        schedule();
+        return;
+      }
+      snapshot = {...snapshot, messages: [...messages, message]};
+      handlers.onDetail(snapshot);
+    },
     onEvent(event) {
       if (signal.aborted || !snapshot) return;
+      if (event.project_id !== id || !Number.isSafeInteger(event.seq)) return schedule();
+      lastFrame = Date.now();
       const cursor = Math.max(snapshot.events.at(-1)?.seq ?? 0, queued.at(-1)?.seq ?? 0);
       if (event.seq <= cursor) return;
+      if (event.seq !== cursor + 1) return schedule();
       queued.push(event);
-      schedule(event.event_type !== "harness.activity" || event.seq !== cursor + 1);
+      const incremental = event.event_type === "harness.activity" || event.event_type === "conversation.read" ||
+        (event.event_type === "delivery.progress" && event.payload?.status === "running" && snapshot.executing);
+      schedule(!incremental);
     },
     onState(state) {
       if (signal.aborted || !snapshot) return;
+      lastFrame = Date.now();
       // After the initial state the server only sends transitions. Even a
       // return to the old state can overtake a read of the intermediate one.
       if (!firstState || state.status !== snapshot.view.status || state.current_step !== snapshot.current_step ||
@@ -177,6 +231,14 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       firstState = false;
     },
   };
+
+  function catchUp() {
+    if (!signal.aborted && !document.hidden) void refresh();
+  }
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", catchUp);
+    window.addEventListener("online", catchUp);
+  }
 
   async function update(action: (id: string) => Promise<ProjectDetailResponse>) {
     if (signal.aborted) return;
@@ -200,6 +262,10 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     if (signal.aborted) return;
     controller.abort();
     unsubscribe?.();
+    if (typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", catchUp);
+      window.removeEventListener("online", catchUp);
+    }
     window.clearTimeout(timer);
     window.clearInterval(poll);
   }

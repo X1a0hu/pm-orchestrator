@@ -375,13 +375,12 @@
 .dialog-modes button { background: transparent; color: var(--color-ink-secondary); border: 0; border-radius: 5px; padding: 5px 8px; font-size: 12px; cursor: pointer; }
 .dialog-modes button[aria-pressed=true] { background: var(--color-composer); color: var(--color-ink); }
 .dialog-modes button:disabled { opacity: .55; cursor: default; }
-.turn-progress, .plan-scope, .pending-turn, .execution-confirm, .activity-detail, .next-ideas {
+.plan-scope, .pending-turn, .execution-confirm, .activity-detail, .next-ideas {
   font-size: 13px;
   color: var(--color-ink-secondary);
   line-height: 1.65;
   overflow-wrap: anywhere;
 }
-.turn-progress summary { cursor: pointer; }
 .next-ideas summary { cursor: pointer; color: var(--color-ink); }
 .next-ideas > div { padding: 6px 0; }
 .execution-strip {
@@ -423,7 +422,6 @@
 .execution-strip button:hover:not(:disabled) { text-decoration: underline; }
 .execution-strip button:disabled { opacity: .6; cursor: default; }
 .next-discussion { color: var(--color-ink); padding: 5px 8px; font-size: 12px; }
-.turn-progress > div { padding-left: 16px; }
 .plan-scope { margin-top: 10px; }
 .pending-turns { max-height: min(120px, 20dvh); overflow-y: auto; }
 .pending-turn span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

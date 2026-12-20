@@ -12,7 +12,7 @@ const { roleTargets, updateModel } = await load("../src/utils/modelConfig.ts");
 
 const state = {status: "execution", running: true, executing: true, discussing: false, current_step: 4};
 const event = (seq, event_type = "harness.activity") => ({seq, project_id: "demo", event_type});
-const project = {...state, view: {status: state.status, pending_approvals: []}, events: [event(1)]};
+const project = {...state, view: {status: state.status, pending_approvals: []}, messages: [], events: [event(1)]};
 const done = {...project, running: false, executing: false, view: {...project.view, status: "completed"}};
 
 async function setup(t, initial = async () => project) {
@@ -54,7 +54,7 @@ async function setup(t, initial = async () => project) {
 
 test("subscribe from the snapshot cursor and batch activity without fetching detail or list", async t => {
   const {stream, reads, detail, list, latest, flush} = await setup(t);
-  assert.equal(stream.url, "/api/projects/demo/events/stream?after_seq=1");
+  assert.equal(stream.url, "/api/projects/demo/events/stream?after_seq=1&after_message_seq=0");
   stream.project_state(state);
   for (let i = 1; i < 100; i++) stream.project_event(event(i));
   await flush();
@@ -143,7 +143,7 @@ test("initial transient failures back off, recover the stream and stop polling o
   await ctx.poll();
   assert.equal(ctx.latest().running, false);
   ctx.stream.onopen();
-  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.delay(), 30000);
   assert.equal(ctx.errors.at(-1), "");
   await ctx.poll();
   assert.equal(ctx.reads.mock.callCount(), 3);
@@ -160,7 +160,7 @@ test("a stalled open stream recovers completion even if the last snapshot read f
   ctx.reads.mock.mockImplementation(async () => done);
   await ctx.poll();
   assert.equal(ctx.latest().running, false);
-  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.delay(), 30000);
 });
 
 test("an idle session rechecks its checkpoint after another project releases the workspace", async t => {
@@ -169,13 +169,13 @@ test("an idle session rechecks its checkpoint after another project releases the
   ctx.reads.mock.mockImplementation(async () => ({...done, workspace_busy: false, resume_available: true}));
   await ctx.poll();
   assert.equal(ctx.latest().resume_available, true);
-  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.delay(), 30000);
 });
 
 test("delivery events and fallback polling keep the final release state in sync", async t => {
   const initial = {...done, view: {...done.view, deployed_to_production: false}};
   const ctx = await setup(t, async () => initial);
-  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.delay(), 30000);
   ctx.reads.mock.mockImplementation(async () => ({...initial, delivery: {status: "running", stage: "tests"}}));
   ctx.stream.project_event(event(2, "delivery.progress"));
   await ctx.flush();
@@ -186,7 +186,7 @@ test("delivery events and fallback polling keep the final release state in sync"
   }));
   await ctx.poll();
   assert.equal(ctx.latest().delivery.status, "completed");
-  assert.equal(ctx.delay(), undefined);
+  assert.equal(ctx.delay(), 30000);
   assert.equal(ctx.list.mock.callCount(), 1);
 });
 
@@ -279,4 +279,75 @@ test("role settings include target plugins and previously bound roles, with inde
   assert.equal(next.role_bindings.custom.effort, "high");
   assert.deepEqual(updateModel(next, "custom", ""), initial);
   assert.equal(initial.role_bindings.custom, undefined);
+});
+
+const message = seq => ({seq, message: {project_id: "demo", message_id: "m" + seq, actor: "pm", role: "pm",
+  kind: "chat", created_at: "2026-12-20T16:00:00Z", content: "消息" + seq, metadata: {}}});
+
+test("messages appear without a full read, deduplicate on replay and stop on close", async t => {
+  const ctx = await setup(t, async () => ({...project, messages: [message(1).message]}));
+  assert.match(ctx.stream.url, /after_seq=1&after_message_seq=1$/);
+  for (const seq of [1, 2, 2, 3]) ctx.stream.project_message(message(seq));
+  assert.deepEqual(ctx.latest().messages.map(m => m.content), ["消息1", "消息2", "消息3"]);
+  assert.equal(ctx.detail.mock.callCount(), 3);
+  await ctx.flush();
+  assert.equal(ctx.reads.mock.callCount(), 1);
+  ctx.session.close();
+  ctx.stream.project_message(message(4));
+  assert.equal(ctx.latest().messages.length, 3);
+});
+
+test("a single reconciliation fills missing messages and events without displaying out-of-order data", async t => {
+  const ctx = await setup(t);
+  ctx.stream.project_message(message(2));
+  ctx.stream.project_message({seq: 1, message: {...message(1).message, project_id: "other"}});
+  ctx.stream.project_message({seq: 1, message: {...message(1).message, metadata: null}});
+  ctx.stream.project_event(event(3));
+  assert.deepEqual(ctx.latest().messages, []);
+  const full = {...project, events: [event(1), event(2), event(3)], messages: [message(1).message, message(2).message]};
+  ctx.reads.mock.mockImplementation(async () => full);
+  await ctx.flush();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+  assert.equal(ctx.detail.mock.callCount(), 2);
+  assert.deepEqual(ctx.latest(), full);
+});
+
+test("a slow GET or submission acknowledgement preserves newer messages and release steps", async t => {
+  const ctx = await setup(t);
+  let resolve;
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(r => { resolve = r; }));
+  const pending = ctx.session.refresh();
+  ctx.stream.project_message(message(1));
+  ctx.stream.project_event({...event(2, "delivery.progress"), payload: {stage: "deploy", status: "running", summary: "发布中"}});
+  await ctx.flush();
+  assert.equal(ctx.latest().delivery.stage, "deploy");
+  resolve(project);
+  await pending;
+  assert.equal(ctx.latest().messages.length, 1);
+  assert.equal(ctx.latest().delivery.stage, "deploy");
+  await ctx.session.update(async () => {
+    ctx.stream.project_message(message(2));
+    return project;
+  });
+  assert.equal(ctx.latest().messages.length, 2);
+  assert.equal(ctx.latest().delivery.stage, "deploy");
+});
+
+test("idle heartbeat does not reload detail, a silent connection is replaced from both cursors", async t => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const ctx = await setup(t, async () => ({...done, messages: [message(1).message]}));
+  const first = ctx.stream;
+  now = 30_000;
+  first.project_heartbeat({});
+  now = 60_000;
+  await ctx.poll();
+  assert.equal(ctx.reads.mock.callCount(), 1);
+  assert.equal(ctx.stream, first);
+  now = 90_000;
+  await ctx.poll();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+  assert.equal(first.readyState, EventSource.CLOSED);
+  assert.notEqual(ctx.stream, first);
+  assert.match(ctx.stream.url, /after_seq=1&after_message_seq=1$/);
 });

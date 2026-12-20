@@ -10,6 +10,7 @@ import {
 } from "../utils/format";
 import { currentOrders } from "../utils/progress";
 import { deliveryInfo } from "../utils/delivery";
+import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
 import { CloseIcon } from "./Icons";
 
@@ -207,9 +208,9 @@ export function RightDrawer({
                 {detail.view.latest_review ? (
                   <div className="drawer-card">
                     <span className="drawer-section-label">最新终审结论</span>
-                    <p className="ask-card-subtitle">
-                      {detail.view.latest_review.summary}
-                    </p>
+                    <div className="ask-card-subtitle">
+                      <AgentMessage text={detail.view.latest_review.summary}/>
+                    </div>
                     {detail.view.latest_review.criteria_statuses.map((c) => (
                       <div key={c.criterion_id} className="activity-order-row">
                         <span className="mono-xs">{c.criterion_id}</span>

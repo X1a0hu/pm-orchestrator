@@ -29,7 +29,8 @@ export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnes
 const activity: Record<string, string> = {
   "transport.fallback": "已切换备用通道",
   init: "初始化", "turn.started": "开始执行", "turn.completed": "执行结束",
-  "turn.progress": "正在生成",
+  "turn.progress": "正在处理", "turn.rate_limited": "请求受到限流",
+  test_command: "运行测试", build_command: "构建项目",
   "item.started": "开始处理", "item.completed": "处理完成", step_update: "更新进度",
   command_execution: "执行命令", run_command: "执行命令", file_change: "修改文件",
   read_file: "读取文件", view_file: "查看文件", write_file: "写入文件", write_to_file: "写入文件",
@@ -80,7 +81,7 @@ export function statusLabel(status: string): string {
     execution: "执行中",
     waiting_approval: "待人工审批",
     reconciling_operation: "待核对外部操作",
-    completed: "已完成交付",
+    completed: "已完成",
     blocked: "已阻断",
     pending: "待执行",
     in_progress: "施工中",

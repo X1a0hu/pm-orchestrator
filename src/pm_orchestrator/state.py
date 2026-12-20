@@ -152,11 +152,12 @@ CREATE TABLE IF NOT EXISTS proposals (
 
 
 class StateStore:
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, on_message: Callable[[str], None] | None = None) -> None:
         path = Path(db_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self._listeners: set[Callable[[ProjectEvent], None]] = set()
+        self._on_message = on_message
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
         self._db.execute('PRAGMA journal_mode=WAL')
@@ -599,19 +600,31 @@ class StateStore:
         return self._list(ProjectEvent, 'SELECT data FROM events WHERE project_id=? AND seq>? ORDER BY seq', project_id, after_seq)
 
     def read_event_batch(self, project_id: str, after_seq: int) -> tuple[list[ProjectEvent], str, int]:
-        # An idle/completed frame must never overtake its final persisted events.
+        events, _, status, step = self.read_stream_batch(project_id, after_seq, None)
+        return events, status, step
+
+    def read_stream_batch(self, project_id: str, after_seq: int, after_message_seq: int | None):
+        # An idle frame must never overtake the last message or event.
         with self._transaction(read_only=True) as db:
             row = db.execute(f'SELECT p.status, {_STEP_FLAGS} FROM projects p WHERE project_id=?',
                              (project_id,)).fetchone()
             if not row:
                 raise ProjectNotFoundError(f'Unknown project: {project_id}')
-            return self.list_events_after(project_id, after_seq), row['status'], _step(*row)
+            messages = [] if after_message_seq is None else self._list(ConversationMessage,
+                'SELECT data FROM messages WHERE project_id=? AND seq>? ORDER BY seq', project_id, after_message_seq)
+            return self.list_events_after(project_id, after_seq), messages, row['status'], _step(*row)
 
     def save_message(self, message: ConversationMessage) -> ConversationMessage:
         with self._transaction() as db:
             db.execute('''INSERT INTO messages(project_id,seq,data) SELECT ?,COALESCE(MAX(seq),0)+1,?
                 FROM messages WHERE project_id=?''', (message.project_id, message.model_dump_json(), message.project_id))
             self._touch(message.project_id)
+        if self._on_message:
+            try:
+                self._on_message(message.project_id)
+            except Exception:
+                # A broken subscriber cannot invalidate an already committed message.
+                pass
         return message
 
     def list_messages(self, project_id: str) -> list[ConversationMessage]:
