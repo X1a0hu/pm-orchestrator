@@ -1,3 +1,4 @@
+import { criterionLabel, staleReview, verificationLabel } from "../utils/verification";
 import { useState } from "react";
 import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import {
@@ -13,8 +14,12 @@ import { deliveryInfo } from "../utils/delivery";
 import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
 import { CloseIcon } from "./Icons";
+import { ProjectMemory } from "./ProjectMemory";
 
 interface RightDrawerProps {
+  workspace?: string;
+  createdAt?: string;
+  onMemoryChange: () => void;
   open: boolean;
   detail: ProjectDetailResponse | null;
   features?: FeatureSettings;
@@ -24,6 +29,9 @@ interface RightDrawerProps {
 }
 
 export function RightDrawer({
+  workspace,
+  createdAt,
+  onMemoryChange,
   open,
   detail,
   features,
@@ -83,6 +91,9 @@ export function RightDrawer({
               </button>
             </div>
 
+            {detail.mode === "live" && workspace && createdAt && <ProjectMemory
+              workspace={workspace} createdAt={createdAt} detail={detail} onChange={onMemoryChange} />}
+
             {section === "timeline" ? (
               <div className="drawer-card">
                 <span className="drawer-section-label">持久化审计事件流</span>
@@ -122,9 +133,7 @@ export function RightDrawer({
                         detail.view.code_accepted ? "chip chip--ok" : "chip"
                       }
                     >
-                      {detail.view.code_accepted
-                        ? workOrdersEnabled ? "已通过证据核验" : "已完成"
-                        : workOrdersEnabled ? "未验收" : "未完成"}
+                      {verificationLabel(detail)}
                     </span>
                   </div>
                   {delivery && <div className="activity-detail" role="status">
@@ -207,7 +216,7 @@ export function RightDrawer({
 
                 {detail.view.latest_review ? (
                   <div className="drawer-card">
-                    <span className="drawer-section-label">最新终审结论</span>
+                    <span className="drawer-section-label">{staleReview(detail) ? "历史结论 · 需重新验证" : "最新终审结论"}</span>
                     <div className="ask-card-subtitle">
                       <AgentMessage text={detail.view.latest_review.summary}/>
                     </div>
@@ -216,14 +225,14 @@ export function RightDrawer({
                         <span className="mono-xs">{c.criterion_id}</span>
                         <span
                           className={
-                            c.status === "verified"
+                            !staleReview(detail) && c.status === "verified"
                               ? "chip chip--ok"
                               : c.status === "failed"
                               ? "chip chip--bad"
                               : "chip"
                           }
                         >
-                          {statusLabel(c.status)}
+                          {staleReview(detail) ? "已失效" : criterionLabel(c)}
                         </span>
                       </div>
                     ))}

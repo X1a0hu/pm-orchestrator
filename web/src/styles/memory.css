@@ -1,0 +1,48 @@
+.memory-trigger, .memory-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.memory-trigger {
+  background: var(--color-inset);
+  color: var(--color-ink);
+  border: 1px solid var(--color-edge);
+  padding: 12px;
+  font-size: 13px;
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+.memory-trigger:hover { border-color: var(--color-edge-strong); }
+.memory-trigger span, .memory-dialog small {
+  color: var(--color-ink-secondary);
+  font-size: 12px;
+}
+.memory-trigger span { margin-left: auto; }
+.app-dialog.memory-dialog { width: min(660px, calc(100vw - 24px)); }
+.memory-dialog .dialog-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-card);
+}
+.memory-dialog .dialog-body {
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.memory-dialog .field-helper { color: var(--color-ink-secondary); }
+.memory-dialog .field-helper--error { color: var(--color-danger); }
+.memory-actions { flex-wrap: wrap; }
+.memory-actions .input { flex: 1 1 120px; min-width: 0; }
+.memory-text {
+  white-space: pre-wrap;
+  font-size: 14px;
+  line-height: 1.6;
+  max-height: 32dvh;
+  overflow: auto;
+}
+.memory-dialog .drawer-card { flex: none; }
+@media (max-width: 600px) {
+  .memory-dialog :is(.input, .textarea) { font-size: 16px; }
+  .memory-dialog :is(.btn, .segment-btn) { min-height: 40px; }
+  .memory-dialog .dialog-body { padding: 12px; }
+}

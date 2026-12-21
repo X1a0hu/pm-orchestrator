@@ -3,9 +3,30 @@
 from dataclasses import dataclass, field
 
 from pm_orchestrator import models as m
+from pm_orchestrator.memory import redact, redacted_request
+from pm_orchestrator.verification import latest_checks
 
 
 READ_ONLY_TOOLS = frozenset({"list_files", "read_file", "search_files", "diff_file"})
+
+
+def can_reverify(order: m.WorkOrder) -> bool:
+    """Ordinary rechecks can use existing isolated QA checks, never acquire new tools."""
+    if order.write_scope or order.answer_for or not order.allowed_tools:
+        return False
+    tools = set(order.allowed_tools)
+    if tools <= READ_ONLY_TOOLS:
+        return True
+    return (order.role_id == "qa" and order.phase == m.Phase.VERIFICATION
+            and tools <= READ_ONLY_TOOLS | {"run_command"} and order.allowed_commands != []
+            and set(order.allowed_environments or ()) == {"isolated"})
+
+
+def matches_closed_grant(order: m.WorkOrder, grant: m.TaskGrant | None, reason: str) -> bool:
+    """A saved attempt identifies existing authority. It cannot widen the next attempt's scope."""
+    return bool(grant and grant.revoked_at and grant.reason == reason and order.attempt_id
+                and all(getattr(order, key) == getattr(grant, key)
+                        for key in m.TaskGrant.model_fields.keys() & m.WorkOrder.model_fields.keys()))
 
 
 @dataclass
@@ -52,8 +73,16 @@ def _blocked_attempt(order, events):
         return []
     attempt = [e for e in relevant if e.seq > start.seq]
     blocks = [e for e in attempt if e.event_type == "work.blocked" and e.payload.get("order_id") == order.order_id]
-    if not blocks or blocks[-1].payload.get("reason") != order.blocked_reason:
+    if (not blocks or not isinstance(order.blocked_reason, str) or not isinstance(blocks[-1].payload.get("reason"), str)
+            or redact(blocks[-1].payload["reason"]) != redact(order.blocked_reason)):
         return []
+    if order.role_id == "qa" and "run_command" in order.allowed_tools:
+        finished = next((e for e in reversed(attempt) if e.event_type == "work.finished"
+                         and e.payload.get("order_id") == order.order_id), None)
+        if (not finished or finished.seq <= blocks[-1].seq or finished.payload.get("status") != "blocked"
+                or not order.attempt_id or any(e.payload.get("attempt_id") != order.attempt_id
+                    or e.payload.get("snapshot") != order.base_snapshot for e in (start, finished))):
+            return []
     if any(e.event_type == "approval.requested" or
            (e.event_type == "diff.audited" and e.payload.get("finding", {}).get("out_of_scope_files"))
            for e in attempt):
@@ -83,7 +112,7 @@ def _legacy_block(order, events, delivery):
     return True
 
 
-def _routed_wait(order, events, delivery, by_id):
+def _routed_wait(order, events, delivery, by_id) -> dict[str, list[m.HelpRequest]]:
     """Match each blocking request to its recorded provider and signed delivery."""
     if (order.status != m.WorkOrderStatus.BLOCKED or not delivery
             or delivery.order_id != order.order_id
@@ -93,14 +122,46 @@ def _routed_wait(order, events, delivery, by_id):
     attempt = _blocked_attempt(order, events)
     chain = [e for e in attempt if e.payload.get("order_id") == order.order_id
              and (e.event_type == "work.blocked" or e.payload.get("blocking") is True)]
-    requests = [h for h in delivery.help_requests if h.blocks_current_order]
+    # Duplicate delivery of one idempotent request creates one route. Distinct
+    # IDs to the same provider each need their own receipt and resolution.
+    requests_by_id = {}
+    for h in delivery.help_requests:
+        if h.blocks_current_order:
+            request = redacted_request(h)
+            if requests_by_id.setdefault(h.request_id, request) != request:
+                return {}
+    requests = list(requests_by_id.values())
+    if (order.role_id == "docs" and len(requests) == 1
+            and [e.event_type for e in chain] == ["help.unresolved", "work.blocked"]):
+        # A limited documentation edit carries the exact earlier dependency.
+        # Validate the original route instead of asking the provider twice.
+        prior = [e for e in events if e.project_id == order.project_id and e.actor == order.instance_id
+                 and e.payload.get("order_id") == order.order_id and e.seq < chain[0].seq]
+        repair = next((e for e in reversed(prior) if e.event_type == "work.rework"), None)
+        if not repair:
+            return {}
+        try:
+            held = m.HelpRequest.model_validate(repair.payload.get("held_dependency"))
+        except ValueError:
+            return {}
+        if redacted_request(held) != requests[0]:
+            return {}
+        route = [e for e in prior if e.seq < repair.seq and e.event_type in {"help.requested", "help.routed"}
+                 and e.payload.get("request_id") == requests[0].request_id and e.payload.get("blocking") is True]
+        if (len(route) != 2 or any(chain[0].payload.get(k) != route[1].payload.get(k)
+                                   for k in ("request_id", "target_order_id", "target_instance_id"))):
+            return {}
+        chain = [*route, *chain]
     # _support records the first blockage once, then routes the remaining requests.
     pair = ["help.requested", "help.routed"]
     if not requests or [e.event_type for e in chain] != (
             pair + ["help.unresolved", "work.blocked"] + pair * (len(requests) - 1)):
         return {}
-    if (chain[2].payload.get("reason") != order.blocked_reason
-            or order.blocked_reason != f"支援完成后依赖仍未解决：{requests[0].discovered_dependency}"):
+    unresolved = chain[2].payload
+    if (not isinstance(unresolved.get("reason"), str) or redact(unresolved["reason"]) != redact(order.blocked_reason)
+            or any(k in unresolved and unresolved[k] != chain[1].payload.get(k)
+                   for k in ("request_id", "target_order_id", "target_instance_id"))
+            or redact(order.blocked_reason) != f"支援完成后依赖仍未解决：{requests[0].discovered_dependency}"):
         return {}
     routed = {}
     pairs = chain[:2] + chain[4:]
@@ -109,13 +170,15 @@ def _routed_wait(order, events, delivery, by_id):
         provider = by_id.get(route.get("target_order_id"))
         if (not provider or provider.order_id not in order.dependencies or provider.role_id == "docs"
                 or provider.phase != m.Phase.EXECUTION or route.get("verification") is not False
+                or route.get("request_id") != h.request_id
                 or (provider.project_id, provider.spec_version, provider.instance_id, provider.role_id) !=
                    (order.project_id, order.spec_version, route.get("target_instance_id"), request.get("role"))
-                or (h.request_id, h.work_order_id, h.from_instance_id, h.discovered_dependency) !=
-                   (request.get("request_id"), order.order_id, order.instance_id, request.get("dependency"))
+                or (h.request_id, h.work_order_id, h.from_instance_id) !=
+                   (request.get("request_id"), order.order_id, order.instance_id)
+                or not isinstance(request.get("dependency"), str) or redact(request["dependency"]) != h.discovered_dependency
                 or (h.suggested_role_id or "").strip() not in {"", provider.instance_id, provider.role_id}):
             return {}
-        routed[provider.order_id] = h
+        routed.setdefault(provider.order_id, []).append(h)
     return routed
 
 
@@ -126,16 +189,39 @@ def _documentation_wait(order, events, delivery, by_id):
 
 def _qa_failures(order, delivery, report, evidence):
     """Static findings can support ordinary repairs, never an extra attempt after a block."""
-    if (order.role_id != "qa" or order.phase != m.Phase.VERIFICATION or order.write_scope
-            or not order.allowed_tools or not READ_ONLY_TOOLS.issuperset(order.allowed_tools)
-            or not delivery or delivery.result_snapshot != report.snapshot_hash
+    if (order.role_id != "qa" or order.phase != m.Phase.VERIFICATION or not can_reverify(order)
+            or not delivery or delivery.changed_files or delivery.result_snapshot != report.snapshot_hash
             or (order.project_id, order.spec_version) != (report.project_id, report.spec_version)):
         return set()
-    return {e.evidence_id for e in evidence if not e.stale and not e.passed
+    return {e.evidence_id for e in evidence if not e.stale and not e.passed and not e.inconclusive
             and ((e.check_kind == "command_verification" and e.commands)
                  or (report.verdict == m.AuditVerdict.CHANGES_REQUESTED and e.check_kind == "static_inspection"))
             and (e.project_id, e.spec_version, e.snapshot_hash, e.produced_by, e.role_id) ==
-                (report.project_id, report.spec_version, report.snapshot_hash, order.instance_id, "qa")}
+                (report.project_id, report.spec_version, report.snapshot_hash, order.instance_id, "qa")
+            and ("run_command" not in order.allowed_tools or isolated_finding(order, delivery, report, e))}
+
+
+def isolated_finding(order, delivery, report, evidence):
+    """Bind a command-capable verifier's finding to the latest reviewed submission and its receipts."""
+    if (not order.attempt_id or order.base_snapshot != report.snapshot_hash
+            or report.reviewed_attempts.get(order.order_id) != order.attempt_id
+            or (evidence.order_id, evidence.attempt_id, delivery.attempt_id) !=
+               (order.order_id, order.attempt_id, order.attempt_id)
+            or evidence.artifact_version != report.snapshot_hash or evidence.model_identity != delivery.model_identity
+            or not set(evidence.criteria_ids) <= set(order.criteria_ids) or evidence.commands != delivery.self_check_commands
+            or not any((s.status == "verified") == evidence.passed and s.criterion_id in evidence.criteria_ids
+                       and evidence.evidence_id in s.evidence_ids
+                       for s in report.criteria_statuses)):
+        return False
+    if evidence.check_kind == "static_inspection":
+        return not evidence.commands
+    if any(c.environment != "isolated" or c.attempt_id != order.attempt_id or c.snapshot_hash != report.snapshot_hash
+           or not c.criteria_ids or not set(c.criteria_ids) <= set(order.criteria_ids)
+           or (order.allowed_commands is not None and c.command not in order.allowed_commands) for c in evidence.commands):
+        return False
+    # A failed or interrupted command can be superseded by a repeat of the same check.
+    checks = [c for cid in evidence.criteria_ids for c in latest_checks(evidence.commands, cid)]
+    return bool(checks) and all(c.sandboxed for c in checks)
 
 
 def _completed_qa_dependencies(orders, report, latest, evidence):
@@ -179,7 +265,10 @@ def qa_rework(orders, report, events, deliveries, evidence, selected):
         if not providers:
             return None
         if o.role_id == "docs" and o.phase == m.Phase.EXECUTION and len(providers) == 1:
-            held[o.order_id] = next(iter(providers.values()))
+            requests = next(iter(providers.values()))
+            if len(requests) != 1:
+                return None  # A limited documentation repair carries exactly one original dependency.
+            held[o.order_id] = requests[0]
             continue
         failed = _qa_failures(o, delivery, report, evidence)
         if not failed:
@@ -213,7 +302,7 @@ def qa_rework(orders, report, events, deliveries, evidence, selected):
 
 
 def independent_checks(orders, done, events, deliveries):
-    """Only a read-only inspection may proceed without the final documentation."""
+    """Allow non-writing inspections of the candidate while documentation is still blocked."""
     by_id = {o.order_id: o for o in orders}
     latest = {d.order_id: d for d in deliveries}
     waiting = {o.order_id for o in orders if done.issuperset(o.dependencies)
@@ -222,8 +311,7 @@ def independent_checks(orders, done, events, deliveries):
         return []
     markers = {(e.payload.get("order_id"), e.actor): e.event_type for e in events
                if e.event_type in {"work.recheck", "work.rework", "work.started"}}
-    return [o for o in orders if o.status == m.WorkOrderStatus.PENDING and not o.write_scope
-            and o.allowed_tools and READ_ONLY_TOOLS.issuperset(o.allowed_tools)
+    return [o for o in orders if o.status == m.WorkOrderStatus.PENDING and can_reverify(o)
             and (o.phase == m.Phase.VERIFICATION and o.role_id == "qa"
                  or o.phase == m.Phase.EXECUTION and markers.get((o.order_id, o.instance_id)) == "work.recheck")
             and set() < set(o.dependencies) - done <= waiting]
@@ -322,8 +410,11 @@ def restore_rechecked_order(order, events, brief, role, policy):
     scope = [path for path in prior.get("write_scope", assigned) if path in assigned]
     if not scope:
         return
-    original = order.model_copy(update={"write_scope": scope, "allowed_tools": prior.get("allowed_tools", [])})
-    tools = policy.resolve_effective_tools(role, order.phase, work_order=original)
+    # Reconstruct the cap, never the expired lease. Missing legacy tool lists only
+    # establish the tools supported by both the original assignment and the current role.
+    tools = policy.resolve_effective_tools(role, order.phase)
+    if member.allowed_tools is not None:
+        tools = [tool for tool in tools if tool in member.allowed_tools]
     file_tools = READ_ONLY_TOOLS | {"edit_file", "write_file", "move_file", "delete_file"}
     if "allowed_tools" in prior:
         file_tools = file_tools.intersection(prior["allowed_tools"])

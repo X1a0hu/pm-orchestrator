@@ -43,6 +43,11 @@ def team(monkeypatch):
 
         def run_member_execution(self, **kwargs):
             order = kwargs["work_order"]
+            if order.answer_for:
+                assert order.instance_id == "backend" and not order.write_scope
+                assert "run_command" not in order.allowed_tools
+                self.calls.append(("answer", order.rework_count))
+                return super().run_member_execution(**kwargs)
             self.calls.append((order.instance_id, order.rework_count))
             if order.role_id == "docs":
                 request = m.HelpRequest(
@@ -97,6 +102,7 @@ def assert_repaired(detail, calls, *, backend_repairs=0):
     assert not orders["qa"].write_scope
     assert [n for name, n in calls if name == "frontend"] == [0, 1]
     assert [n for name, n in calls if name == "backend"] == list(range(backend_repairs + 1))
+    assert calls.count(("answer", 0)) == 1
     assert calls[calls.index(("frontend", 1)) + 1:].count(("qa", 0)) == 1
     assert any(e.produced_by == "qa" and e.passed and not e.stale
                and e.snapshot_hash == detail.view.current_snapshot for e in detail.evidence)

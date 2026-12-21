@@ -22,7 +22,8 @@ const list = (value: unknown) => Array.isArray(value) ? value.map(text).filter(B
 const lines = (...parts: (string | undefined)[]) => parts.filter(Boolean).join("\n");
 const consultant = (id: string) => id.startsWith("consult:") ? id : "consult:" + id;
 const proposalKey = (id: string, iteration: unknown, round: unknown) => JSON.stringify([id, iteration ?? 1, round ?? 1]);
-const deliveryKey = (id: string, snapshot: unknown) => JSON.stringify([id, snapshot]);
+const deliveryKey = (id: string, snapshot: unknown, attempt: unknown) => JSON.stringify([id, snapshot, text(attempt)]);
+const questionKey = (id: string, request: unknown) => JSON.stringify([id, text(request)]);
 
 // Actor is the subject of the event. For a dispatch or review request it is the recipient.
 export function collaboration(detail: ProjectDetailResponse) {
@@ -30,18 +31,20 @@ export function collaboration(detail: ProjectDetailResponse) {
   for (const member of detail.brief?.selected_members ?? []) roles.set(member.instance_id, member.role_id);
   for (const order of detail.view.work_orders) roles.set(order.instance_id, order.role_id);
   for (const proposal of detail.proposals) roles.set(proposal.instance_id, proposal.role_id);
-  const orders = new Map(detail.view.work_orders.map(order => [order.order_id, order]));
+  const orders = new Map([...detail.view.work_orders, ...(detail.answer_orders ?? [])].map(order => [order.order_id, order]));
   const proposals = new Map(detail.proposals.map(p => [proposalKey(p.instance_id, p.iteration, p.round_number), p]));
-  const deliveries = new Map(detail.deliverables.map(d => [deliveryKey(d.order_id, d.result_snapshot), d]));
-  // A read-only retry can replace a delivery without changing the snapshot.
-  // Only the last completion can be linked to the retained summary.
+  const deliveries = new Map(detail.deliverables.map(d => [deliveryKey(d.order_id, d.result_snapshot, d.attempt_id), d]));
+  // Legacy sessions retained only the last submission on each snapshot.
   const lastFinish = new Map<string, number>();
   let lastReview = -1;
   for (const e of detail.events) {
-    if (e.event_type === "work.finished") lastFinish.set(deliveryKey(text(e.payload.order_id), e.payload.snapshot), e.seq);
+    if (e.event_type === "work.finished") {
+      lastFinish.set(deliveryKey(text(e.payload.order_id), e.payload.snapshot, e.payload.attempt_id), e.seq);
+    }
     if (e.event_type === "project.reviewed") lastReview = e.seq;
   }
-  const requests = new Map<string, {id: string; reason: string}>();
+  const requests = new Map<string, string>();
+  const lastRequest = new Map<string, string>();
   const approvals = new Map(detail.approval_requests.map(a => [a.approval_id, a.requested_by]));
   const reviewing = new Map<string, string[]>();
   const busy = new Map<string, string>();
@@ -50,7 +53,8 @@ export function collaboration(detail: ProjectDetailResponse) {
   function add(event: ProjectEvent, from: string, to: string | undefined, group: Group,
     action: string, body: string, issue = false) {
     const p = event.payload;
-    const reference = [text(p.order_id), text(p.target_order_id), text(p.approval_id),
+    const reference = [text(p.order_id), text(p.target_order_id), text(p.answer_order_id), text(p.request_id),
+      text(p.attempt_id), text(p.source_attempt_id), text(p.approval_id),
       p.version ? `规格 v${p.version}` : "", p.iteration ? `第 ${p.iteration} 次迭代` : ""].filter(Boolean).join(" · ");
     records.push({key: String(event.seq), time: event.created_at, from, to, group, action, body, issue, reference});
   }
@@ -114,11 +118,11 @@ export function collaboration(detail: ProjectDetailResponse) {
         add(e, actor, undefined, "决策", "沿用签核", `沿用 v${p.from_version} 的签核 · ${list(p.clauses).join("、")}`);
         break;
       case "work.created":
-        add(e, "pm", actor, "派工", "派发工单", text(p.goal) || goal);
+        add(e, "pm", actor, "派工", orders.get(orderId)?.answer_for ? "只读答疑" : "派发工单", text(p.goal) || goal);
         break;
       case "work.finished": {
-        requests.delete(orderId);
-        const key = deliveryKey(orderId, p.snapshot);
+        lastRequest.delete(orderId);
+        const key = deliveryKey(orderId, p.snapshot, p.attempt_id);
         const delivery = lastFinish.get(key) === e.seq ? deliveries.get(key) : undefined;
         add(e, actor, "pm", "交付", "提交结果", lines(delivery?.summary || statusLabel(text(p.status)),
           delivery?.unresolved_issues.join("\n")), p.status === "blocked");
@@ -150,22 +154,43 @@ export function collaboration(detail: ProjectDetailResponse) {
         }
         break;
       case "help.requested":
-        requests.set(orderId, {id: text(p.request_id), reason: text(p.dependency)});
+        requests.set(questionKey(orderId, p.request_id), text(p.dependency));
+        lastRequest.set(orderId, text(p.request_id));
         add(e, actor, "pm", "求助", p.blocking ? "请求解除阻塞" : "请求支援", text(p.dependency), !!p.blocking);
         break;
       case "help.routed": {
         const target = text(p.target_instance_id);
         // Older routes had only the source order. The coordinator resolves one
         // request per source at a time, including when several orders run in parallel.
-        const request = requests.get(orderId);
-        const related = !p.review && (p.request_id === undefined || request?.id === p.request_id);
-        requests.delete(orderId);
+        const key = questionKey(orderId, p.request_id ?? lastRequest.get(orderId));
+        const reason = p.review ? undefined : requests.get(key);
+        if (!p.review) requests.delete(key);
+        lastRequest.delete(orderId);
         if (target) add(e, actor, target, "求助", p.verification ? "转交验证" : "转交支援",
-          lines(p.review ? "PM 在评审中安排支援。" : "经 PM 协调转交。", related ? request?.reason : undefined));
+          lines(p.review ? "PM 在评审中安排支援。" : "经 PM 协调转交。", reason));
         break;
       }
+      case "help.reopened":
+        add(e, "pm", text(p.target_instance_id), "求助", "重新安排求助",
+          lines(text(p.source_instance_id) + " 的求助已纳入本轮返工。", text(p.reason)));
+        break;
+      case "help.received":
+        add(e, actor, text(p.source_instance_id), "求助", "已收到", "问题已送达本轮工单，等待成员答复。");
+        break;
+      case "help.replied": {
+        const evidence = list(p.evidence_ids);
+        add(e, actor, text(p.source_instance_id), "求助", "已回复",
+          lines(text(p.answer), evidence.length ? "证据编号 · " + evidence.join("、") : ""));
+        break;
+      }
+      case "help.resolved":
+        add(e, actor, text(p.target_instance_id), "求助", "已解决",
+          p.resolution === "qa_recheck" ? "原 QA 已提交本轮补验证据，依赖问题已解决。" :
+            p.consumed_by_attempt_id ? "求助方已收到答复并提交后续结果。" : "验证成员已提交对应的通过证据。");
+        break;
       case "help.unresolved":
-        requests.delete(orderId);
+        requests.delete(questionKey(orderId, p.request_id ?? lastRequest.get(orderId)));
+        lastRequest.delete(orderId);
         add(e, "pm", actor, "求助", "支援未解决", text(p.reason), true);
         break;
       case "approval.requested":
@@ -217,22 +242,33 @@ export function collaboration(detail: ProjectDetailResponse) {
   }
   const name = (id: string) => labels.get(id) ?? id;
   const active = currentOrders(detail);
+  const activeIds = new Set(active.map(o => o.order_id));
+  const help = (detail.help_exchanges ?? []).filter(x => activeIds.has(x.request.work_order_id));
+  const pendingHelp = new Set(help.filter(x => x.request.blocks_current_order && !x.verification &&
+    x.status !== "resolved" && x.status !== "replied").map(x => questionKey(x.request.work_order_id, x.target_order_id)));
   const done = new Set(active.filter(o => ["accepted", "awaiting_review"].includes(o.status)).map(o => o.order_id));
   const blocked = active.filter(o => o.status === "blocked");
   const dependencies = active.filter(o => o.dependencies.length).map(order => ({
     order,
-    upstream: order.dependencies.map(id => ({id: orders.get(id)?.instance_id ?? id, submitted: done.has(id)})),
+    upstream: order.dependencies.map(id => ({id: orders.get(id)?.instance_id ?? id, submitted: done.has(id),
+      awaitingReply: pendingHelp.has(questionKey(order.order_id, id))})),
   }));
   const waiting = dependencies.filter(({order, upstream}) =>
-    ["pending", "rework"].includes(order.status) && upstream.some(u => !u.submitted));
+    ["pending", "rework"].includes(order.status) && upstream.some(u => !u.submitted || u.awaitingReply));
   const state = new Map<string, string>();
   for (const [id, action] of busy) {
     if (id.startsWith("consult:") ? detail.discussing : detail.executing) state.set(id, action);
   }
   for (const order of active) state.set(order.instance_id, statusLabel(order.status));
   for (const {order} of waiting) state.set(order.instance_id, "等待依赖");
+  if (detail.executing) for (const order of detail.answer_orders ?? []) {
+    if (order.status === "in_progress" && order.answer_for && activeIds.has(order.answer_for)) {
+      state.set(order.instance_id, "只读答疑中");
+    }
+  }
   const interactions = records.filter(r => r.to && r.group !== "审批");
-  return {records, interactions, roles, name, state, active, done, blocked, dependencies, waiting};
+  return {records, interactions, roles, name, state, active, done, blocked, dependencies, waiting, help,
+    currentSnapshot: detail.latest_changeset?.result_snapshot ?? detail.view.current_snapshot};
 }
 
 export type BoardData = ReturnType<typeof collaboration>;

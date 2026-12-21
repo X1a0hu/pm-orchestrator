@@ -34,6 +34,7 @@ def ask(pm, spec, source, target=None, *, capability="custom", blocking=True):
 
 @pytest.mark.parametrize("target,capability", [
     ("qa-integration", "verification"),
+    ("qa-integration", "independent_verification"),
     ("qa", "independent_verification"),
     (None, "请由 qa-integration 独立复测并归档证据"),
     (None, "integration_testing"),
@@ -55,6 +56,37 @@ def test_downstream_qa_receives_request_without_backward_dependency(team, target
     assert routed.payload["target_order_id"] == verifier.order_id
     assert routed.payload["request_id"] == "ask" and not routed.payload["review"]
     assert routed.payload["verification"]
+
+
+@pytest.mark.parametrize("target", ["qa-missing", "dev-service"])
+@pytest.mark.parametrize("blocking", [True, False])
+def test_named_verification_never_falls_back_to_another_recipient(team, target, blocking):
+    pm, spec = team
+    source, _, qa = pm._active_orders("p")
+    source.status = m.WorkOrderStatus.AWAITING_REVIEW
+    pm.store.save_work_order(source)
+    ask(pm, spec, source, target, capability="independent_verification", blocking=blocking)
+    item, = pm.store.list_help_exchanges("p")
+    assert item.status == "blocked" and not item.target_order_id
+    assert item.request.suggested_role_id == target and "指定" in item.reason
+    assert not pm.store.get_work_order(qa.order_id).rework_feedback
+    assert not any(e.event_type == "help.routed" for e in pm.store.list_events("p"))
+    assert source.status == (m.WorkOrderStatus.BLOCKED if blocking else m.WorkOrderStatus.AWAITING_REVIEW)
+
+
+@pytest.mark.parametrize("capability", ["integration_testing", "regression_testing", "qa", "独立验证",
+                                         "qa-integration", "请由 qa-integration 独立复测并归档证据"])
+def test_capability_cannot_override_an_explicit_missing_recipient(team, capability):
+    pm, spec = team
+    source, _, qa = pm._active_orders("p")
+    source.status = m.WorkOrderStatus.AWAITING_REVIEW
+    pm.store.save_work_order(source)
+    ask(pm, spec, source, "qa-specific", capability=capability)
+    item, = pm.store.list_help_exchanges("p")
+    assert source.status == m.WorkOrderStatus.BLOCKED
+    assert item.status == "blocked" and not item.target_order_id and item.request.suggested_role_id == "qa-specific"
+    assert not pm.store.get_work_order(qa.order_id).rework_feedback
+    assert not any(e.event_type == "help.routed" for e in pm.store.list_events("p"))
 
 
 def test_same_role_different_instance_reuses_actual_order_and_prevents_cycle(team):

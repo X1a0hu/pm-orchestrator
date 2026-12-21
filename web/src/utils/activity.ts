@@ -103,7 +103,7 @@ export function activityLog(detail: ProjectDetailResponse, member?: string) {
       case "diff.audited": add("已核对改动" + (Array.isArray(p.changed_files) ? " · " + p.changed_files.length + " 个文件" : "")); break;
       case "approval.requested": add("等待操作审批"); break;
       case "approval.decided": add(p.approved ? "审批已通过" : "操作未获批准"); break;
-      case "project.reviewed": add(p.code_accepted ? "代码已通过验收" : "已完成评审"); break;
+      case "project.reviewed": add(p.code_accepted ? p.lightweight ? "开发自测通过" : "代码已通过验收" : "已完成评审"); break;
       case "project.completed": add(detail.auto_delivery_enabled ? "研发阶段已完成" : "本轮工作已完成"); break;
       case "project.stopped": add("任务已停止"); break;
       case "project.error": add("本轮未完成"); break;

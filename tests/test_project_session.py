@@ -63,7 +63,8 @@ def test_cli_approval_keeps_web_workspace_scope_and_database(tmp_path, team, mon
     assert not (target / '.pm-agent/state.db').exists()
     with StateStore(tmp_path / '.pm-agent/state.db') as store:
         decision, = store.list_approval_decisions('web')
-        assert not decision.approved and decision.approver == 'owner'
+        from pm_orchestrator.approvals import cli_actor
+        assert not decision.approved and decision.approver == cli_actor()
 
 
 def test_cli_rejects_inactive_sessions_and_web_iteration_before_changing_backend(tmp_path, capsys):

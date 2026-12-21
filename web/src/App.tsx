@@ -431,7 +431,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
             {(detail || resolvedView === "chat") && <ChatStage
               hidden={resolvedView === "board"}
               onOpenBoard={() => openView("board")}
-              key={`${selectedProjectId ?? "empty"}:${activeBotId}`}
+              key={JSON.stringify([detail?.workspace_path, detail?.created_at, selectedProjectId, activeBotId])}
               config={config}
               engines={engines}
               detail={detail}
@@ -500,6 +500,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
 
       {resolvedView === "chat" && detail ? (
         <RightDrawer
+          key={JSON.stringify([config?.workspace, detail.created_at, selectedProjectId])}
+          workspace={config?.workspace}
+          createdAt={detail.created_at}
+          onMemoryChange={() => { void sync.current?.refresh(); refreshList(); }}
           open={drawerOpen}
           detail={detail}
           features={config?.features}

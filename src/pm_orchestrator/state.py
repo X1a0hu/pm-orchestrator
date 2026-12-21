@@ -10,13 +10,17 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
 from typing import Any, Self
+from uuid import uuid4
 
 from pm_orchestrator.interfaces import OrchestratorError, ProjectNotFoundError
+from pm_orchestrator.memory import excerpt, redact
 from pm_orchestrator.models import (
+    MemoryEntry, MemorySource, QueuedTurn,
+    HelpExchange,
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConversationMessage, Deliverable, ExternalOperationRecord,
     ExternalOpStatus, ProjectDetailResponse, ProjectEvent, ProjectSnapshotView, ProjectSummary, Proposal,
     RequirementBrief, ReviewReport, SpecReview, SpecStatus, StrictModel, UnifiedSpec, VerificationEvidence,
-    AgentMemory, BaselineRun, ProjectHarnessConfig, SessionAction, Workflow, WorkOrder, utc_now_iso,
+    AgentMemory, BaselineRun, ProjectHarnessConfig, TaskGrant, SessionAction, Workflow, WorkOrder, utc_now_iso,
 )
 
 
@@ -54,10 +58,15 @@ CREATE TABLE IF NOT EXISTS work_orders (
     order_id TEXT AS (json_extract(data, '$.order_id')) UNIQUE
 );
 CREATE INDEX IF NOT EXISTS work_orders_by_project ON work_orders(project_id);
-CREATE TABLE IF NOT EXISTS deliverables (
+CREATE TABLE IF NOT EXISTS task_grants (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
-    order_id TEXT AS (json_extract(data, '$.order_id')), result_snapshot TEXT AS (json_extract(data, '$.result_snapshot')),
-    spec_version INTEGER AS (json_extract(data, '$.spec_version')), UNIQUE(project_id, order_id, spec_version, result_snapshot)
+    attempt_id TEXT AS (json_extract(data, '$.attempt_id')) UNIQUE
+);
+CREATE TABLE IF NOT EXISTS help_exchanges (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    source_order_id TEXT AS (json_extract(data, '$.request.work_order_id')),
+    request_id TEXT AS (json_extract(data, '$.request.request_id')),
+    UNIQUE(project_id, source_order_id, request_id)
 );
 CREATE TABLE IF NOT EXISTS evidence (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
@@ -94,6 +103,10 @@ CREATE TABLE IF NOT EXISTS harness_defaults (
 CREATE TABLE IF NOT EXISTS messages (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
 );
+CREATE TABLE IF NOT EXISTS queued_turns (
+    project_id TEXT NOT NULL REFERENCES projects, queued_id TEXT NOT NULL, data TEXT,
+    PRIMARY KEY(project_id, queued_id)
+);
 CREATE TABLE IF NOT EXISTS workflows (
     project_id TEXT PRIMARY KEY REFERENCES projects, data TEXT NOT NULL
 );
@@ -101,7 +114,38 @@ CREATE TABLE IF NOT EXISTS agent_memory (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
     actor TEXT AS (json_extract(data, '$.actor')), UNIQUE(project_id, actor)
 );
+CREATE TABLE IF NOT EXISTS memory_entries (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    item_id TEXT AS (json_extract(data, '$.item_id')),
+    version INTEGER AS (json_extract(data, '$.version')), UNIQUE(project_id, item_id, version)
+);
+CREATE TABLE IF NOT EXISTS memory_sources (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    source_id TEXT AS (json_extract(data, '$.source_id')), UNIQUE(project_id, source_id)
+);
+CREATE TABLE IF NOT EXISTS memory_versions (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    actor TEXT AS (json_extract(data, '$.actor'))
+);
+CREATE INDEX IF NOT EXISTS memory_by_actor ON memory_versions(project_id, actor);
 """
+
+_LATEST_VERSION = ''' AND NOT EXISTS (
+    SELECT 1 FROM memory_entries n WHERE n.project_id=m.project_id AND n.item_id=m.item_id AND n.version>m.version)'''
+_LATEST_NOTES = 'SELECT data FROM memory_entries m WHERE project_id=?' + _LATEST_VERSION
+
+_ATTACHED_TURN = '''(COALESCE(json_array_length(data,'$.metadata.attachments'),0)>0
+                      OR COALESCE(json_extract(data,'$.metadata.from_attachments'),0))'''
+_PUBLIC_MESSAGES = f'''json_extract(data,'$.role') IN ('pm','user') AND json_extract(data,'$.kind') IN
+    ('request','answer','question','chat','plan','iteration')
+    AND NOT {_ATTACHED_TURN}'''
+
+
+def _public_note(item: MemoryEntry) -> MemoryEntry:
+    """Hide old credentials without rewriting the immutable revision log."""
+    item.text, item.owner, item.evidence = redact(item.text), redact(item.owner), redact(item.evidence)
+    item.applies_to = [redact(value) for value in item.applies_to]
+    return item
 
 
 # List and SSE readers only need two flags for blocked projects. Keep the
@@ -140,6 +184,18 @@ def awaiting_input(view: ProjectSnapshotView, brief: RequirementBrief | None, sp
     return None
 
 
+_DELIVERABLES = """
+CREATE TABLE IF NOT EXISTS deliverables (
+    project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
+    order_id TEXT AS (json_extract(data, '$.order_id')), result_snapshot TEXT AS (json_extract(data, '$.result_snapshot')),
+    spec_version INTEGER AS (json_extract(data, '$.spec_version')),
+    attempt_key TEXT AS (COALESCE('attempt:' || NULLIF(json_extract(data, '$.attempt_id'), ''),
+                                  'legacy:' || json_extract(data, '$.result_snapshot'))),
+    UNIQUE(project_id, order_id, spec_version, attempt_key)
+)
+"""
+
+
 _PROPOSALS = """
 CREATE TABLE IF NOT EXISTS proposals (
     project_id TEXT NOT NULL REFERENCES projects, data TEXT NOT NULL,
@@ -151,6 +207,10 @@ CREATE TABLE IF NOT EXISTS proposals (
 """
 
 
+class QueueChangedError(OrchestratorError):
+    """A queued turn was paused, cancelled or delivered before it could start."""
+
+
 class StateStore:
     def __init__(self, db_path: Path | str, *, on_message: Callable[[str], None] | None = None) -> None:
         path = Path(db_path)
@@ -160,6 +220,9 @@ class StateStore:
         self._on_message = on_message
         self._db = sqlite3.connect(path, isolation_level=None, check_same_thread=False, timeout=30)
         self._db.row_factory = sqlite3.Row
+        # Filtering must use the same visible text as retrieval. Redacting only
+        # the returned rows still lets a caller identify hidden values by hits.
+        self._db.create_function('memory_redact', 1, redact, deterministic=True)
         self._db.execute('PRAGMA journal_mode=WAL')
         self._db.execute('PRAGMA foreign_keys=ON')
         self._db.executescript(_SCHEMA)
@@ -175,6 +238,16 @@ class StateStore:
                 db.execute("""ALTER TABLE project_meta ADD COLUMN session_state TEXT NOT NULL DEFAULT 'active'
                               CHECK(session_state IN ('active','archived','trashed'))""")
             # table_info omits generated columns.
+            # A read-only retry can submit new information without changing any files.
+            columns = {row['name'] for row in db.execute('PRAGMA table_xinfo(deliverables)')}
+            legacy = bool(columns) and 'attempt_key' not in columns
+            if legacy:
+                db.execute('ALTER TABLE deliverables RENAME TO legacy_deliverables')
+            db.execute(_DELIVERABLES)
+            if legacy:
+                db.execute('''INSERT INTO deliverables(project_id,data)
+                              SELECT project_id,data FROM legacy_deliverables ORDER BY rowid''')
+                db.execute('DROP TABLE legacy_deliverables')
             columns = {row['name'] for row in db.execute('PRAGMA table_xinfo(proposals)')}
             legacy = bool(columns) and 'iteration' not in columns
             if legacy:
@@ -185,6 +258,16 @@ class StateStore:
                               SELECT project_id,data FROM legacy_proposals ORDER BY rowid''')
                 db.execute('DROP TABLE legacy_proposals')
             db.execute('INSERT OR IGNORE INTO brief_revisions SELECT project_id,1,data FROM briefs')
+            db.execute(f'''CREATE INDEX IF NOT EXISTS attached_turns ON messages(
+                           project_id, json_extract(data,'$.message_id')) WHERE {_ATTACHED_TURN}''')
+            for pid, data in db.execute('''SELECT project_id,data FROM workflows w
+                    WHERE length(trim(json_extract(data,'$.follow_up'))) > 0
+                    AND NOT EXISTS (SELECT 1 FROM memory_entries e WHERE e.project_id=w.project_id
+                                    AND json_extract(e.data,'$.kind')='todo')'''):
+                flow = Workflow.model_validate_json(data)
+                legacy = MemoryEntry(item_id='todo-legacy', kind='todo', status='open', updated_by='legacy',
+                                     source_revision=flow.revision, text=redact(flow.follow_up))
+                db.execute('INSERT INTO memory_entries(project_id,data) VALUES (?,?)', (pid, legacy.model_dump_json()))
         # Older projects have no metadata. Recover their timeline from the durable event log.
         now = utc_now_iso()
         self._db.execute('''INSERT INTO project_meta(project_id,created_at,updated_at)
@@ -307,7 +390,9 @@ class StateStore:
         version = self._rows('SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=?', project_id)[0][0]
         if approvals is None:
             approvals = self.list_approval_requests(project_id)
-        return ProjectSnapshotView(**dict(rows[0]), current_spec_version=version, work_orders=self.list_work_orders(project_id),
+        # Read-only reply tasks belong to the inbox, never to the implementation/review graph.
+        return ProjectSnapshotView(**dict(rows[0]), current_spec_version=version,
+                                   work_orders=[o for o in self.list_work_orders(project_id) if not o.answer_for],
                                    pending_approvals=[r for r in approvals if r.status == ApprovalStatus.PENDING],
                                    latest_review=self.get_latest_review(project_id))
 
@@ -324,9 +409,10 @@ class StateStore:
                 return
             if action == 'purge' and state == 'trashed':
                 # Older databases have non-cascading foreign keys. Remove decisions before requests.
-                for table in ('workflows', 'agent_memory', 'approval_decisions', 'approval_requests', 'external_operations', 'review_reports',
-                              'evidence', 'deliverables', 'work_orders', 'spec_reviews', 'specs', 'proposals',
-                              'baseline_runs', 'brief_revisions', 'briefs', 'messages', 'events', 'project_meta', 'projects'):
+                for table in ('memory_entries', 'memory_sources', 'memory_versions', 'task_grants', 'workflows',
+                              'agent_memory', 'approval_decisions', 'approval_requests', 'external_operations', 'review_reports',
+                              'evidence', 'deliverables', 'help_exchanges', 'work_orders', 'spec_reviews', 'specs', 'proposals',
+                              'baseline_runs', 'brief_revisions', 'briefs', 'queued_turns', 'messages', 'events', 'project_meta', 'projects'):
                     db.execute(f'DELETE FROM {table} WHERE project_id=?', (project_id,))
                 return
             target = {
@@ -342,16 +428,146 @@ class StateStore:
                        (target, utc_now_iso(), project_id))
 
     def workflow(self, pid: str) -> Workflow:
-        return self._one(Workflow, 'SELECT data FROM workflows WHERE project_id=?', pid) or Workflow()
+        flow = self._one(Workflow, 'SELECT data FROM workflows WHERE project_id=?', pid) or Workflow()
+        flow._loaded_follow_up = flow.follow_up
+        return flow
+
+    def _write_workflow(self, pid: str, workflow: Workflow, *, todos_changed=False) -> None:
+        if todos_changed:
+            active = [i.text for i in self.memory_entries(pid, kind='todo') if i.status in {'open', 'in_progress'}]
+            memo = excerpt('\n'.join(active), 5000)
+        else:
+            # A discussion or plan confirmation may hold an old display string.
+            # Only explicit legacy writes can add work, never remove or reopen it.
+            memo = self.workflow(pid).follow_up
+            proposed = redact(workflow.follow_up.strip())
+            if (proposed and workflow.follow_up != workflow._loaded_follow_up and proposed != memo
+                    and not self._rows("""SELECT 1 FROM memory_entries WHERE project_id=? AND
+                        json_extract(data,'$.kind')='todo' AND json_extract(data,'$.text')=? LIMIT 1""", pid, proposed)):
+                item = MemoryEntry(item_id='todo-' + uuid4().hex[:12], kind='todo', status='open', updated_by='legacy',
+                                   source_revision=workflow.revision, text=proposed)
+                self._db.execute('INSERT INTO memory_entries(project_id,data) VALUES (?,?)', (pid, item.model_dump_json()))
+                memo = excerpt(proposed, 5000)
+        workflow.follow_up = workflow._loaded_follow_up = memo
+        self._upsert('workflows', pid, workflow)
 
     def save_workflow(self, pid: str, workflow: Workflow) -> None:
-        self._save('workflows', pid, workflow)
+        with self._transaction():
+            self._write_workflow(pid, workflow)
+
+    @contextmanager
+    def confirming_plan(self, pid: str) -> Iterator[Workflow]:
+        """Freeze the draft, its decision references and the old queue at one checkpoint."""
+        with self._transaction() as db:
+            meta = self.get_project_meta(pid)
+            if meta['session_state'] != 'active' or meta['mode'] != 'live':
+                raise OrchestratorError('会话已变化，无法确认计划')
+            flow = self.workflow(pid)
+            yield flow
+            self._write_workflow(pid, flow)
+            db.execute("UPDATE projects SET status='planning', code_accepted=0, deployed_to_production=0 "
+                       "WHERE project_id=?", (pid,))
+            event = self._pause_turns(db, pid)
+            if not event:
+                self._touch(pid)
+        if event:
+            self._notify_event(event)
 
     def memory(self, pid: str, actor: str) -> AgentMemory | None:
         return self._one(AgentMemory, 'SELECT data FROM agent_memory WHERE project_id=? AND actor=?', pid, actor)
 
     def save_memory(self, pid: str, memory: AgentMemory) -> None:
-        self._save('agent_memory', pid, memory)
+        with self._transaction() as db:
+            self._upsert('agent_memory', pid, memory)
+            db.execute('INSERT INTO memory_versions(project_id,data) VALUES (?,?)', (pid, memory.model_dump_json()))
+
+    def memory_versions(self, pid: str, actor: str, limit: int = 3) -> list[AgentMemory]:
+        return self._list(AgentMemory, '''SELECT data FROM memory_versions WHERE project_id=? AND actor=?
+                          ORDER BY rowid DESC LIMIT ?''', pid, actor, limit)
+
+    def forget_memory(self, pid: str, actor: str, updated_at: str | None) -> None:
+        with self._transaction() as db:
+            row = db.execute('''DELETE FROM agent_memory WHERE project_id=? AND actor=?
+                              AND json_extract(data,'$.updated_at') IS ?''', (pid, actor, updated_at))
+            if not row.rowcount:
+                raise OrchestratorError('此项记忆已变更，请刷新后重试')
+            db.execute('DELETE FROM memory_versions WHERE project_id=? AND actor=?', (pid, actor))
+            self._touch(pid)
+
+    def memory_headers(self, pid: str) -> list[dict]:
+        # Never expose summaries, bindings or session ids to the workbench or other agents.
+        rows = self._rows('''SELECT m.actor, json_extract(m.data,'$.updated_at') AS updated_at,
+            json_extract(m.data,'$.spec_version') AS spec_version, json_extract(m.data,'$.snapshot') AS snapshot,
+            (SELECT COUNT(*) FROM memory_versions v WHERE m.project_id=v.project_id AND m.actor=v.actor) AS versions
+            FROM agent_memory m WHERE project_id=? ORDER BY actor''', pid)
+        return [dict(row) for row in rows]
+
+    def memory_entries(self, pid: str, *, history: bool = False, kind: str = '', query: str = '',
+                       limit: int = -1, offset: int = 0) -> list[MemoryEntry]:
+        # Older entries pointed at non-public attached turns. Hide those links in
+        # all views and in recall without rewriting the immutable revision log.
+        versions = '' if history else _LATEST_VERSION
+        priority = "" if history else "json_extract(data,'$.status') IN ('done','cancelled','withdrawn'),"
+        rows = self._list(MemoryEntry, f'''WITH notes AS (
+            SELECT m.rowid AS seq, CASE WHEN json_extract(m.data,'$.source_id') IN (
+                SELECT json_extract(data,'$.message_id') FROM messages WHERE project_id=? AND {_ATTACHED_TURN}
+            ) THEN json_set(m.data,'$.source_id','') ELSE m.data END AS data
+            FROM memory_entries m WHERE project_id=? {versions} AND (?='' OR json_extract(data,'$.kind')=?)
+        ) SELECT data FROM notes WHERE ?='' OR EXISTS (
+            SELECT 1 FROM (
+                SELECT value FROM json_each(notes.data) WHERE key IN ('item_id','text','owner','evidence','source_id')
+                UNION ALL SELECT value FROM json_each(notes.data,'$.dependencies')
+                UNION ALL SELECT value FROM json_each(notes.data,'$.applies_to')
+            ) WHERE instr(lower(memory_redact(value)),lower(?))
+        ) ORDER BY {priority} seq DESC LIMIT ? OFFSET ?''', pid, pid, kind, kind, query, query, limit, offset)
+        return [_public_note(row) for row in rows]
+
+    def memory_counts(self, pid: str) -> dict[str, int]:
+        return dict(self._rows("SELECT json_extract(data,'$.status'),COUNT(*) FROM (" + _LATEST_NOTES
+                               + ') GROUP BY 1', pid))
+
+    def change_memory(self, pid: str, change: Callable[[list[MemoryEntry], Workflow], list[MemoryEntry]],
+                      *, workflow: Workflow | None = None) -> list[MemoryEntry]:
+        """Append immutable versions and refresh the legacy display string atomically."""
+        with self._transaction() as db:
+            flow = workflow or self.workflow(pid)
+            # Preserve the stored id for validation when an older client echoes it.
+            updates = change([_public_note(row) for row in self._list(MemoryEntry, _LATEST_NOTES, pid)], flow)
+            for item in updates:
+                db.execute('INSERT INTO memory_entries(project_id,data) VALUES (?,?)', (pid, item.model_dump_json()))
+            if updates or workflow is not None:
+                self._write_workflow(pid, flow, todos_changed=any(item.kind == 'todo' for item in updates))
+                self._touch(pid)
+            return updates
+
+    def save_memory_source(self, pid: str, source: MemorySource) -> None:
+        self._save('memory_sources', pid, source)
+
+    def memory_history(self, pid: str, source_ids: list[str]) -> list[ConversationMessage]:
+        # Apply the public filter before the window. Include the first row to
+        # distinguish an attachment-only conversation from a brand new one.
+        return self._list(ConversationMessage, f'''SELECT data FROM (
+                SELECT seq,data FROM (SELECT seq,data FROM messages WHERE project_id=? AND {_PUBLIC_MESSAGES}
+                    ORDER BY seq DESC LIMIT 16)
+                UNION SELECT seq,data FROM messages WHERE project_id=? AND (seq=1 OR
+                    json_extract(data,'$.message_id') IN (SELECT value FROM json_each(?)))
+            ) ORDER BY seq''', pid, pid, json.dumps(source_ids))
+
+    def memory_sources(self, pid: str, *, query: str = '', source_id: str = '', limit: int = 10,
+                       offset: int = 0) -> list[MemorySource]:
+        # Recover exchanged text only. Exclude file excerpts, attachments, approvals and system messages.
+        rows = self._rows(f'''SELECT source_id,actor,memory_redact(raw_text) AS text,created_at,message_id FROM (
+            SELECT source_id, json_extract(data,'$.actor') AS actor, json_extract(data,'$.text') AS raw_text,
+                   json_extract(data,'$.created_at') AS created_at, json_extract(data,'$.message_id') AS message_id
+              FROM memory_sources WHERE project_id=?
+            UNION ALL
+            SELECT json_extract(data,'$.message_id'), json_extract(data,'$.actor'), json_extract(data,'$.content'),
+                   json_extract(data,'$.created_at'), '' FROM messages WHERE project_id=?
+              AND {_PUBLIC_MESSAGES}
+            ) WHERE (?='' OR source_id=?) AND (?='' OR instr(lower(memory_redact(raw_text)),lower(?)))
+              ORDER BY created_at DESC,source_id LIMIT ? OFFSET ?''',
+            pid, pid, source_id, source_id, query, query, limit, offset)
+        return [MemorySource(**dict(row)) for row in rows]
 
     def list_projects(self, *, include_inactive: bool = False) -> list[ProjectSummary]:
         # Fetch the sidebar in one snapshot. Keep work orders separate so a
@@ -372,7 +588,8 @@ class StateStore:
             orders = db.execute("""
                 SELECT o.project_id, json_extract(o.data,'$.role_id'), COALESCE(json_extract(o.data,'$.status'),'pending')
                 FROM work_orders o JOIN project_meta m USING(project_id)
-                WHERE ? OR m.session_state='active' ORDER BY o.rowid
+                WHERE (? OR m.session_state='active') AND COALESCE(json_extract(o.data,'$.answer_for'),'')=''
+                ORDER BY o.rowid
             """, (include_inactive,)).fetchall()
 
         counts, order_roles = defaultdict(Counter), defaultdict(list)
@@ -411,6 +628,8 @@ class StateStore:
             if meta['mode'] == 'demo' or view.status in {'waiting_approval', 'reconciling_operation'}:
                 workflow.mode = 'execute'
             return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
+                created_at=meta['created_at'], pending_turns=self.pending_turns(project_id),
+                memory_counts=self.memory_counts(project_id),
                 workflow=workflow,
                 title=meta['title'], session_state=meta['session_state'],
                 harness_config=meta['harness_config'],
@@ -418,6 +637,10 @@ class StateStore:
                 brief=brief, specs=specs, proposals=self.list_proposals(project_id),
                 baseline_runs=self.list_baseline_runs(project_id),
                 spec_reviews=reviews,
+                grants=self.list_grants(project_id),
+                help_exchanges=self.list_help_exchanges(project_id),
+                answer_orders=self._list(WorkOrder, '''SELECT data FROM work_orders WHERE project_id=?
+                                         AND json_extract(data,'$.answer_for')!='' ORDER BY rowid''', project_id),
                 deliverables=self.list_deliverables(project_id), evidence=self.list_evidence(project_id),
                 approval_requests=approvals, approval_decisions=self.list_approval_decisions(project_id),
                 external_operations=self.list_external_operations(project_id), events=events,
@@ -477,8 +700,41 @@ class StateStore:
         return self._list(SpecReview, 'SELECT data FROM spec_reviews WHERE project_id=? AND spec_version=? ORDER BY round_number,rowid',
                           project_id, spec_version)
 
+    def save_grant(self, grant: TaskGrant) -> None:
+        with self._transaction() as db:
+            old = self._one(TaskGrant, 'SELECT data FROM task_grants WHERE attempt_id=?', grant.attempt_id)
+            if old:
+                immutable = set(TaskGrant.model_fields) - {'base_snapshot', 'revoked_at', 'reason'}
+                if (any(getattr(old, k) != getattr(grant, k) for k in immutable)
+                        or old.revoked_at and old != grant or not grant.revoked_at and old != grant):
+                    raise OrchestratorError('已签发的任务授权不能改写或重新启用')
+            elif not grant.revoked_at:
+                # A crashed process cannot leave a live grant. A subsequent attempt
+                # definitively supersedes that in-memory lease, including in the UI.
+                db.execute("""UPDATE task_grants SET data=json_set(data, '$.revoked_at', ?, '$.reason', 'superseded')
+                    WHERE project_id=? AND json_extract(data,'$.order_id')=?
+                    AND COALESCE(json_extract(data,'$.revoked_at'),'')=''""",
+                    (grant.issued_at, grant.project_id, grant.order_id))
+            self._upsert('task_grants', grant.project_id, grant)
+
+    def list_grants(self, project_id: str) -> list[TaskGrant]:
+        return self._list(TaskGrant, 'SELECT data FROM task_grants WHERE project_id=? ORDER BY rowid', project_id)
+
     def save_work_order(self, order: WorkOrder) -> None:
         self._save('work_orders', order.project_id, order)
+
+    def save_help_exchange(self, exchange: HelpExchange, *orders: WorkOrder) -> None:
+        """Commit receipt and related dependency changes at the same checkpoint."""
+        exchange.updated_at = utc_now_iso()
+        with self._transaction():
+            self._upsert('help_exchanges', exchange.project_id, exchange)
+            for order in orders:
+                if order.project_id != exchange.project_id or order.spec_version != exchange.spec_version:
+                    raise OrchestratorError('支援交接不属于当前项目和规格')
+                self._upsert('work_orders', order.project_id, order)
+
+    def list_help_exchanges(self, project_id: str) -> list[HelpExchange]:
+        return self._list(HelpExchange, 'SELECT data FROM help_exchanges WHERE project_id=? ORDER BY rowid', project_id)
 
     def get_work_order(self, order_id: str) -> WorkOrder | None:
         return self._one(WorkOrder, 'SELECT data FROM work_orders WHERE order_id=?', order_id)
@@ -487,7 +743,16 @@ class StateStore:
         return self._list(WorkOrder, 'SELECT data FROM work_orders WHERE project_id=? ORDER BY rowid', project_id)
 
     def save_deliverable(self, project_id: str, deliverable: Deliverable) -> None:
-        self._save('deliverables', project_id, deliverable)
+        with self._transaction():
+            if deliverable.attempt_id:
+                saved = self._one(Deliverable, '''SELECT data FROM deliverables WHERE project_id=? AND order_id=?
+                                 AND spec_version=? AND attempt_key=?''', project_id, deliverable.order_id,
+                                 deliverable.spec_version, 'attempt:' + deliverable.attempt_id)
+                if saved:
+                    if saved != deliverable:
+                        raise OrchestratorError('该执行轮次已有交付记录，不允许覆盖')
+                    return
+            self._upsert('deliverables', project_id, deliverable)
 
     def list_deliverables(self, project_id: str, order_id: str | None = None) -> list[Deliverable]:
         return self._list(Deliverable, '''SELECT data FROM deliverables WHERE project_id=? AND (? IS NULL OR order_id=?)
@@ -497,8 +762,13 @@ class StateStore:
         with self._transaction():
             old = self._one(VerificationEvidence, 'SELECT data FROM evidence WHERE project_id=? AND evidence_id=?',
                             evidence.project_id, evidence.evidence_id)
-            if old and old.stale:
-                evidence = evidence.model_copy(update={'stale': True})
+            if old:
+                ignored = {'stale', 'created_at'}
+                if old.model_dump(exclude=ignored) != evidence.model_dump(exclude=ignored):
+                    raise OrchestratorError('证据 ID 已绑定其他记录，不能改写来源、执行轮次或结果')
+                if old.stale or not evidence.stale:
+                    return
+                evidence = old.model_copy(update={'stale': True})
             self._upsert('evidence', evidence.project_id, evidence)
 
     def list_evidence(self, project_id: str, *, only_fresh: bool = False,
@@ -568,22 +838,30 @@ class StateStore:
     def list_external_operations(self, project_id: str) -> list[ExternalOperationRecord]:
         return self._list(ExternalOperationRecord, 'SELECT data FROM external_operations WHERE project_id=? ORDER BY rowid', project_id)
 
+    def _insert_event(self, db: sqlite3.Connection, event: ProjectEvent) -> ProjectEvent:
+        seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE project_id=?', (event.project_id,)).fetchone()[0]
+        saved = event.model_copy(update={'seq': seq})
+        db.execute('INSERT INTO events(project_id,seq,data) VALUES(?,?,?)', (event.project_id, seq, saved.model_dump_json()))
+        self._touch(event.project_id)
+        return saved
+
     def append_event(self, event: ProjectEvent, *, mark_deployed: bool = False) -> ProjectEvent:
         with self._transaction() as db:
-            seq = db.execute('SELECT COALESCE(MAX(seq),0)+1 FROM events WHERE project_id=?', (event.project_id,)).fetchone()[0]
-            saved = event.model_copy(update={'seq': seq})
-            db.execute('INSERT INTO events(project_id,seq,data) VALUES(?,?,?)', (event.project_id, seq, saved.model_dump_json()))
+            saved = self._insert_event(db, event)
             if mark_deployed:
                 # Keep the user's deployment flag and terminal event on the same side of a crash.
                 db.execute('UPDATE projects SET deployed_to_production=1 WHERE project_id=?', (event.project_id,))
-            self._touch(event.project_id)
+        self._notify_event(saved)
+        return saved
+
+    def _notify_event(self, saved: ProjectEvent) -> None:
+        with self._lock:
             listeners = tuple(self._listeners)
         for listener in listeners:
             try:
                 listener(saved)
             except Exception:
                 continue
-        return saved
 
     def add_event_listener(self, callback: Callable[[ProjectEvent], None]) -> None:
         with self._lock:
@@ -614,11 +892,87 @@ class StateStore:
                 'SELECT data FROM messages WHERE project_id=? AND seq>? ORDER BY seq', project_id, after_message_seq)
             return self.list_events_after(project_id, after_seq), messages, row['status'], _step(*row)
 
+    def pending_turns(self, pid: str) -> list[QueuedTurn]:
+        return self._list(QueuedTurn, 'SELECT data FROM queued_turns WHERE project_id=? AND data IS NOT NULL ORDER BY rowid', pid)
+
+    def _queue_event(self, db: sqlite3.Connection, pid: str, action: str, queued_id: str = '') -> ProjectEvent:
+        payload = {'action': action}
+        if queued_id:
+            payload['queued_id'] = queued_id
+        return self._insert_event(db, ProjectEvent(project_id=pid, actor='system', event_type='queue.changed', payload=payload))
+
+    def _check_queue_session(self, pid: str, created_at: str) -> None:
+        meta = self.get_project_meta(pid)
+        if meta['created_at'] != created_at or meta['session_state'] != 'active' or meta['mode'] != 'live':
+            raise OrchestratorError('排队消息所属会话已变化')
+
+    def queue_turn(self, pid: str, created_at: str, queued_id: str, item: QueuedTurn | None) -> None:
+        with self._transaction() as db:
+            self._check_queue_session(pid, created_at)
+            if item is None:
+                if not db.execute('UPDATE queued_turns SET data=NULL WHERE project_id=? AND queued_id=? AND data IS NOT NULL',
+                                  (pid, queued_id)).rowcount:
+                    return
+            else:
+                if queued_id != item.queued_id:
+                    raise OrchestratorError('消息编号不匹配')
+                prior = db.execute('SELECT data FROM queued_turns WHERE project_id=? AND queued_id=?', (pid, queued_id)).fetchone()
+                if prior:
+                    if prior['data']:
+                        original = QueuedTurn.model_validate_json(prior['data'])
+                        if (original.mode, original.text) != (item.mode, item.text):
+                            raise OrchestratorError('消息编号已被不同内容使用')
+                    return  # An acknowledgement may have been lost after acceptance or cancellation.
+                if len(self.pending_turns(pid)) >= 100:
+                    raise OrchestratorError('已有 100 条排队消息，请先处理现有队列')
+                # An add submitted on a planning tab can reach us after confirmation.
+                # Only fresh read-only chat can flow automatically during execution.
+                if item.mode == 'plan' and self.workflow(pid).mode == 'execute':
+                    item = item.model_copy(update={'paused': True})
+                db.execute('INSERT INTO queued_turns VALUES(?,?,?)', (pid, queued_id, item.model_dump_json()))
+            event = self._queue_event(db, pid, 'add' if item else 'cancel', queued_id)
+        self._notify_event(event)
+
+    def _pause_turns(self, db: sqlite3.Connection, pid: str) -> ProjectEvent | None:
+        changed = db.execute("UPDATE queued_turns SET data=json_set(data,'$.paused',json('true')) "
+                             "WHERE project_id=? AND data IS NOT NULL AND NOT COALESCE(json_extract(data,'$.paused'),0)",
+                             (pid,))
+        return self._queue_event(db, pid, 'pause') if changed.rowcount else None
+
+    def pause_queue(self, pid: str, *, created_at: str | None = None, queued_id: str | None = None) -> None:
+        with self._transaction() as db:
+            if created_at is not None:
+                self._check_queue_session(pid, created_at)
+            if queued_id is not None:
+                # Retrying a pause must never affect messages added after that head was handled.
+                queue = self.pending_turns(pid)
+                if not queue or queue[0].queued_id != queued_id or queue[0].paused:
+                    return
+            event = self._pause_turns(db, pid)
+        if event:
+            self._notify_event(event)
+
     def save_message(self, message: ConversationMessage) -> ConversationMessage:
         with self._transaction() as db:
+            if queued_id := message.metadata.get('queued_id'):
+                # Check ordering and acknowledge in the transaction that commits the user message.
+                queue = self.pending_turns(message.project_id)
+                if (message.role != 'user' or not queue or queue[0].queued_id != queued_id
+                        or queue[0].text != message.content or queue[0].mode != message.metadata.get('mode')):
+                    raise QueueChangedError('排队消息已处理、已取消或次序已变化')
+                if message.metadata.get('queue_automatic') and (queue[0].paused or
+                        queue[0].mode == 'plan' and self.workflow(message.project_id).mode == 'execute'):
+                    raise QueueChangedError('排队消息已暂停，请手动继续')
+                db.execute('UPDATE queued_turns SET data=NULL WHERE project_id=? AND queued_id=?',
+                           (message.project_id, queued_id))
             db.execute('''INSERT INTO messages(project_id,seq,data) SELECT ?,COALESCE(MAX(seq),0)+1,?
                 FROM messages WHERE project_id=?''', (message.project_id, message.model_dump_json(), message.project_id))
-            self._touch(message.project_id)
+            if queued_id:
+                event = self._queue_event(db, message.project_id, 'sent', queued_id)
+            else:
+                self._touch(message.project_id)
+        if queued_id:
+            self._notify_event(event)
         if self._on_message:
             try:
                 self._on_message(message.project_id)

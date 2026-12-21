@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import Stopped, checkpoint
-from pm_orchestrator.delivery_git import DeliveryError, Repository, UncertainPush, allowed, require
+from pm_orchestrator.delivery_git import DeliveryError, Repository, UncertainPush, allowed as allowed, require
 from pm_orchestrator.delivery_runtime import Runtime
 from pm_orchestrator.workspace import WorkspaceManager
 from pm_orchestrator.delivery_tests import run_tests
@@ -58,6 +58,14 @@ def enabled(config, target, mode='live'):
 
 def present(detail, config):
     detail.auto_delivery_enabled = enabled(config, detail.workspace_path, detail.mode)
+    detail.delivery_ready = False
+    if detail.auto_delivery_enabled and detail.view.code_accepted and not detail.candidate_changed:
+        try:
+            _accepted_batch(detail)
+        except DeliveryError:
+            pass
+        else:
+            detail.delivery_ready = True
     for event in reversed(detail.events):
         if event.event_type in {'plan.confirmed', 'batch.started', 'iteration.planned'}:
             break
@@ -71,23 +79,55 @@ def present(detail, config):
     return detail
 
 
-def accepted(detail, workspace, config):
+def automatic_completion(events: list[m.ProjectEvent], after_seq: int) -> bool:
+    """A restricted continuation cannot publish, even after a later interruption."""
+    completed = False
+    for event in reversed(events):
+        if event.event_type in {'batch.started', 'plan.confirmed', 'iteration.planned'}:
+            return completed
+        if event.event_type == 'project.resumed' and (
+                event.payload.get('phase') in {'cross_review', 'qa_recheck'} or event.payload.get('extra_rework_ids')):
+            return False
+        if event.event_type == 'project.completed' and event.seq > after_seq:
+            if event.actor != 'pm' or event.payload.get('review_only'):
+                return False
+            completed = True
+    return False
+
+
+def _accepted_batch(detail):
+    """Use the durable admission rules for both the workbench action and the delivery handler."""
     view, flow = detail.view, detail.workflow
     review = view.latest_review
-    require(enabled(config, workspace.root_path, detail.mode) and detail.workspace_path == workspace.root_path,
-            '该工作区未授权交付')
     require(detail.session_state == 'active' and view.status == 'completed' and view.code_accepted
             and not view.pending_approvals and review and review.code_accepted
             and review.spec_version == view.current_spec_version and flow.mode == 'execute' and flow.plan
             and review.snapshot_hash == view.current_snapshot, '仅允许交付已通过本轮验收的版本')
     require(not view.deployed_to_production, '本轮已经发布')
-    marker = view.batch_boundary(detail.events)
+    marker, orders = view.current_batch(detail.events)
+    require(review.execution_complete and review.verdict == m.AuditVerdict.ACCEPTED
+            and not review.blocking_reasons and not review.rework_instructions
+            and orders and all(o.attempt_id and o.status == m.WorkOrderStatus.ACCEPTED for o in orders)
+            and review.reviewed_attempts == {o.order_id: o.attempt_id for o in orders},
+            '验收报告缺少本轮交付依据，请重新验收')
+    spec = detail.specs[-1] if detail.specs else None
+    required = {c.id for c in spec.acceptance_criteria if c.mandatory} if spec else set()
+    passed = {s.criterion_id for s in review.criteria_statuses if s.status == 'verified'
+              and s.assurance in {'self_check', 'independent', 'manual'}}
+    require(required and required <= passed, '必验项缺少有效验收依据，请重新验收')
     require(marker and marker.event_type == 'batch.started' and 'batch_base_files' in marker.payload
             and any(e.event_type == 'project.completed' and e.seq > marker.seq for e in detail.events),
             '缺少已完成的执行批次')
+    return marker
+
+
+def accepted(detail, workspace, config):
+    require(enabled(config, workspace.root_path, detail.mode) and detail.workspace_path == workspace.root_path,
+            '该工作区未授权交付')
+    marker = _accepted_batch(detail)
     base = marker.payload['batch_base_files']
     require(workspace.snapshot_for(base) == marker.payload.get('batch_base_snapshot'), '批次基线校验未通过')
-    require(workspace.compute_snapshot() == view.current_snapshot, '工作区已变化，请重新验收')
+    require(workspace.compute_snapshot() == detail.view.current_snapshot, '工作区已变化，请重新验收')
     return base
 
 

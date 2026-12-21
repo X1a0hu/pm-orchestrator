@@ -169,6 +169,9 @@ def test_new_qa_review_requires_fresh_grant_for_all_failed_dependencies(tmp_path
         qa = next(o for o in before.view.work_orders if o.role_id == "qa")
         assert qa.status == m.WorkOrderStatus.BLOCKED
         assert len(before.deliverables[-1].help_requests) == 2
+        waits = {x.request.request_id: x for x in before.help_exchanges if x.request.work_order_id == qa.order_id}
+        assert set(waits) == {"QA-backend", "QA-frontend"}
+        assert all(item.status == "blocked" and item.reason for item in waits.values())
         if with_docs:
             docs = next(o for o in before.view.work_orders if o.role_id == "docs")
             assert docs.status == m.WorkOrderStatus.BLOCKED and docs.rework_count == 1
@@ -201,6 +204,15 @@ def test_new_qa_review_requires_fresh_grant_for_all_failed_dependencies(tmp_path
         result = client.post(URL + "/resume", json=body)
         result.raise_for_status()
         after = m.ProjectDetailResponse.model_validate(result.json())
+        reopened = [e for e in after.events if e.event_type == "help.reopened"]
+        assert len(reopened) == 2 and all(e.actor == "pm" for e in reopened)
+        for event in reopened:
+            item = waits[event.payload["request_id"]]
+            assert event.payload["reason"] == item.reason
+            assert event.payload["target_order_id"] == item.target_order_id
+            assert event.payload["source_attempt_id"] == item.source_attempt_id
+        assert all(x.status == "resolved" and "独立复验" in x.answer for x in after.help_exchanges
+                   if x.request.work_order_id == qa.order_id)
         expected = [("backend", 4), ("frontend", 4)]
         if with_docs:
             expected.append(("writer", 2))
@@ -210,6 +222,7 @@ def test_new_qa_review_requires_fresh_grant_for_all_failed_dependencies(tmp_path
             assert delivered.help_requests == next(d for d in reversed(before.deliverables)
                                                     if d.role_id == "docs").help_requests
             assert after.view.status == "blocked" and not after.view.code_accepted
+            assert next(x for x in after.help_exchanges if x.request.request_id == "license").status == "blocked"
         assert team[len(prior_calls):] == [*expected, ("qa", 0)]
         for order in after.view.work_orders:
             if order.instance_id in OWNERS:
@@ -448,6 +461,9 @@ def test_exhausted_qa_stays_blocked_while_provider_repairs(tmp_path, monkeypatch
         assert qa.rework_count == qa.max_reworks == 2 and qa.status == m.WorkOrderStatus.BLOCKED
         assert "Inactive panel after reset" in qa.blocked_reason
         assert not any(e.event_type == "work.reverify" for e in after.events)
+        wait, = after.help_exchanges
+        assert wait.status == "blocked" and wait.reason == qa.blocked_reason and not wait.target_attempt_id
+        assert not any(e.event_type in {"help.reopened", "help.received"} for e in after.events)
         assert after.evidence and all(e.stale for e in after.evidence)
         assert after.view.status == "blocked" and not after.view.code_accepted
         assert client.post(URL + "/resume", json={"sync": True}).status_code == 409

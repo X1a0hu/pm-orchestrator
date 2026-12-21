@@ -1,5 +1,6 @@
 import { Check, ChevronDown, FileCode2, ListChecks } from "lucide-react";
 import type { ProjectDetailResponse, WorkOrder } from "../types/api";
+import { criterionLabel, staleReview } from "../utils/verification";
 import { AgentMessage } from "./AgentMessage";
 
 // Match the dispatcher's assignment block, leaving any revision request and
@@ -49,8 +50,9 @@ export function TaskContent({detail, order}: {detail: ProjectDetailResponse; ord
   const spec = detail.specs.find(s => s.version === order.spec_version);
   const criteria = new Map(spec?.acceptance_criteria.map(c => [c.id, c.description]));
   const report = detail.view.latest_review;
-  const checks = new Map(report?.spec_version === order.spec_version && report.snapshot_hash === detail.view.current_snapshot
-    ? report.criteria_statuses.map(c => [c.criterion_id, c.status]) : []);
+  const checks = new Map(report?.spec_version === order.spec_version && !staleReview(detail) &&
+    (!report.reviewed_attempts || report.reviewed_attempts[order.order_id] === order.attempt_id)
+    ? report.criteria_statuses.map(c => [c.criterion_id, c]) : []);
   return <div className="task-content">
     <AgentMessage text={content}/>
     {order.criteria_ids.length > 0 && <details className="task-fold">
@@ -58,9 +60,9 @@ export function TaskContent({detail, order}: {detail: ProjectDetailResponse; ord
       <div className="task-criteria">
         {order.criteria_ids.map(id => <div key={id}>
           <div><code>{id}</code>
-            {checks.get(id) === "verified" && <span className="task-pass"><Check size={13}/>已验证</span>}
-            {checks.get(id) === "failed" && <span className="execution-blocked">未通过</span>}
-            {checks.get(id) === "unverified" && <span>待验证</span>}
+            {checks.get(id)?.status === "verified" && <span className="task-pass"><Check size={13}/>{criterionLabel(checks.get(id)!)}</span>}
+            {checks.get(id)?.status === "failed" && <span className="execution-blocked">未通过</span>}
+            {checks.get(id)?.status === "unverified" && <span>待验证</span>}
           </div>
           {criteria.has(id) && <AgentMessage text={criteria.get(id)!}/>}
         </div>)}

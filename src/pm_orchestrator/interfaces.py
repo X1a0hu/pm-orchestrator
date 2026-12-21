@@ -17,6 +17,7 @@ from pm_orchestrator.models import (
     DiffRoutingFinding,
     ExternalOperationRecord,
     ExternalOpStatus,
+    HelpExchange,
     IncrementalPlan,
     Phase,
     ProjectEvent,
@@ -27,6 +28,7 @@ from pm_orchestrator.models import (
     RoleAssignment,
     RoleManifest,
     SpecReview,
+    TaskGrant,
     UnifiedSpec,
     Workflow,
     VerificationEvidence,
@@ -50,6 +52,10 @@ class ProjectNotFoundError(OrchestratorError):
 
 class PolicyViolationError(OrchestratorError):
     """Raised when a role attempts an unauthorized tool, scope, or environment action."""
+
+
+class CandidateChangedError(PolicyViolationError):
+    """A check modified the isolated candidate it was supposed to verify."""
 
 
 class ApprovalRequiredError(OrchestratorError):
@@ -106,6 +112,24 @@ class LLMClientProtocol(Protocol):
 
 class PolicyEngineProtocol(Protocol):
     """Project-level policy engine that cannot be weakened by role plugins."""
+
+    def require_task_grants(self) -> None:
+        ...
+
+    def issue(self, order: WorkOrder) -> TaskGrant:
+        ...
+
+    def check_grant(self, order: WorkOrder, tool: str | None = None) -> None:
+        ...
+
+    def rebase_grant(self, order: WorkOrder, snapshot: str) -> None:
+        ...
+
+    def revoke(self, order: WorkOrder, reason: str) -> TaskGrant | None:
+        ...
+
+    def is_sensitive_command(self, operation: str, target_environment: str = 'isolated') -> bool:
+        ...
 
     def resolve_effective_tools(
         self,
@@ -251,6 +275,12 @@ class StateStoreProtocol(Protocol):
     def list_spec_reviews(self, project_id: str, spec_version: int) -> list[SpecReview]:
         ...
 
+    def save_grant(self, grant: TaskGrant) -> None:
+        ...
+
+    def list_grants(self, project_id: str) -> list[TaskGrant]:
+        ...
+
     def save_work_order(self, order: WorkOrder) -> None:
         ...
 
@@ -258,6 +288,12 @@ class StateStoreProtocol(Protocol):
         ...
 
     def list_work_orders(self, project_id: str) -> list[WorkOrder]:
+        ...
+
+    def save_help_exchange(self, exchange: HelpExchange, *orders: WorkOrder) -> None:
+        ...
+
+    def list_help_exchanges(self, project_id: str) -> list[HelpExchange]:
         ...
 
     def save_deliverable(self, project_id: str, deliverable: Deliverable) -> None:

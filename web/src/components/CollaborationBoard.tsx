@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import type { FeatureSettings, ProjectDetailResponse, ProjectSummary } from "../types/api";
 import { collaboration, groups, type BoardData, type Exchange } from "../utils/collaboration";
-import { activityAction, formatTime, statusLabel } from "../utils/format";
+import { activityAction, formatTime, shortHash, statusLabel } from "../utils/format";
 import { deliveryInfo } from "../utils/delivery";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon } from "./Icons";
@@ -25,6 +25,43 @@ interface BoardProps {
   onApproval: () => void;
 }
 
+const helpStatus = {routed: "已转交", received: "已收到", replied: "已回复", resolved: "已解决", blocked: "未解决"};
+
+function HelpInbox({data, member}: {data: BoardData; member: string}) {
+  const items = data.help.filter(x => !member || member === x.request.from_instance_id || member === x.target_instance_id);
+  if (!items.length) return null;
+  return <section aria-label="本轮求助" className="board-inbox">
+    <div className="board-heading"><h2>本轮求助 <small>{items.length} 条</small></h2></div>
+    {items.map(x => {
+      const {request: req} = x;
+      return <details className="exchange" key={JSON.stringify([req.work_order_id, req.request_id])}>
+        <summary>
+          <div className="exchange-route">
+            <span className={x.status === "blocked" ? "chip chip--warn" : x.status === "resolved" ? "chip chip--ok" : "chip"}>
+              {helpStatus[x.status]}
+            </span>
+            <strong>{data.name(req.from_instance_id)}</strong><ArrowRight size={14} aria-label="求助于" />
+            <strong>{x.target_instance_id ? data.name(x.target_instance_id) : "未分配"}</strong>
+            <ChevronDown className="exchange-toggle" size={15} />
+          </div>
+          <p>{req.discovered_dependency}</p>
+          <small>{req.blocks_current_order ? "阻塞项" : "非阻塞项"} · {req.request_id}</small>
+        </summary>
+        {x.answer && <p><strong>答复</strong> {x.answer}</p>}
+        {x.verification && x.status === "replied" && <p>仍缺少覆盖对应验收项的通过证据。</p>}
+        {x.reason && <p><strong>未决事项</strong> {x.reason}</p>}
+        {x.evidence_ids.length > 0 && <p>证据 · {x.evidence_ids.join("、")}</p>}
+        <div className="exchange-meta">
+          {req.work_order_id}{x.target_order_id && " → " + x.target_order_id}
+          {x.answer_order_id && " · 只读答疑单 " + x.answer_order_id}
+          {x.snapshot_hash && " · 快照 " + shortHash(x.snapshot_hash)}
+          {x.snapshot_hash && data.currentSnapshot && x.snapshot_hash !== data.currentSnapshot && "（答复后候选已变更）"}
+        </div>
+      </details>;
+    })}
+  </section>;
+}
+
 function FlowMap({data, member, workOrdersEnabled, onFocus}: {
   data: BoardData;
   member: string;
@@ -35,9 +72,9 @@ function FlowMap({data, member, workOrdersEnabled, onFocus}: {
   const center = member || "pm";
   const peers = new Map<string, {sent: number; received: number}>();
   const relays = new Map<string, {from: string; to: string; count: number}>();
-  for (const {from, to, group} of interactions) {
+  for (const {from, to, group, action} of interactions) {
     if (!to) continue;
-    if (!member && group === "求助" && from !== "pm" && to !== "pm") {
+    if (!member && group === "求助" && action.startsWith("转交") && from !== "pm" && to !== "pm") {
       const key = JSON.stringify([from, to]);
       relays.set(key, {from, to, count: (relays.get(key)?.count ?? 0) + 1});
     }
@@ -106,9 +143,10 @@ function FlowMap({data, member, workOrdersEnabled, onFocus}: {
         <summary>本轮工单依赖</summary>
         {data.dependencies.map(({order, upstream}) => <p key={order.order_id}>
           <strong>{name(order.instance_id)}</strong> 依赖 {upstream.map(u =>
-            name(u.id) + (u.submitted ? "（已提交）" : "（未提交）")).join("、")}
+            name(u.id) + (u.awaitingReply ? "（等待答复）" : u.submitted ? "（已提交）" : "（未提交）")).join("、")}
         </p>)}
       </details>}
+      {workOrdersEnabled && <HelpInbox data={data} member={member} />}
     </section>
   );
 }
@@ -150,7 +188,7 @@ function ActivityFeed({data, member, target, workOrdersEnabled, onReset}: {
   const needle = query.trim().toLowerCase();
   const filtered = data.records.filter(r => {
     if (member && r.from !== member && r.to !== member) return false;
-    if (target && (r.from !== member || r.to !== target)) return false;
+    if (target && !((r.from === member && r.to === target) || (r.from === target && r.to === member))) return false;
     if (group === "issues" ? !r.issue : group && r.group !== group) return false;
     return !needle || [r.body, r.action, r.reference, r.from, data.name(r.from), r.to, r.to && data.name(r.to)]
       .join(" ").toLowerCase().includes(needle);
@@ -174,7 +212,7 @@ function ActivityFeed({data, member, target, workOrdersEnabled, onReset}: {
       </select>
     </div>
     {member && <div className="feed-member">正在查看 {data.name(member)}
-      {target ? " → " + data.name(target) + " 的转交记录" : " 的往来"}</div>}
+      {target ? " 与 " + data.name(target) + " 的往来" : " 的往来"}</div>}
     {!filtered.length && <p className="board-empty">{data.records.length ? "没有符合筛选条件的记录。" : "当前会话还没有协作记录。"}</p>}
     {filtered.slice(0, limit).map(item => <ExchangeRow key={item.key} item={item} name={data.name} />)}
     {filtered.length > limit && <button className="board-link feed-more" onClick={() => setLimit(limit + 30)}>
@@ -229,7 +267,8 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
       {blocked.map(o => <details key={o.order_id}><summary>{name(o.instance_id)} · 阻塞原因</summary>
         <p>{o.blocked_reason || "未记录具体原因。"}</p></details>)}
       {workOrdersEnabled && waiting.map(({order, upstream}) => <p key={order.order_id}>{name(order.instance_id)} 等待 {
-        upstream.filter(u => !u.submitted).map(u => name(u.id)).join("、")} 提交工单</p>)}
+        upstream.filter(u => !u.submitted || u.awaitingReply).map(u => name(u.id) +
+          (u.awaitingReply ? "答复求助" : "提交工单")).join("、")}</p>)}
     </aside>
     <div className="board-grid">
       <FlowMap data={data} member={member} workOrdersEnabled={workOrdersEnabled} onFocus={(member, target) => setFocus({member, target})} />

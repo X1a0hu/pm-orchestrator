@@ -15,6 +15,7 @@ from pathlib import Path
 from pydantic import Field
 
 from pm_orchestrator import models as m
+from pm_orchestrator.cross_review import Authors
 from pm_orchestrator.interfaces import PolicyViolationError, WorkspaceChangedError
 from pm_orchestrator.rework import READ_ONLY_TOOLS
 from pm_orchestrator.workspace import _sensitive
@@ -84,7 +85,14 @@ class VerificationHandoff:
                 c.criterion_id for c in report.criteria_statuses if c.status == "verified"}):
             return False
         check = fresh[0]
+        if latest.model_identity or check.model_identity or report.model_identity:
+            authors = Authors()
+            authors.include(latest.model_identity)
+            if not authors.independent(check.model_identity) or not authors.independent(report.model_identity):
+                return False
         if (check.stale or check.artifact_version != report.snapshot_hash or not required <= set(check.criteria_ids)
+                or check.attempt_id != qa.attempt_id or (qa.attempt_id and check.order_id != qa.order_id)
+                or (report.reviewed_attempts and report.reviewed_attempts.get(qa.order_id) != qa.attempt_id)
                 or any(c.exit_code != 0 for c in check.commands)
                 or (check.project_id, check.spec_version, check.produced_by, check.snapshot_hash) !=
                    (qa.project_id, qa.spec_version, qa.instance_id, report.snapshot_hash)):

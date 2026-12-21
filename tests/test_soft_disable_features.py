@@ -204,11 +204,13 @@ def test_lightweight_direct_execution_skips_qa_devops_negotiation_and_rework(tmp
 
         assert calls == ["intake", "implementer"]
         assert not ({"devops", "qa", "security", "docs"} & seen_roles["intake"])
-        assert detail["view"]["status"] == "completed"
-        assert detail["view"]["code_accepted"] is True
+        assert detail["view"]["status"] == "blocked"
+        assert not detail["view"]["code_accepted"]
+        assert detail["view"]["latest_review"]["execution_complete"]
+        assert detail["view"]["latest_review"]["criteria_statuses"][0]["status"] == "unverified"
         assert detail["extra_rework_order_ids"] == []
         assert [o["role_id"] for o in detail["view"]["work_orders"]] == ["implementer"]
-        assert detail["view"]["work_orders"][0]["status"] == "accepted"
+        assert detail["view"]["work_orders"][0]["status"] == "awaiting_review"
         assert (tmp_path / "api/routes.py").read_text(encoding="utf-8") == "def ok(): return 200\n"
         assert (tmp_path / "Dockerfile").read_text(encoding="utf-8") == "FROM python:3.12\n"
 
@@ -294,7 +296,8 @@ def test_lightweight_execution_blocks_without_rework_and_rejects_rework_resume(t
         assert "QA" in qa_res.json()["detail"]
 
 
-def test_lightweight_execution_preserves_high_risk_approval_gate(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_check", [True, False])
+def test_lightweight_execution_preserves_high_risk_approval_gate(tmp_path, monkeypatch, with_check):
     monkeypatch.setenv("OPENAI_API_KEY", "offline")
     monkeypatch.delenv("PM_AUTH_TOKEN", raising=False)
 
@@ -339,7 +342,9 @@ def test_lightweight_execution_preserves_high_risk_approval_gate(tmp_path, monke
                 changed_files=["app.py"], summary="已完成", criteria_claimed=["AC1"],
                 self_check_commands=[m.CommandExecutionRecord(
                     command="rm -rf build_cache", environment="isolated", exit_code=0, stdout_excerpt="done"
-                )],
+                )] + ([self.workspace.run_command("grep -qx 'ok = True' app.py", project_id=spec.project_id,
+                        work_order=work_order, role=role, policy=self.policy, artifact_version=after,
+                        approvals=approvals, approval_requests=approval_requests)] if with_check else []),
             ), []
 
     monkeypatch.setattr(server, "RoutingAgentRunner", RiskyTeam)
@@ -363,8 +368,9 @@ def test_lightweight_execution_preserves_high_risk_approval_gate(tmp_path, monke
             json={"approved": True, "approver": "admin", "reason": "确认安全", "sync": True},
         )
         resumed.raise_for_status()
-        assert resumed.json()["view"]["status"] == "completed"
-        assert resumed.json()["view"]["code_accepted"] is True
+        assert resumed.json()["view"]["status"] == ("completed" if with_check else "blocked")
+        assert resumed.json()["view"]["code_accepted"] is with_check
+        assert not resumed.json()["deliverables"][-1]["self_check_commands"][0]["verification_eligible"]
 
 
 def test_partial_toggle_work_orders_enabled_without_qa(tmp_path, monkeypatch):
@@ -550,6 +556,7 @@ def test_lightweight_mode_merges_disguised_parallel_test_implementer_into_primar
                 spec_version=spec.version, base_snapshot=work_order.base_snapshot, result_snapshot=snap,
                 changed_files=["src/static/index.html", "tests/test_web.py"],
                 summary="已完成页面与测试同步更新", criteria_claimed=work_order.criteria_ids,
+                self_check_commands=[m.CommandExecutionRecord(command="check", exit_code=0, snapshot_hash=snap)],
             ), []
 
     monkeypatch.setattr(server, "RoutingAgentRunner", SplitTestTeam)
@@ -618,7 +625,9 @@ def test_test_writer_with_two_source_owners_waits_for_both_copies(tmp_path, monk
         pm._create_orders(brief, spec, brief.selected_members)
         pm._advance(brief, spec)
         orders = pm.store.list_work_orders("p")
-        assert pm.get_status("p").status == "completed"
+        assert pm.get_status("p").status == "blocked"  # All three delivered, none ran a check.
+        assert pm.get_status("p").latest_review.execution_complete
+        assert not pm.get_status("p").code_accepted
         assert orders[-1].instance_id == "tests"
         assert orders[-1].dependencies == [o.order_id for o in orders[:2]]
     pm.runner.close()

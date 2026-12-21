@@ -12,6 +12,12 @@ import type {
   UpdateCustomAPIPayload,
   CreateProjectPayload,
   ConversationMessage,
+  MemoryEdit,
+  MemoryEntry,
+  MemoryHeader,
+  MemoryPage,
+  MemorySession,
+  MemoryView,
   ProjectDetailResponse,
   ProjectEvent,
   ProjectSummary,
@@ -186,6 +192,25 @@ export function changeSession(workspace: string, project: ProjectSummary, action
   });
 }
 
+export function searchMemory({projectId, ...session}: MemorySession, view: MemoryView,
+                             filters: {query: string; source_id: string; offset: number}, signal?: AbortSignal) {
+  return requestJson<MemoryPage>('/api/projects/' + encodeURIComponent(projectId) + '/memory/search', {
+    method: "POST", signal, body: JSON.stringify({...session, view, ...filters}),
+  });
+}
+
+export function updateMemory({projectId, ...session}: MemorySession, edit: MemoryEdit) {
+  return requestJson<MemoryEntry>('/api/projects/' + encodeURIComponent(projectId) + '/memory', {
+    method: "POST", body: JSON.stringify({...session, edit}),
+  });
+}
+
+export function forgetMemory({projectId, ...session}: MemorySession, {actor, updated_at}: MemoryHeader) {
+  return requestJson<void>('/api/projects/' + encodeURIComponent(projectId) + '/memory/forget', {
+    method: "POST", body: JSON.stringify({...session, actor, updated_at}),
+  });
+}
+
 export async function createProject(
   payload: CreateProjectPayload
 ): Promise<ProjectDetailResponse> {
@@ -202,7 +227,7 @@ export async function getProject(projectId: string, signal?: AbortSignal): Promi
 }
 
 export function sendDialog(projectId: string, action: import("../types/api").DialogAction) {
-  const route = "deliver" in action ? "deliver" : "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
+  const route = "queue_action" in action ? "queue" : "deliver" in action ? "deliver" : "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
   const body = "deliver" in action ? {sync: false} :
     "resume" in action ? {sync: false, extra_rework: action.extra_rework} : action;
   return requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
@@ -235,13 +260,14 @@ export async function submitAnswer(
 export async function decideApproval(
   projectId: string,
   approvalId: string,
-  payload: { approved: boolean; approver: string; reason: string }
+  payload: { approved: boolean; approvalToken?: string; reason: string }
 ): Promise<ProjectDetailResponse> {
   return requestJson<ProjectDetailResponse>(
     `/api/projects/${encodeURIComponent(projectId)}/approvals/${encodeURIComponent(approvalId)}`,
     {
       method: "POST",
-      body: JSON.stringify({ ...payload, sync: false }),
+      headers: payload.approvalToken ? {"X-PM-Approval-Token": payload.approvalToken} : {},
+      body: JSON.stringify({ approved: payload.approved, reason: payload.reason, sync: false }),
     }
   );
 }

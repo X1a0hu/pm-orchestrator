@@ -17,7 +17,6 @@ import sys
 import time
 import tomllib
 from contextlib import nullcontext, suppress
-from functools import partial
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from threading import Lock
@@ -33,16 +32,17 @@ from pm_orchestrator.agent_runner import (
     AgentRunner, _ExecutionReport, _REPORT_GUIDANCE, _json, _messages, _phase_for,
 )
 from pm_orchestrator.concurrency import ConcurrencyController
+from pm_orchestrator.cross_review import ReviewBlocked, ReviewSession, adopt_stage, current_binding, observe_model
 from pm_orchestrator.harness_rpc import (
     HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, command_activity,
     is_rate_limit, run_primary,
 )
-from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ToolCallRequest
-from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json
+from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError, PolicyViolationError, ToolCallRequest
+from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json, output_schema
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
 from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
 from pm_orchestrator.workspace import (
-    WorkspaceManager, _IGNORED, _PROTECTED, _linked, _opaque_path, _path_key, _sensitive, _walk_error,
+    WorkspaceManager, in_scope, _IGNORED, _PROTECTED, _linked, _opaque_path, _path_key, _sensitive, _walk_error,
     normalize_relative,
 )
 
@@ -188,7 +188,7 @@ def _env(backend):
         if home := os.getenv("PM_CODEX_HOME") or os.getenv("CODEX_HOME"):
             env["CODEX_HOME"] = home
         _, _, _, env_key = _codex_custom_provider(_codex_home())
-        if env_key and not env_key.upper().startswith(("PROD_", "PM_AUTH_")) and (val := os.getenv(env_key)):
+        if env_key and not env_key.upper().startswith(("PROD_", "PM_AUTH_", "PM_APPROVER")) and (val := os.getenv(env_key)):
             env[env_key] = val
     elif key := os.getenv("GEMINI_API_KEY"):
         env["GEMINI_API_KEY"] = key
@@ -247,7 +247,7 @@ class Sub2APICatalog:
             path += "/v1"
         url = base._replace(path=path + "/models").geturl()
         env_key = str(provider.get("env_key") or "").strip()
-        if env_key.upper().startswith(("PROD_", "PM_AUTH_")):
+        if env_key.upper().startswith(("PROD_", "PM_AUTH_", "PM_APPROVER")):
             raise ValueError("Protected environment variable")
         token = (os.getenv(env_key, "") if env_key else str(provider.get("experimental_bearer_token") or "")).strip()
         if not token:
@@ -354,6 +354,41 @@ def codex_sandbox() -> bool | None:
             return False
 
 
+def selected_backend(binding: m.RoleHarnessBinding) -> HarnessBackend:
+    """Validate options on a selected route before reducing it to a backend ID."""
+    if binding.backend == HarnessBackend.ANTIGRAVITY and binding.effort and not _binary(binding.backend):
+        raise ReviewBlocked("Antigravity 指定思考强度需要安装 agy CLI，已暂停复核。")
+    return binding.backend
+
+
+def check_review_sandbox(backends, *, sandbox=None) -> None:
+    """The web admission path checks login in project_action after this sandbox check."""
+    if HarnessBackend.CODEX not in backends:
+        return
+    result = (sandbox or codex_sandbox)()
+    if result is False:
+        raise ReviewBlocked("Codex 沙箱实测未通过，已暂停复核。请修复隔离环境或重新绑定独立的审查模型。")
+    if result is None and not _binary("codex"):
+        raise ReviewBlocked("未检测到 Codex CLI，已暂停复核。请安装本机引擎或重新绑定独立的审查模型。")
+
+
+def check_review_backends(backends, runner) -> None:
+    """Check the selected routes under the workspace lock, before consuming a retry."""
+    check_review_sandbox(backends)
+    for backend, probe in ((HarnessBackend.CODEX, probe_codex), (HarnessBackend.ANTIGRAVITY, probe_antigravity)):
+        if backend in backends:
+            status = probe()
+            if not status.available or not status.authenticated:
+                raise ReviewBlocked(f"{status.display_name} 不可用，已暂停复核。{status.detail}")
+    if HarnessBackend.CUSTOM_API in backends and runner.llm is None:
+        try:
+            # Resolving and constructing the client sends no requests. Pin it
+            # for this action so execution uses the same checked configuration.
+            runner._api_client()
+        except (OrchestratorError, ValueError, OSError, TypeError, httpx.InvalidURL) as exc:
+            raise ReviewBlocked("自定义 API 配置不可用，已暂停复核。请检查接口设置和 OPENAI_API_KEY。") from exc
+
+
 def probe_codex() -> HarnessStatus:
     path = _binary("codex")
     status = HarnessStatus(backend="codex", display_name="Codex", available=bool(path), authenticated=False,
@@ -444,10 +479,27 @@ def _files(root: Path, *, reject: bool):
                 yield relative, path, stat.S_IMODE(info.st_mode)
 
 
+def _stage_scope(member):
+    """A local engine can inspect every byte copied into its working directory."""
+    tools = getattr(member, "allowed_tools", None)
+    if tools is not None and "read_file" not in tools:
+        return []
+    return getattr(member, "read_scope", None)
+
+
+def _execution_stage(workspace, order):
+    if "list_files" in order.allowed_tools and "read_file" not in order.allowed_tools:
+        return StagingWorkspace(workspace, order.read_scope, list_only=True)
+    return StagingWorkspace(workspace, _stage_scope(order))
+
+
 class StagingWorkspace:
-    def __init__(self, workspace: WorkspaceManager):
+    def __init__(self, workspace: WorkspaceManager, read_scope: list[str] | None = None, *, list_only=False):
+        self.read_scope = read_scope
+        self.list_only = list_only
         self.workspace = workspace
         self.staging_before = {}
+        self.visible_files = []
 
     def __enter__(self):
         self.temp = TemporaryDirectory(prefix="pm-stage-")
@@ -455,6 +507,12 @@ class StagingWorkspace:
         try:
             with self.workspace.lock:
                 for name, source, mode in _files(Path(self.workspace.root_path), reject=False):
+                    if self.read_scope is not None and not in_scope(name, self.read_scope):
+                        continue
+                    if self.list_only:
+                        if len(self.visible_files) < 200:
+                            self.visible_files.append(name)
+                        continue
                     target = self.root / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(source, target)
@@ -504,6 +562,14 @@ class PromotionGate:
             return []
         if not order.write_scope or phase == Phase.RELEASE:
             raise PolicyViolationError("Read-only order changed staging files")
+        if getattr(order, "attempt_id", ""):
+            if "write_file" not in order.allowed_tools and (binary_writes or writes and (
+                    "edit_file" not in order.allowed_tools or writes.keys() - staging_before.keys())):
+                raise PolicyViolationError("工单未授权写回新文件或二进制文件")
+            if deleted and "delete_file" not in order.allowed_tools:
+                raise PolicyViolationError("工单未授权删除文件")
+            if order.read_scope is not None and any(not in_scope(f, order.read_scope) for f in changed):
+                raise PolicyViolationError("变更不在工单读取范围内")
         if phase == Phase.VERIFICATION and deleted:
             raise PolicyViolationError("Verification phase may not delete workspace files")
         permissions = dict(write_scope=order.write_scope, shared_file_owners=spec.shared_file_owners,
@@ -531,6 +597,7 @@ class PromotionGate:
 
 
 class _RequestedOperation(m.StrictModel):
+    criteria_ids: list[str] = Field(default_factory=list)
     tool_name: Literal["deploy_release", "run_command"]
     operation: str = Field(min_length=1)
     target_environment: str = Field(min_length=1)
@@ -553,7 +620,7 @@ class _HandoffReview(m.ReviewReport):
 
 
 def _export_strict_schema(schema_cls):
-    schema = schema_cls.model_json_schema()
+    schema = output_schema(schema_cls)
 
     def normalize(node):
         if isinstance(node, list):
@@ -675,9 +742,10 @@ class _ExternalRunner(AgentRunner):
 
     # The coordinator can prepare the copy before handing a read to a worker.
     readonly_stage: StagingWorkspace | None = None
+    read_scope: list[str] | None = None
 
     def complete_json(self, messages, schema, **kwargs):
-        with (nullcontext(self.readonly_stage) if self.readonly_stage else StagingWorkspace(self.workspace)) as stage:
+        with (nullcontext(self.readonly_stage) if self.readonly_stage else StagingWorkspace(self.workspace, self.read_scope)) as stage:
             result = self._invoke(stage.root, messages, schema, False)
             for name, path, _ in _files(stage.root, reject=True):
                 if hashlib.sha256(path.read_bytes()).hexdigest() != stage.staging_before.pop(name, None):
@@ -759,6 +827,11 @@ class _ExternalRunner(AgentRunner):
             if not isinstance(event, dict):
                 return
             kind = event.get("event") or event.get("type")
+            if kind in {"init", "thread.started", "turn.started", "turn.completed", "result"}:
+                # Only inspect the transport envelope, never structured model output.
+                meta = event.get(kind)
+                meta = meta if isinstance(meta, dict) else event
+                observe_model(meta.get("model") or meta.get("modelId") or event.get("model"))
             if kind in ("error", "turn.failed") and is_rate_limit(event):
                 raise HarnessRateLimit()
             if kind == "result":
@@ -825,23 +898,18 @@ class _ExternalRunner(AgentRunner):
                 raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
 
     def _candidate_regression(self, spec, order, role, snapshot):
-        # The host owns this fixed test, not the read-only reviewer. Never run
-        # a command supplied by a member, or interpret snippets in prose.
-        host = order.model_copy(update={"instance_id": "qa@regression", "allowed_tools": ["run_command"],
-                                       "order_id": f"regression-{order.order_id}"})
-        with StagingWorkspace(self.workspace) as candidate:
-            result = self.workspace.run_command("python -m pytest -q -rs", project_id=spec.project_id,
-                work_order=host, role=role, policy=self.policy, artifact_version=snapshot,
-                timeout_seconds=180, candidate_copy=candidate.root)
-            if (self.workspace.compute_snapshot() != snapshot
-                    or WorkspaceManager(candidate.root).capture_file_hashes() != candidate.staging_before):
-                raise OrchestratorError("回归检查期间候选内容发生变化，测试结果不可用于验收")
-            return result
+        # The host may schedule only this fixed check. Reuse the current lease so
+        # a restricted QA or answer order cannot gain a command via a second identity.
+        result = self.workspace.run_command("python -m pytest -q -rs", project_id=spec.project_id,
+            work_order=order, role=role, policy=self.policy, artifact_version=snapshot, timeout_seconds=180)
+        return result.model_copy(update={"criteria_ids": order.criteria_ids})
 
     def _stage_execution(self, stage, spec, order, role, latest_baseline=None, regression=None):
         phase = order.phase or _phase_for(role, order)
         allowed = set(self.policy.resolve_effective_tools(role, phase, work_order=order)) & set(order.allowed_tools)
-        writable = bool(order.write_scope) and phase != Phase.RELEASE
+        self._check_grant(order)
+        writable = bool(order.write_scope and allowed.intersection({"edit_file", "write_file", "delete_file", "move_file"}))
+        writable = writable and phase != Phase.RELEASE
         messages = _messages(role,
             "你正在本机 Agent 的隔离工作目录中。effective_tools 是工单的逻辑能力，按以下映射使用本机原生工具。"
             "list_files/read_file/search_files/diff_file 对应通过 exec_command 等终端工具调用 ls、rg、"
@@ -853,7 +921,8 @@ class _ExternalRunner(AgentRunner):
             "非阻塞事项不用等待其他成员。"
             "确有交付依赖时才设置 blocks_current_order=true，suggested_role_id 填对应角色或成员实例。"
             "在隔离副本内完成当前工单，未经授权不得发布或执行高风险操作。"
-            "requested_operations 默认留空，仅在任务需要且已列入 effective_tools 时申请受控操作。"
+            "有 run_command 权限的开发成员须用 requested_operations 申请宿主在最终版本运行自测，"
+            "本机副本中的自测仅作参考。每项操作必须在 effective_tools 内，criteria_ids 标明实际覆盖的验收项。"
             "target_environment 必须是准确的环境 ID，隔离测试用 isolated，不写环境描述。"
             "仅具备 run_command 权限的验证者可填写 proposed_verification_commands，"
             "每项只含一条可自动退出的独立命令，不含说明、Markdown、命令串、常驻服务或交互步骤。"
@@ -862,14 +931,16 @@ class _ExternalRunner(AgentRunner):
             "QA 不能把验证请求再转交给自己。缺少授权或环境导致无法核实本工单必验项时必须报告阻断。"
             "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。"
             + _REPORT_GUIDANCE,
-            spec=spec, work_order=order,
+            spec=spec, work_order=order, context_notes=order.context_notes, changeset=self._review_changes(order),
             phase=phase, latest_baseline=latest_baseline, host_regression=regression,
+            visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
             effective_tools=sorted(allowed), writable=writable)
         return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
 
     def run_member_execution(self, *, spec, work_order, role, approvals=None, approval_requests=None,
                              latest_baseline=None, prepared=None):
         order = work_order
+        self._check_grant(order)
         if (order.project_id, order.spec_version, order.role_id) != (spec.project_id, spec.version, role.id):
             raise PolicyViolationError("工单上下文不匹配")
         phase = order.phase or _phase_for(role, order)
@@ -908,12 +979,14 @@ class _ExternalRunner(AgentRunner):
             regression = None
             contract = spec.preservation_contract
             if (phase == Phase.VERIFICATION and role.id == "qa" and not order.write_scope
-                    and "run_command" not in allowed and contract and
-                    any(re.search(r"\bpytest\b", check) for check in contract.baseline_checks)
+                    and not order.answer_for and order.read_scope is None and "run_command" in allowed
+                    and (order.allowed_commands is None or "python -m pytest -q -rs" in order.allowed_commands)
+                    and (order.allowed_environments is None or "isolated" in order.allowed_environments)
+                    and contract and "python -m pytest -q -rs" in contract.regression_checks
                     and any(name.startswith("tests/") and name.endswith(".py") for name in base)):
                 regression = self._candidate_regression(spec, order, role, snapshot)
                 commands.append(regression)
-            with (nullcontext(prepared[0]) if prepared else StagingWorkspace(self.workspace)) as stage:
+            with (nullcontext(prepared[0]) if prepared else _execution_stage(self.workspace, order)) as stage:
                 try:
                     report = (prepared[1].result() if prepared else
                               self._stage_execution(stage, spec, order, role, latest_baseline, regression))
@@ -926,24 +999,26 @@ class _ExternalRunner(AgentRunner):
                     if commands:
                         raise
                     raise StagedRateLimit() from exc
+                self._check_grant(order)
                 PromotionGate.promote(stage.root, stage.staging_before, self.workspace, base, order, spec, phase)
-            for op in report.requested_operations:
-                if op.tool_name == "run_command" and self._defer_verification(
-                        order, role, phase, allowed, op.operation, op.target_environment):
-                    deferred = True
-                    continue
-                if op.tool_name not in allowed:
-                    raise PolicyViolationError(f"未授权的操作: {op.tool_name}")
-                self.policy.check_operation(**op.model_dump(), project_id=order.project_id, work_order=order,
-                    role=role, phase=phase, artifact_version=self.workspace.compute_snapshot())
-                if op.tool_name == "run_command":
-                    execute("run_command", dict(command=op.operation, target_environment=op.target_environment))
-            if not verifier and report.proposed_verification_commands:
-                # Execution roles never run the verification list on the host.
-                deferred |= any(self._defer_verification(order, role, phase, allowed, command)
-                                for command in report.proposed_verification_commands)
-            if verifier:
-                if report.proposed_verification_commands:
+            try:
+                for op in report.requested_operations:
+                    if op.tool_name == "run_command" and self._defer_verification(
+                            order, role, phase, allowed, op.operation, op.target_environment):
+                        deferred = True
+                        continue
+                    if op.tool_name not in allowed:
+                        raise PolicyViolationError(f"未授权的操作: {op.tool_name}")
+                    self.policy.check_operation(**op.model_dump(exclude={"criteria_ids"}), project_id=order.project_id,
+                        work_order=order, role=role, phase=phase, artifact_version=self.workspace.compute_snapshot())
+                    if op.tool_name == "run_command":
+                        execute("run_command", dict(command=op.operation, target_environment=op.target_environment,
+                                                    criteria_ids=op.criteria_ids))
+                if not verifier:
+                    # Execution roles never run the verification list on the host.
+                    deferred |= any(self._defer_verification(order, role, phase, allowed, command)
+                                    for command in report.proposed_verification_commands)
+                elif report.proposed_verification_commands:
                     verified_snapshot = self.workspace.compute_snapshot()
                     for command in report.proposed_verification_commands:
                         if not command.strip():
@@ -952,10 +1027,22 @@ class _ExternalRunner(AgentRunner):
                             deferred = True
                             continue
                         execute("run_command", dict(command=command))
-                    if all(c.exit_code == 0 for c in commands) and self.workspace.compute_snapshot() == verified_snapshot:
+                    if commands and self.workspace.compute_snapshot() == verified_snapshot:
                         observed = verified_snapshot
-                elif (not order.write_scope and (not commands or regression and regression.exit_code == 0)
-                      and self.workspace.compute_snapshot() == snapshot):
+            except PolicyViolationError as exc:
+                if not commands or isinstance(exc, CandidateChangedError):
+                    raise
+                # Stop at a denial, preserving all preceding host receipts. A
+                # revoked lease or a changed candidate still aborts the attempt.
+                self._check_grant(order)
+                issues.append(f"操作被策略拒绝：{exc}")
+            if verifier and not report.proposed_verification_commands:
+                if commands:
+                    observed = self.workspace.compute_snapshot()
+                elif (not order.write_scope and self.workspace.compute_snapshot() == snapshot
+                      and (self.review_evidence or "read_file" in allowed and stage.staging_before
+                           or "diff_file" in allowed and (changes := self._review_changes(order))
+                           and any(p.unified_diff for p in changes.patches))):
                     observed = snapshot
         return self._finish_execution(report, order, role, spec, phase, verifier, snapshot,
             self.workspace.compute_snapshot(), self.workspace.diff_since_snapshot(base), commands, issues, observed,
@@ -1070,7 +1157,8 @@ class RoutingAgentRunner:
 
     def _review_runner(self, project_id, orders, snapshot, *, member=None):
         if not self._review_attachment:
-            return self._runner(project_id, member)
+            verify = member is None or (member.phase == Phase.VERIFICATION and not member.answer_for)
+            return self._runner(project_id, member, review=verify)
         original, expected, bundle = self._review_attachment
         matched = [o for o in orders if o.order_id == original.order_id]
         if (project_id != original.project_id or snapshot != expected or len(matched) != 1
@@ -1079,7 +1167,7 @@ class RoutingAgentRunner:
                 or matched[0].allowed_tools != original.allowed_tools):
             raise PolicyViolationError("只读验收附件与工单或候选快照不匹配")
         bundle.validate(self.workspace, self.harness_config, matched[0], expected)
-        runner = self._runner(project_id, member)
+        runner = self._runner(project_id, member, review=True)
         if not isinstance(runner, CodexHarnessRunner):
             raise PolicyViolationError("当前执行引擎不支持只读验收附件")
         runner.review_evidence = bundle, expected
@@ -1106,25 +1194,59 @@ class RoutingAgentRunner:
         return next((level for level in reversed(levels[:levels.index(cap) + 1])
                      if level in self._codex_efforts and level != "none"), effort)
 
-    def _runner(self, project_id, member=None, *, chat=False):
+    def model_bindings(self, member=None, orders=(), *, attachment=False):
+        """Yield pinned routes in order. Only configured reviewers may receive the diff."""
+        config = self.harness_config
+        primary = (config.resolve(member.role_id, member.instance_id) if member else
+                   config.role_bindings.get("review") or config.resolve("pm"))
+        reviewers = [o for o in orders if o.phase == Phase.VERIFICATION and not o.answer_for]
+        alternates = ["review", *(o.role_id for o in reviewers), "pm", *(o.instance_id for o in reviewers)]
+        candidates = [primary, *(config.role_bindings[key] for key in alternates if key in config.role_bindings),
+                      config.default_binding()]
+        seen = set()
+        for binding in candidates:
+            if (attachment or self._review_attachment) and binding.backend != HarnessBackend.CODEX:
+                continue
+            model = (binding.model or "").strip()
+            if not model and binding.backend == HarnessBackend.CUSTOM_API:
+                if self.llm is not None:
+                    model = getattr(getattr(self.llm, "config", None), "model", None)
+                else:
+                    configured = self.config_store.view(self.workspace.root_path)
+                    model = configured.model if configured.configured else None
+            elif not model and binding.backend == HarnessBackend.CODEX:
+                model = _codex_settings(_codex_home())[0]
+            if (binding.backend, model) not in seen:
+                seen.add((binding.backend, model))
+                yield binding.model_copy(update={"model": model or None})
+
+    def _api_client(self):
+        with self._settings_lock:
+            if self.llm is None:
+                self.llm = OpenAICompatibleClient(self.config_store.resolve(self.workspace.root_path))
+                self._owns_llm = True
+            return self.llm
+
+    def _runner(self, project_id, member=None, *, chat=False, review=False):
         checkpoint()
         actor = member.instance_id if member else "pm"
         role_id = member.role_id if member else "pm"
-        binding = self.harness_config.resolve(role_id, actor)
+        dedicated = self.harness_config.role_bindings.get("review") if review and member is None else None
+        binding = current_binding() or dedicated or self.harness_config.resolve(role_id, actor)
+        if review:
+            # A new delivery can change reviewer eligibility. Check the exact
+            # route before staging files or handing the engine a prompt.
+            check_review_sandbox({binding.backend})
 
         def emit(kind, actor, payload):
             if self.event_sink:
                 self.event_sink(m.ProjectEvent(project_id=project_id, event_type=kind, actor=actor, payload=payload))
 
         if binding.backend == HarnessBackend.CUSTOM_API:
-            with self._settings_lock:
-                if self.llm is None:
-                    self.llm = OpenAICompatibleClient(self.config_store.resolve(self.workspace.root_path))
-                    self._owns_llm = True
             def activity(summary):
                 emit("harness.activity", actor, dict(backend="custom_api", summary=summary))
 
-            client = _ModelOverride(self.llm, binding, self.concurrency, self.pm_backend, chat, activity)
+            client = _ModelOverride(self._api_client(), binding, self.concurrency, self.pm_backend, chat, activity)
             return AgentRunner(client, self.policy, self.workspace, **self.options)
         cls = CodexHarnessRunner if binding.backend == HarnessBackend.CODEX else AntigravityHarnessRunner
 
@@ -1132,6 +1254,8 @@ class RoutingAgentRunner:
                    effort=self._role_effort(binding, role_id, actor), service_tier=binding.service_tier,
                    timeout_seconds=self.timeout_seconds, total_timeout_seconds=self.total_timeout_seconds, **self.options)
         runner.concurrency, runner.pm_backend, runner.chat = self.concurrency, self.pm_backend, chat
+        if member:
+            runner.read_scope = _stage_scope(member)
         return runner
 
     def discussion(self, pid, role_id, actor, messages, schema, images, session_id):
@@ -1165,7 +1289,7 @@ class RoutingAgentRunner:
     def prepare_reviewer(self, stack, spec, member):
         runner = self._runner(spec.project_id, member)
         if isinstance(runner, _ExternalRunner):
-            runner.readonly_stage = stack.enter_context(StagingWorkspace(self.workspace))
+            runner.readonly_stage = stack.enter_context(StagingWorkspace(self.workspace, _stage_scope(member)))
         return runner.run_member_spec_review
 
     def can_stage(self, order):
@@ -1188,10 +1312,18 @@ class RoutingAgentRunner:
         if self._review_attachment:
             raise PolicyViolationError("验收附件不能用于并行开发工单")
         # Do not take the coordinator's workspace lock on a worker thread.
-        runner = self._runner(spec.project_id, order)
-        stage = stack.enter_context(StagingWorkspace(self.workspace))
-        future = submit(runner._stage_execution, stage, spec, order.model_copy(deep=True), role)
-        return future, partial(runner.run_member_execution, prepared=(stage, future))
+        session = ReviewSession(binding=next(self.model_bindings(order)))
+        with session.active():
+            runner = self._runner(spec.project_id, order)
+            runner._check_grant(order)
+            stage = stack.enter_context(_execution_stage(self.workspace, order))
+            future = submit(runner._stage_execution, stage, spec, order.model_copy(deep=True), role)
+
+        def finish(**kwargs):
+            adopt_stage(session)
+            return runner.run_member_execution(prepared=(stage, future), **kwargs)
+
+        return future, finish
 
     def run_member_execution(self, **kwargs):
         order = kwargs["work_order"]

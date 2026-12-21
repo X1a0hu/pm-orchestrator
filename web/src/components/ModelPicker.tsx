@@ -208,6 +208,8 @@ export function ModelDialog({ engines, config, roles, workspace, initialRole, se
             {targets.map(id => <option key={id} value={id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
           </select>
         </label>
+        <span className="field-helper">完整流程中，QA 和 PM 终审须独立于被审代码的作者。请为开发与审查分别指定模型，使用同一模型的其他引擎仍视为同一作者。</span>
+        {target === "review" && <span className="field-helper">代码终审可单独指定模型，项目经理仍可使用原模型讨论和规划。QA 与作者模型冲突时也可选用此模型。</span>}
         {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
         <label className="field field-label">执行引擎
           <select className="select" disabled={running || !engines} value={target && !binding ? "" : backend}

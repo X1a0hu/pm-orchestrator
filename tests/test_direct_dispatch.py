@@ -58,7 +58,7 @@ def team(tmp_path, monkeypatch):
                 criteria_claimed=order.criteria_ids, summary="已核对")
             evidence = m.VerificationEvidence(evidence_id="qa-check", produced_by=order.instance_id,
                 project_id=order.project_id, role_id="qa", snapshot_hash=snapshot, artifact_version=snapshot,
-                criteria_ids=order.criteria_ids, passed=True, summary="文案正确")
+                criteria_ids=order.criteria_ids, passed=True, summary="文案正确", check_kind="static_inspection")
             # The next plan deliberately provides no independent evidence on the same files.
             return delivery, [evidence] if order.spec_version == 1 else []
 

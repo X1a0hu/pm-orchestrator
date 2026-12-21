@@ -304,8 +304,8 @@ def test_unaddressable_entries_are_audited_but_never_copied(tmp_path, raw):
 
 
 def test_mixed(fakes):
-    config = m.ProjectHarnessConfig(default_backend="codex", role_bindings={
-        "ui": {"backend": "antigravity"}, "implementer": {"backend": "codex"},
+    config = m.ProjectHarnessConfig(default_backend="codex", default_model="reviewer", role_bindings={
+        "ui": {"backend": "antigravity", "model": "flash"}, "implementer": {"backend": "codex", "model": "coder"},
         "implementer-frontend": {"backend": "antigravity", "model": "flash"}})
     releases = []
 
@@ -353,6 +353,8 @@ def test_command_resume_without_cli(tmp_path, monkeypatch):
         snapshot = pm.workspace.compute_snapshot()
         order = m.WorkOrder(order_id="o", project_id="p", instance_id="qa", role_id="qa", title="test",
             goal="test", spec_version=1, phase="verification", allowed_tools=["run_command"], base_snapshot=snapshot)
+        order.status = m.WorkOrderStatus.IN_PROGRESS
+        pm.policy.issue(order)
         with pytest.raises(ApprovalRequiredError) as exc:
             pm.policy.check_operation(project_id="p", work_order=order, role=role, tool_name="run_command",
                 operation="echo approved", target_environment="production", artifact_version=snapshot)
@@ -366,6 +368,7 @@ def test_command_resume_without_cli(tmp_path, monkeypatch):
         (tmp_path / "changed").touch()
         with pytest.raises(PolicyViolationError):
             pm.runner.run_member_execution(**args)
+        pm.policy.revoke(order, "done")
 
 
 def test_search_and_sanitization(tmp_path, monkeypatch):

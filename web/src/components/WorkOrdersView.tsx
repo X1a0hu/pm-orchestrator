@@ -59,12 +59,8 @@ export function WorkOrdersView({
     filtered[0] ??
     null;
 
-  const latestDeliverable =
-    activeOrder && detail
-      ? [...detail.deliverables]
-          .reverse()
-          .find((item) => item.order_id === activeOrder.order_id) ?? null
-      : null;
+  const submissions = (detail?.deliverables ?? []).filter(d => d.order_id === activeOrder?.order_id).reverse();
+  const latestDeliverable = submissions[0];
 
   return (
     <section className="main-stage" aria-label="工单与进度总览">
@@ -257,6 +253,16 @@ export function WorkOrdersView({
 
               {latestDeliverable ? (
                 <>
+                  <p className="page-desc">{latestDeliverable.summary}</p>
+                  {submissions.length > 1 && <details className="order-submissions">
+                    <summary>历次交付 · 共 {submissions.length} 次</summary>
+                    {submissions.map((d, index) => <section key={d.attempt_id || index}>
+                      <p><strong>第 {submissions.length - index} 次</strong> · 快照 {shortHash(d.result_snapshot)}</p>
+                      <p>{d.summary}</p>
+                      {d.unresolved_issues.length > 0 && <p>未决事项 · {d.unresolved_issues.join("、")}</p>}
+                      {d.attempt_id && <small className="mono-xs">{d.attempt_id}</small>}
+                    </section>)}
+                  </details>}
                   <div className="drawer-section-label">
                     最新交付物 · 改动文件：
                     <span className="mono-xs">

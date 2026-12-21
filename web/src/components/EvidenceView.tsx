@@ -1,5 +1,7 @@
 import type { ProjectDetailResponse } from "../types/api";
 import { formatTime, shortHash, statusLabel } from "../utils/format";
+import { ExecutionLedger } from "./ExecutionLedger";
+import { criterionLabel, modelSource, staleReview, verificationLabel } from "../utils/verification";
 import { MenuIcon } from "./Icons";
 
 interface EvidenceViewProps {
@@ -12,6 +14,7 @@ export function EvidenceView({
   onOpenMobileSidebar,
 }: EvidenceViewProps) {
   const review = detail?.view.latest_review ?? null;
+  const stale = !!detail && staleReview(detail);
   const evidence = detail?.evidence ?? [];
   const approvalRequests = detail?.approval_requests ?? [];
   const decisionsById = new Map(
@@ -34,7 +37,7 @@ export function EvidenceView({
           <div className="stage-title-stack">
             <span className="stage-title">证据与审批</span>
             <span className="stage-subtitle">
-              所有通过结论均强绑定当前候选代码快照，旧快照绿灯自动作废
+              按验收项查看验证方式、代码快照、实际执行模型与工单权限
             </span>
           </div>
         </div>
@@ -60,16 +63,20 @@ export function EvidenceView({
                         ? review.summary
                         : "尚未产出终审报告，待工单执行与验证完成后自动生成。"}
                     </p>
+                    {stale && <p className="field-helper field-helper--error" role="status">候选代码、规格或执行轮次已变化，下方为历史记录。</p>}
+                    {review?.model_identity && <p className="field-helper">终审模型 {modelSource(review.model_identity)}</p>}
+                    {!!review?.author_models?.length && <p className="field-helper">代码作者 {review.author_models.join("、")}</p>}
+                    {!!review?.blocking_reasons?.length && <ul>{review.blocking_reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>}
                   </div>
                   {review ? (
                     <span
                       className={
-                        review.verdict === "accepted"
+                        !stale && detail.view.code_accepted && review.verdict === "accepted"
                           ? "chip chip--ok"
                           : "chip chip--bad"
                       }
                     >
-                      {statusLabel(review.verdict)}
+                      {verificationLabel(detail)}
                     </span>
                   ) : null}
                 </div>
@@ -90,7 +97,7 @@ export function EvidenceView({
                           <tr
                             key={item.criterion_id}
                             className={
-                              item.status === "verified"
+                              !stale && item.status === "verified"
                                 ? "row--plus"
                                 : item.status === "failed"
                                 ? "row--minus"
@@ -101,20 +108,20 @@ export function EvidenceView({
                             <td>
                               <span
                                 className={
-                                  item.status === "verified"
+                                  !stale && item.status === "verified"
                                     ? "chip chip--ok"
                                     : item.status === "failed"
                                     ? "chip chip--bad"
                                     : "chip"
                                 }
                               >
-                                {statusLabel(item.status)}
+                                {stale ? "历史记录" : criterionLabel(item)}
                               </span>
                             </td>
                             <td className="mono-xs">
                               {item.evidence_ids.join(", ") || "无"}
                             </td>
-                            <td>{item.notes || "已对照当前快照核验"}</td>
+                            <td>{item.notes || (item.status === "verified" ? "已记录检查结果" : "尚无通过依据")}</td>
                           </tr>
                         ))}
                       </tbody>
@@ -122,6 +129,8 @@ export function EvidenceView({
                   </div>
                 ) : null}
               </div>
+
+              <ExecutionLedger detail={detail}/>
 
               {detail.baseline_runs.length > 0 && <section className="panel-card panel-card-pad">
                 <h2 className="ask-card-title">改动前基线测试记录</h2>
@@ -192,13 +201,16 @@ export function EvidenceView({
                       <tbody>
                         {evidence.map((ev) => {
                           const fresh =
-                            !ev.stale &&
-                            ev.snapshot_hash === detail.view.current_snapshot;
+                            !detail.candidate_changed && !ev.stale && ev.snapshot_hash === detail.view.current_snapshot &&
+                            (!ev.attempt_id || detail.view.work_orders.some(o => o.attempt_id === ev.attempt_id &&
+                              o.order_id === ev.order_id && detail.current_order_ids?.includes(o.order_id)));
                           return (
                             <tr key={ev.evidence_id}>
-                              <td className="mono-xs">{ev.evidence_id}</td>
+                              <td className="mono-xs">{ev.evidence_id}<div className="field-helper">{ev.criteria_ids.join("、")}</div></td>
                               <td>
                                 <div className="mono-xs">{ev.produced_by}</div>
+                                <div className="field-helper">{modelSource(ev.model_identity)}</div>
+                                {ev.attempt_id && <code className="mono-xs" title={ev.attempt_id}>{shortHash(ev.attempt_id)}</code>}
                                 <div className="stage-subtitle">
                                   {ev.role_id}
                                   <span className="chip">{ev.check_kind === "command_verification" ? "命令实测" : "静态检查"}</span>
@@ -213,18 +225,18 @@ export function EvidenceView({
                                     fresh ? "chip chip--accent" : "chip"
                                   }
                                 >
-                                  {fresh ? "当前快照有效" : "旧快照已失效"}
+                                  {fresh ? "当前记录" : "历史记录"}
                                 </span>
                               </td>
                               <td>
                                 <span
                                   className={
-                                    ev.passed
+                                    !fresh || ev.inconclusive ? "chip" : ev.passed
                                       ? "chip chip--ok"
                                       : "chip chip--bad"
                                   }
                                 >
-                                  {ev.passed ? "通过" : "失败"}
+                                  {ev.inconclusive ? "未验证" : ev.passed ? "通过" : "失败"}
                                 </span>
                               </td>
                               <td>

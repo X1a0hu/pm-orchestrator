@@ -4,6 +4,14 @@ import type { ProjectDetailResponse, ProjectEvent } from "../types/api";
 function appendEvents(detail: ProjectDetailResponse, added: ProjectEvent[]) {
   const next = {...detail, events: detail.events.concat(added)};
   for (const {event_type, payload} of added) {
+    if (event_type === "queue.changed") {
+      next.queueSyncing = true;
+      if (payload?.action === "pause") {
+        next.pending_turns = next.pending_turns?.map(item => ({...item, paused: true}));
+      } else if (payload?.action === "cancel" || payload?.action === "sent") {
+        next.pending_turns = next.pending_turns?.filter(item => item.queued_id !== payload.queued_id);
+      }
+    }
     if (event_type === "delivery.progress" && payload?.status === "running" &&
         typeof payload.stage === "string" && typeof payload.summary === "string") {
       next.delivery = {stage: payload.stage, summary: payload.summary, status: "running",
@@ -93,14 +101,32 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     }, delay);
   }
 
-  function publish(next: ProjectDetailResponse) {
+  function publish(next: ProjectDetailResponse, fromRead = false) {
+    // A reused project ID must never inherit a previous session's message or queue cursors.
+    if (snapshot && ((snapshot.created_at && next.created_at && snapshot.created_at !== next.created_at) ||
+      (snapshot.workspace_path && next.workspace_path && snapshot.workspace_path !== next.workspace_path))) {
+      return fromRead ? stream.onClosed() : schedule();
+    }
+    function staleQueue() {
+      if (!fromRead) return schedule();
+      // Repeated stale reads should back off like other transient failures.
+      failures++;
+      watchProgress();
+    }
     // Activity may have arrived while the server was preparing this snapshot.
     const seq = next.events.at(-1)?.seq ?? 0;
     if (snapshot && (snapshot.events.at(-1)?.seq ?? 0) > seq) {
-      next = appendEvents(next, snapshot.events.filter(event => event.seq > seq));
+      const newer = snapshot.events.filter(event => event.seq > seq);
+      // An old response cannot recover a newly added turn from the text-free event,
+      // and its activity flags could trigger another send of a paused or cancelled turn.
+      if (newer.some(event => event.event_type === "queue.changed")) return staleQueue();
+      next = appendEvents(next, newer);
     }
     // A slow GET or a 202 acknowledgement can predate a message already streamed.
     if (snapshot && (snapshot.messages?.length ?? 0) > (next.messages?.length ?? 0)) {
+      if (snapshot.messages.slice(next.messages?.length ?? 0).some(m => m.role === "user" && m.metadata.queued_id)) {
+        return staleQueue();
+      }
       next = {...next, messages: snapshot.messages};
     }
     const prev = snapshot;
@@ -126,9 +152,9 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     try {
       const next = await getProject(id, signal);
       if (signal.aborted) return;
-      if (revision === before) publish(next);
+      if (revision === before) publish(next, true);
       else schedule();
-      if (!unsubscribe && typeof EventSource !== "undefined") {
+      if (!signal.aborted && !unsubscribe && typeof EventSource !== "undefined") {
         lastFrame = Date.now();
         unsubscribe = subscribeProjectEvents(id, next.events.at(-1)?.seq ?? 0, next.messages?.length ?? 0, stream);
       }
@@ -206,6 +232,13 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
         return;
       }
       snapshot = {...snapshot, messages: [...messages, message]};
+      // Message and event cursors resume independently. A receipt can arrive first.
+      if (message.role === "user" && typeof message.metadata.queued_id === "string") {
+        snapshot.queueSyncing = true;
+        snapshot.pending_turns = snapshot.pending_turns?.filter(item => item.queued_id !== message.metadata.queued_id);
+        revision++;
+        schedule();
+      }
       handlers.onDetail(snapshot);
     },
     onEvent(event) {
@@ -216,6 +249,15 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       if (event.seq <= cursor) return;
       if (event.seq !== cursor + 1) return schedule();
       queued.push(event);
+      if (event.event_type === "queue.changed") {
+        // Invalidate in-flight writes and reads now, before the debounced GET.
+        const seq = snapshot.events.at(-1)?.seq ?? 0;
+        snapshot = appendEvents(snapshot, queued.filter(item => item.seq > seq));
+        queued = [];
+        revision++;
+        handlers.onDetail(snapshot);
+        return schedule();
+      }
       const incremental = event.event_type === "harness.activity" || event.event_type === "conversation.read" ||
         (event.event_type === "delivery.progress" && event.payload?.status === "running" && snapshot.executing);
       schedule(!incremental);

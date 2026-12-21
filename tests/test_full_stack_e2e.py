@@ -18,6 +18,7 @@ from pm_orchestrator.models import (
     ExternalOpStatus,
     HelpRequest,
     InterfaceContract,
+    ProjectHarnessConfig,
     Proposal,
     RequirementBrief,
     ReviewDecision,
@@ -30,6 +31,12 @@ from pm_orchestrator.models import (
     UnifiedSpec,
 )
 from pm_orchestrator.orchestrator import create_orchestrator
+
+
+SCRIPTED_MODELS = ProjectHarnessConfig(default_model="fixture-writer", role_bindings={
+    "qa": {"backend": "custom_api", "model": "fixture-reviewer"},
+    "pm": {"backend": "custom_api", "model": "fixture-reviewer"},
+})
 
 
 class _ContractScenarioLLM:
@@ -481,7 +488,8 @@ class _DevOpsApprovalScenarioLLM:
                     criteria_statuses=[
                         CriterionStatus(criterion_id="AC1", status="verified", evidence_ids=fresh_ids)
                     ],
-                    blocking_reasons=["等待生产发布人工审批"] if has_blocked_release else [],
+                    blocking_reasons=[o["blocked_reason"] for o in payload["work_orders"]
+                                      if o["role_id"] == "devops" and o["status"] == "blocked"],
                     code_accepted=True,
                     deployed_to_production=not has_blocked_release,
                 ).model_dump()
@@ -533,7 +541,7 @@ class _DevOpsApprovalScenarioLLM:
                         id="c-qa",
                         name="run_command",
                         arguments={
-                            "command": f'"{py}" -c "print(\'ALL_GREEN\')"',
+                            "command": f'"{py}" -c "from backend.service import OK; from frontend.app import READY; assert OK and READY"',
                             "target_environment": "isolated",
                         },
                     )
@@ -560,7 +568,7 @@ class _DevOpsApprovalScenarioLLM:
 
 
 def test_full_stack_contract_negotiation_and_real_qa_execution(tmp_path: Path) -> None:
-    orch = create_orchestrator(tmp_path, llm=_ContractScenarioLLM())
+    orch = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=_ContractScenarioLLM())
     view = orch.start_project("跨前后端新增按 tag 查询条目接口与展示页", project_id="proj-e2e-contract")
 
     assert view.status == "completed"
@@ -589,7 +597,7 @@ def test_full_stack_midrun_devops_help_and_production_approval_resume(tmp_path: 
             environment=kwargs["target_environment"],
         )
 
-    orch = create_orchestrator(tmp_path, llm=_DevOpsApprovalScenarioLLM(), release_executor=release_executor)
+    orch = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=_DevOpsApprovalScenarioLLM(), release_executor=release_executor)
     paused = orch.start_project("实现服务并发布上线", project_id="proj-e2e-devops")
 
     assert paused.status == "waiting_approval"
@@ -602,7 +610,7 @@ def test_full_stack_midrun_devops_help_and_production_approval_resume(tmp_path: 
     assert (tmp_path / "backend" / "service.py").is_file()
 
     # Simulate process restart with a brand new orchestrator pointing to the same workspace & SQLite DB
-    restarted = create_orchestrator(tmp_path, llm=_DevOpsApprovalScenarioLLM(), release_executor=release_executor)
+    restarted = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=_DevOpsApprovalScenarioLLM(), release_executor=release_executor)
     approval = paused.pending_approvals[0]
     resumed = restarted.approve_and_resume(
         "proj-e2e-devops",
@@ -688,7 +696,7 @@ def _seed_package(root):
 def test_brownfield_explore_edit_real_pytest_and_patch(tmp_path):
     _seed_package(tmp_path)
     llm = _BrownfieldLLM()
-    orch = create_orchestrator(tmp_path, llm=llm)
+    orch = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=llm)
     view = orch.start_project("修复已有查询接口的空列表状态码", project_id="brown")
     assert view.code_accepted and view.status == "completed"
     assert llm.explored == {"pm", "implementer-backend", "implementer-frontend"}
@@ -703,11 +711,11 @@ def test_brownfield_explore_edit_real_pytest_and_patch(tmp_path):
 def test_brownfield_restart_restores_first_attempt(tmp_path):
     _seed_package(tmp_path)
     llm = _BrownfieldLLM(pause=True)
-    orch = create_orchestrator(tmp_path, llm=llm)
+    orch = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=llm)
     initial = orch.workspace.compute_snapshot()
     paused = orch.start_project("修复已有查询接口", project_id="resume")
     assert paused.status == "waiting_approval"
-    restarted = create_orchestrator(tmp_path, llm=llm)
+    restarted = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=llm)
     view = restarted.approve_and_resume("resume", paused.pending_approvals[0].approval_id,
                                        approved=True, approver="owner")
     assert view.status == "completed"
@@ -721,7 +729,7 @@ def test_brownfield_restart_restores_first_attempt(tmp_path):
 
 def test_drift_during_final_review_blocks_acceptance(tmp_path):
     _seed_package(tmp_path)
-    orch = create_orchestrator(tmp_path, llm=_BrownfieldLLM(drift=tmp_path / "concurrent"))
+    orch = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=_BrownfieldLLM(drift=tmp_path / "concurrent"))
     view = orch.start_project("修复已有查询接口", project_id="drift")
     assert view.status == "blocked" and not view.code_accepted
     assert view.current_snapshot == orch.workspace.compute_snapshot()
@@ -732,7 +740,7 @@ def test_truncated_review_explores_only_with_bounded_read_tools(tmp_path):
     class LargeReview(_BrownfieldLLM):
         def chat_with_tools(self, messages, tools=None, **kwargs):
             context = json.loads(messages[1]["content"])
-            if "changeset" in context:
+            if "changeset" in context and "work_order" not in context:
                 assert {t["function"]["name"] for t in tools} == {
                     "diff_file", "search_files", "list_files", "read_file"}
                 return LLMChatResponse(tool_calls=[
@@ -743,7 +751,7 @@ def test_truncated_review_explores_only_with_bounded_read_tools(tmp_path):
     _seed_package(tmp_path)
     (tmp_path / "backend/api.py").write_text("#" + "a" * 14000 + "\ndef query_items():\n    return 404\n")
     llm = LargeReview()
-    view = create_orchestrator(tmp_path, llm=llm).start_project("修复查询", project_id="large")
+    view = create_orchestrator(tmp_path, harness_config=SCRIPTED_MODELS, llm=llm).start_project("修复查询", project_id="large")
     assert view.status == "completed"
     review = llm.reviews[-1]
     assert review["changeset"]["truncated"]

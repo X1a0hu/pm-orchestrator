@@ -275,7 +275,11 @@ test("role settings include target plugins and previously bound roles, with inde
   assert.equal(fetch.mock.calls[0].arguments[0], "/api/roles?workspace=%2Fa%20b");
   const initial = {default_backend: "codex", role_bindings: {removed: {backend: "codex"}}};
   const next = updateModel(initial, "custom", "custom_api", "model", {effort: "high"});
-  assert.deepEqual(roleTargets(roles, next), ["custom", "pm", "removed"]);
+  assert.deepEqual(roleTargets(roles, next), ["custom", "pm", "review", "removed"]);
+  const withReviewer = updateModel(next, "review", "antigravity", "independent");
+  assert.deepEqual(roleTargets(roles, withReviewer), ["custom", "pm", "review", "removed"]);
+  assert.equal(withReviewer.role_bindings.review.model, "independent");
+  assert.equal(withReviewer.role_bindings.pm, undefined);
   assert.equal(next.role_bindings.custom.effort, "high");
   assert.deepEqual(updateModel(next, "custom", ""), initial);
   assert.equal(initial.role_bindings.custom, undefined);
@@ -283,6 +287,103 @@ test("role settings include target plugins and previously bound roles, with inde
 
 const message = seq => ({seq, message: {project_id: "demo", message_id: "m" + seq, actor: "pm", role: "pm",
   kind: "chat", created_at: "2026-12-20T16:00:00Z", content: "消息" + seq, metadata: {}}});
+
+const turn = key => ({queued_id: key.repeat(16), mode: "chat", text: "待发" + key, paused: false});
+const queueChange = (seq, action, item) => ({...event(seq, "queue.changed"),
+  payload: item ? {action, queued_id: item.queued_id} : {action}});
+
+test("an idle tab reconciles queue changes once, preserving earlier activity and ignoring replay", async t => {
+  const ctx = await setup(t, async () => ({...done, pending_turns: []}));
+  const first = turn("a"), second = turn("b");
+  const changes = [event(2), queueChange(3, "add", first), queueChange(4, "add", second), queueChange(5, "cancel", first)];
+  const fresh = {...done, events: done.events.concat(changes), pending_turns: [second]};
+  ctx.reads.mock.mockImplementation(async () => fresh);
+  for (const change of changes) ctx.stream.project_event(change);
+  assert.equal(ctx.latest().queueSyncing, true);
+  assert.deepEqual(ctx.latest().pending_turns, []);
+  await ctx.flush();
+  assert.deepEqual(ctx.latest(), fresh);
+  ctx.stream.project_event(changes.at(-1));
+  await ctx.flush();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+});
+
+test("a snapshot that overtakes buffered activity cannot duplicate it when a queue event arrives", async t => {
+  const ctx = await setup(t, async () => done);
+  ctx.stream.project_event(event(2));
+  const newer = {...done, events: [...done.events, event(2)]};
+  await ctx.session.update(async () => newer);
+  ctx.stream.project_event(queueChange(3, "add", turn("a")));
+  assert.deepEqual(ctx.latest().events.map(item => item.seq), [1, 2, 3]);
+  await ctx.flush();
+  assert.equal(ctx.latest().queueSyncing, true);
+  assert.equal(ctx.delay(), 1500);
+  await ctx.flush();
+  assert.equal(ctx.reads.mock.callCount(), 2);
+});
+
+test("reusing a project ID cannot merge queued turns or event cursors across workspaces or sessions", async t => {
+  const active = {...done, created_at: "active", workspace_path: "/work", pending_turns: [turn("a")]};
+  const ctx = await setup(t, async () => active);
+  await ctx.session.update(async () => ({...active, workspace_path: "/other", pending_turns: [turn("b")]}));
+  assert.deepEqual(ctx.latest(), active);
+  ctx.reads.mock.mockImplementation(async () => ({...active, created_at: "new", events: [], pending_turns: []}));
+  await ctx.flush();
+  assert.equal(ctx.closed.mock.callCount(), 1);
+  assert.equal(ctx.stream.readyState, EventSource.CLOSED);
+  assert.deepEqual(ctx.latest(), active);
+});
+
+test("stale GET and 202 responses cannot undo pause or restore cancelled items in the debounce window", async t => {
+  const first = turn("a"), second = turn("b");
+  const old = {...done, pending_turns: [first, second]};
+  const ctx = await setup(t, async () => old);
+  let finishRead, finishPost;
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+  const reading = ctx.session.refresh();
+  const pause = queueChange(2, "pause");
+  ctx.stream.project_event(pause);
+  assert.deepEqual(ctx.latest().pending_turns.map(i => i.paused), [true, true]);
+  finishRead(old);
+  await reading;
+  assert.deepEqual(ctx.latest().pending_turns.map(i => i.paused), [true, true]);
+  const paused = {...old, events: [...old.events, pause], pending_turns: old.pending_turns.map(i => ({...i, paused: true}))};
+  ctx.reads.mock.mockImplementation(async () => paused);
+  await ctx.flush();
+  assert.deepEqual(ctx.latest(), paused);
+  const posting = ctx.session.update(() => new Promise(resolve => { finishPost = resolve; }));
+  const cancel = queueChange(3, "cancel", first);
+  ctx.stream.project_event(cancel);
+  assert.deepEqual(ctx.latest().pending_turns, paused.pending_turns.slice(1));
+  const cancelled = {...paused, events: [...paused.events, cancel], pending_turns: paused.pending_turns.slice(1)};
+  ctx.reads.mock.mockImplementation(async () => cancelled);
+  finishPost({...old, discussing: true});
+  await posting;
+  assert.deepEqual(ctx.latest(), cancelled);
+  await ctx.session.update(async () => old);
+  assert.deepEqual(ctx.latest(), cancelled);
+  await ctx.flush();
+  assert.deepEqual(ctx.latest(), cancelled);
+});
+
+test("a message receipt hides a delivered head before its event or the server acknowledgement arrives", async t => {
+  const first = turn("a"), second = turn("b");
+  const old = {...done, pending_turns: [first, second]};
+  const ctx = await setup(t, async () => old);
+  const receipt = {...message(1).message, actor: "user", role: "user", metadata: {queued_id: first.queued_id}};
+  ctx.stream.project_message({seq: 1, message: receipt});
+  assert.deepEqual(ctx.latest().pending_turns, [second]);
+  assert.equal(ctx.latest().queueSyncing, true);
+  await ctx.session.update(async () => ({...old, discussing: true}));
+  assert.deepEqual(ctx.latest().pending_turns, [second]);
+  const sent = queueChange(2, "sent", first);
+  ctx.stream.project_event(sent);
+  const fresh = {...old, discussing: true, events: [...old.events, sent], pending_turns: [second], messages: [receipt]};
+  ctx.reads.mock.mockImplementation(async () => fresh);
+  await ctx.flush();
+  assert.deepEqual(ctx.latest(), fresh);
+  assert.equal(ctx.reads.mock.callCount(), 2);
+});
 
 test("messages appear without a full read, deduplicate on replay and stop on close", async t => {
   const ctx = await setup(t, async () => ({...project, messages: [message(1).message]}));

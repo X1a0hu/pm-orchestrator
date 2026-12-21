@@ -210,12 +210,15 @@ def test_isolated_worker_can_resume_only_after_safe_interruption(tmp_path, monke
                     assert committed.wait(5)
                 stop_signal.get().set()
                 checkpoint()
-        return schema(summary="done", criteria_claimed=[self.actor])
+        return schema(summary="done", criteria_claimed=[self.actor], requested_operations=[dict(
+            tool_name="run_command", operation=f"grep -qx done {self.actor}", target_environment="isolated",
+            diff_summary="检查恢复后的输出", impact="仅检查副本", rollback_plan="丢弃副本")])
 
     monkeypatch.delenv("PM_AUTH_TOKEN", raising=False)
     monkeypatch.setattr(server, "probe_codex", lambda: SimpleNamespace(available=True, authenticated=True))
     monkeypatch.setattr(server, "codex_sandbox", lambda: True)
     monkeypatch.setattr("pm_orchestrator.harnesses.codex_sandbox", lambda: True)
+    monkeypatch.setattr("pm_orchestrator.harnesses.probe_codex", server.probe_codex)
     monkeypatch.setattr(RoutingAgentRunner, "discussion", discussion)
     monkeypatch.setattr(RoutingAgentRunner, "run_pm_intake", intake)
     monkeypatch.setattr(CodexHarnessRunner, "_invoke", invoke)

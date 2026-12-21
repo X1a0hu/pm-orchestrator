@@ -7,6 +7,7 @@ import { runnerImport } from "vite";
 
 const load = async file => (await runnerImport(fileURLToPath(new URL(file, import.meta.url)), {configFile: false})).module;
 const { collaboration } = await load("../src/utils/collaboration.ts");
+const { executionProgress } = await load("../src/utils/progress.ts");
 const { CollaborationBoard } = await load("../src/components/CollaborationBoard.tsx");
 
 const order = (order_id, instance_id, status, dependencies = []) => ({
@@ -149,4 +150,66 @@ test("manual rework appears only on eligible idle orders and never on an outdate
   detail.running=false;
   detail.view.current_snapshot="v2";
   assert.equal(render(),"");
+});
+
+test("same-snapshot handoffs preserve both attempts, routes and evidence", () => {
+  const detail = session([
+    event("help.requested", "frontend", {order_id: "f", request_id: "a", dependency: "问题一"}),
+    event("help.requested", "frontend", {order_id: "f", request_id: "b", dependency: "问题二"}),
+    event("help.routed", "frontend", {order_id: "f", request_id: "a", target_instance_id: "backend"}),
+    event("help.routed", "frontend", {order_id: "f", request_id: "b", target_instance_id: "backend"}),
+    event("work.finished", "frontend", {order_id: "f", snapshot: "s", attempt_id: "A1"}),
+    event("help.received", "backend", {order_id: "f", request_id: "a", source_instance_id: "frontend"}),
+    event("help.replied", "backend", {order_id: "f", request_id: "a", source_instance_id: "frontend",
+      answer: "答复一", evidence_ids: ["ev-1"]}),
+    event("help.resolved", "frontend", {order_id: "f", request_id: "a", target_instance_id: "backend",
+      consumed_by_attempt_id: "A2"}),
+    event("work.finished", "frontend", {order_id: "f", snapshot: "s", attempt_id: "A2"}),
+  ]);
+  detail.deliverables = ["A1", "A2"].map(attempt_id => ({order_id: "f", instance_id: "frontend",
+    attempt_id, result_snapshot: "s", summary: "交付" + attempt_id, unresolved_issues: []}));
+  const {records} = collaboration(detail);
+  assert.deepEqual(records.filter(r => r.group === "交付").map(r => r.body), ["交付A2", "交付A1"]);
+  assert.deepEqual(records.filter(r => r.action === "转交支援").map(r => r.body.split("\n").at(-1)), ["问题二", "问题一"]);
+  const answer = records.find(r => r.action === "已回复");
+  assert.match(answer.body, /答复一.*ev-1/s);
+  assert.deepEqual([answer.from, answer.to], ["backend", "frontend"]);
+  assert.equal(records.filter(r => r.action === "已解决").length, 1);
+});
+
+test("PM-directed reopening and QA recheck stay traceable to the original question", () => {
+  const detail = session([
+    event("help.reopened", "pm", {order_id: "q", target_order_id: "b", request_id: "r-1",
+      source_instance_id: "qa", target_instance_id: "backend", source_attempt_id: "try-1", reason: "等待返工"}),
+    event("help.resolved", "qa", {order_id: "q", target_order_id: "b", request_id: "r-1",
+      target_instance_id: "backend", consumed_by_attempt_id: "try-2", resolution: "qa_recheck"}),
+  ]);
+  const {records} = collaboration(detail);
+  const opened = records.find(r => r.action === "重新安排求助");
+  assert.deepEqual([opened.from, opened.to], ["pm", "backend"]);
+  assert.match(opened.body, /qa.*等待返工/s);
+  assert.match(opened.reference, /r-1.*try-1/);
+  assert.match(records.find(r => r.action === "已解决").body, /补验证据/);
+});
+
+test("a submitted provider does not clear a waiting handoff and old batches stay out of the inbox", () => {
+  const detail = session([], [order("f", "frontend", "pending", ["b"]), order("b", "backend", "awaiting_review")]);
+  detail.answer_orders = [{...order("answer-1", "backend", "in_progress"), answer_for: "b"}];
+  detail.executing = true;
+  const progress = executionProgress(detail);
+  assert.equal(progress.stage, "只读答疑");
+  assert.deepEqual([progress.total, progress.submitted, progress.active], [2, 1, ["后端开发"]]);
+  detail.help_exchanges = [{
+    request: {request_id: "a", work_order_id: "f", from_instance_id: "frontend", blocks_current_order: true,
+      discovered_dependency: "核对空状态"},
+    status: "received", target_instance_id: "backend", target_order_id: "b", answer_order_id: "answer-1",
+    evidence_ids: [], reason: "", answer: "",
+  }, {request: {work_order_id: "old", discovered_dependency: "先前批次"}}];
+  assert.equal(collaboration(detail).waiting.length, 1);
+  const render = () => renderToStaticMarkup(createElement(CollaborationBoard, {detail, projects: [], connected: true}));
+  assert.match(render(), /等待.*答复求助.*已收到.*核对空状态.*只读答疑单 answer-1/s);
+  assert.doesNotMatch(render(), /先前批次/);
+  Object.assign(detail.help_exchanges[0], {status: "replied", answer: "改用 <empty>", evidence_ids: ["ev-42"]});
+  assert.equal(collaboration(detail).waiting.length, 0);
+  assert.match(render(), /已回复.*改用 &lt;empty&gt;.*ev-42/s);
 });

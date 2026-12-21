@@ -95,6 +95,10 @@ class DemoRunner:
         order = work_order
         base_files = self.workspace.capture_file_hashes()
         commands, help_requests, evidence = [], [], []
+        if order.answer_for:
+            return m.Deliverable(order_id=order.order_id, instance_id=order.instance_id, role_id=role.id,
+                spec_version=spec.version, base_snapshot=order.base_snapshot, result_snapshot=order.base_snapshot,
+                summary="演示答疑只提供本地交付结果，外部事实仍需独立核实"), []
         if self.scenario == 'full_team':
             commands.append(demo_team.execute(self.workspace, spec, order))
         elif role.id == 'security':
@@ -184,6 +188,23 @@ def _demo(scenario: str) -> int:
     return 0
 
 
+def _model_config(args, saved: m.ProjectHarnessConfig | None = None) -> m.ProjectHarnessConfig:
+    from pm_orchestrator.cross_review import model_key
+
+    config = saved.model_copy(deep=True) if saved else m.ProjectHarnessConfig()
+    if getattr(args, "backend", None):
+        config = m.ProjectHarnessConfig(default_backend=args.backend)
+    if getattr(args, "model", None):
+        config.default_model = args.model.strip()
+    if args.review_model is not None or args.review_backend:
+        if not model_key(args.review_model or ""):
+            raise OrchestratorError("请使用 --review-model 指定明确的复核模型")
+        binding = m.RoleHarnessBinding(backend=args.review_backend or config.default_backend,
+                                       model=args.review_model.strip())
+        config.role_bindings.update({key: binding for key in ("qa", "security", "review")})
+    return config
+
+
 def _existing_project(args, root: Path):
     from pm_orchestrator.policy import PolicyEngine
     from pm_orchestrator.project_session import WorkspacePaths, approval_scope, requires_plan
@@ -210,6 +231,8 @@ def _existing_project(args, root: Path):
         flow = store.workflow(pid)
         if args.command == "iterate" and requires_plan(meta, flow):
             raise OrchestratorError(f"请在 Web 工作台切换到 {root}，打开会话 {pid}，选择“规划下一版”并确认计划")
+        if args.command == "review" and (meta["mode"] != "live" or requires_plan(meta, flow)):
+            raise OrchestratorError("此命令仅复核原生 CLI 项目。Web 会话请在工作台切换复核模型并继续。")
         scope = approval_scope(meta, flow) if args.command == "approve" else None
         if meta["mode"] == "demo":
             workspace, policy = WorkspaceManager(target), PolicyEngine()
@@ -218,17 +241,29 @@ def _existing_project(args, root: Path):
             pm = PMOrchestrator(registry, store, policy, workspace, runner)
         else:
             config = meta["harness_config"]
-            if args.command == "iterate" and args.backend:
-                config = m.ProjectHarnessConfig(default_backend=args.backend)
-                store.set_project_meta(pid, harness_config=config)
+            if args.command in {"iterate", "review"}:
+                config = _model_config(args, config)
+                if args.command == "iterate":
+                    store.set_project_meta(pid, harness_config=config)
             pm = create_orchestrator(target, store=store, config_root=root,
                                      env_file=args.env_file, harness_config=config)
             resources.callback(pm.runner.close)
         with pm.workspace.lock:
+            if args.command == "review":
+                from pm_orchestrator.recovery import pending_model_review, retry_model_review
+
+                detail = store.get_project_detail(pid)
+                orders = pending_model_review(detail, pm.workspace.compute_snapshot(), native=True)
+                if orders is None:
+                    raise OrchestratorError("没有因模型冲突暂停的复核，或候选版本已变化")
+                retry_model_review(pm, detail, orders, save_config=True)
+                return pm.get_status(pid)
             if args.command == "approve":
+                import os
+                from pm_orchestrator.approvals import cli_actor
                 pm.workspace.authorized_scope = scope
                 return pm.approve_and_resume(pid, args.approval_id, approved=not args.reject,
-                                             approver=args.approver, reason=args.reason)
+                    approver=cli_actor(), approval_token=os.getenv("PM_APPROVER_TOKEN", ""), reason=args.reason)
             return pm.iterate(pid, args.feedback)
 
 
@@ -236,12 +271,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="pm-orchestrator", description="项目经理 Agent · 五步研发协作")
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("harnesses", "检测执行后端"), ("roles", "列出角色插件"), ("start", "从需求开始项目"), ("status", "查看状态与待审批事项"),
-                            ("spec", "查看最新方案"), ("approve", "审批受控操作并恢复"), ("iterate", "发起增量迭代")):
+                            ("spec", "查看最新方案"), ("approve", "审批受控操作并恢复"), ("iterate", "发起增量迭代"),
+                            ("review", "换用独立模型继续验收已提交的候选版本")):
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("--workspace", type=Path, default=Path.cwd(), help="项目工作区目录")
         if name in {"start", "iterate"}:
             sub.add_argument("--backend", choices=list(m.HarnessBackend), type=m.HarnessBackend)
-        if name in {"start", "approve", "iterate", "harnesses"}:
+            sub.add_argument("--model", help="项目默认模型")
+        if name in {"start", "iterate", "review"}:
+            sub.add_argument("--review-backend", choices=list(m.HarnessBackend), type=m.HarnessBackend)
+            sub.add_argument("--review-model", required=name == "review", help="QA、安全与 PM 终审使用的独立模型")
+        if name in {"start", "approve", "iterate", "harnesses", "review"}:
             sub.add_argument("--env-file", type=Path, help="OpenAI 或第三方兼容 API 的环境配置文件")
         if name == "start":
             sub.add_argument("request", help="需求描述")
@@ -251,7 +291,7 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("project_id")
         if name == "approve":
             sub.add_argument("approval_id")
-            sub.add_argument("--approver", required=True)
+            sub.add_argument("--approver", help="兼容旧命令，实际审批人由个人令牌或操作系统账号确定")
             sub.add_argument("--reject", action="store_true")
             sub.add_argument("--reason", default="")
         if name == "iterate":
@@ -294,9 +334,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{role.id}\t{role.name}\t{', '.join(role.capabilities)}")
             return 0
         if args.command == "start":
-            config = m.ProjectHarnessConfig(default_backend=args.backend) if args.backend else None
+            config = _model_config(args)
             pm = create_orchestrator(root, env_file=args.env_file, harness_config=config)
-            with pm.store:
+            with pm.store, ExitStack() as resources:
+                resources.callback(pm.runner.close)
                 result = pm.start_project(args.request, project_id=args.project_id, change_intent=args.intent)
         else:
             result = _existing_project(args, root)

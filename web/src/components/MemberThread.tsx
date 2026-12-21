@@ -127,14 +127,14 @@ export function MemberThread({ detail, activeBotId, activeMember, connected }: {
               </span>
               <span
                 className={
-                  ev.stale
+                  ev.stale || detail.candidate_changed || ev.snapshot_hash !== detail.view.current_snapshot
                     ? "chip"
                     : ev.passed
                     ? "chip chip--ok"
                     : "chip chip--bad"
                 }
               >
-                {ev.stale ? "旧快照已失效" : ev.passed ? "验证通过" : "验证失败"}
+                {ev.stale || detail.candidate_changed || ev.snapshot_hash !== detail.view.current_snapshot ? "旧快照已失效" : ev.passed ? "验证通过" : "验证失败"}
               </span>
             </div>
             <AgentMessage text={ev.summary}/>

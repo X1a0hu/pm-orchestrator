@@ -5,13 +5,14 @@ from __future__ import annotations
 import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
+from threading import RLock
 
 from pydantic import Field
 
 from pm_orchestrator.interfaces import ApprovalRequiredError, PolicyViolationError
 from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ApprovalStatus, DiffRoutingFinding, Phase, RoleManifest,
-    StrictModel, WorkOrder,
+    StrictModel, TaskGrant, WorkOrder, WorkOrderStatus,
 )
 from pm_orchestrator.workspace import foreign_owned, in_scope, normalize_relative
 
@@ -42,6 +43,7 @@ class ProjectPolicyConfig(StrictModel):
     # Controls discovery of an unassigned production release tool. Even when enabled,
     # executing it requires a work order and a matching, live human decision.
     allow_production_deploy: bool = False
+    grant_ttl_minutes: int = Field(default=45, ge=1, le=1440)
     approval_ttl_minutes: int = Field(default=30, gt=0)
     sensitive_env_prefixes: list[str] = Field(default_factory=lambda: [
         'PROD_', 'AWS_', 'AZURE_', 'GCP_', 'GOOGLE_APPLICATION_CREDENTIALS', 'KUBECONFIG',
@@ -66,6 +68,59 @@ def _expires_after(request: ApprovalRequest, now: datetime) -> bool:
 class PolicyEngine:
     def __init__(self, config: ProjectPolicyConfig | None = None) -> None:
         self.config = config or ProjectPolicyConfig()
+        self._lock = RLock()
+        self._grants: dict[str, TaskGrant] = {}
+        self._require_grants = False
+        self._used_approvals: set[str] = set()
+
+    def require_task_grants(self) -> None:
+        """Bind this engine to a coordinator. Unsigned standalone calls are no longer valid."""
+        with self._lock:
+            self._require_grants = True
+
+    def issue(self, order: WorkOrder) -> TaskGrant:
+        """The in-process lease is authoritative. Stored grants are only an audit history."""
+        if order.status != WorkOrderStatus.IN_PROGRESS:
+            raise PolicyViolationError('仅执行中的任务可获得临时授权')
+        with self._lock:
+            if order.order_id in self._grants:
+                raise PolicyViolationError('已有生效的工单授权')
+            order.attempt_id = 'attempt-' + uuid4().hex
+            now = datetime.now(timezone.utc)
+            grant = TaskGrant(**order.model_dump(include=TaskGrant.model_fields.keys() & WorkOrder.model_fields.keys()),
+                issued_snapshot=order.base_snapshot, issued_at=now.isoformat(), expires_at=(now + timedelta(minutes=self.config.grant_ttl_minutes)).isoformat())
+            self._require_grants = True
+            self._grants[order.order_id] = grant
+            return grant.model_copy(deep=True)
+
+    def revoke(self, order: WorkOrder, reason: str) -> TaskGrant | None:
+        with self._lock:
+            grant = self._grants.get(order.order_id)
+            if not grant or grant.attempt_id != order.attempt_id:
+                return None
+            del self._grants[order.order_id]
+            grant.revoked_at = datetime.now(timezone.utc).isoformat()
+            grant.reason = reason
+            return grant
+
+    def check_grant(self, order: WorkOrder, tool: str | None = None, *, now: datetime | None = None) -> None:
+        with self._lock:
+            if not self._require_grants and not order.attempt_id:
+                return  # Standalone library usage only, never on a coordinator's policy.
+            grant = self._grants.get(order.order_id)
+            if (not grant or order.status != WorkOrderStatus.IN_PROGRESS or
+                    datetime.fromisoformat(grant.expires_at) <= (now or datetime.now(timezone.utc)) or
+                    any(getattr(order, k) != getattr(grant, k) for k in TaskGrant.model_fields.keys() & WorkOrder.model_fields.keys())
+                    or tool and tool not in grant.allowed_tools):
+                raise PolicyViolationError('工单授权已失效或与当前执行轮次不符')
+
+    def rebase_grant(self, order: WorkOrder, snapshot: str) -> None:
+        # Only the coordinator may rebase a disjoint parallel stage, immediately before promotion.
+        with self._lock:
+            self.check_grant(order)
+            if order.attempt_id:
+                self._grants[order.order_id].base_snapshot = snapshot
+            order.base_snapshot = snapshot
 
     def resolve_effective_tools(self, role: RoleManifest, phase: Phase, work_order: WorkOrder | None = None,
                                 environment: str = 'isolated') -> list[str]:
@@ -78,7 +133,7 @@ class PolicyEngine:
             allowed.difference_update(_REFACTOR_FS)
         if phase in {Phase.INTAKE, Phase.PLANNING, Phase.REVIEW}:
             allowed.intersection_update(_READ)
-        if work_order and work_order.allowed_tools:
+        if work_order and (work_order.allowed_tools or work_order.attempt_id):
             allowed.intersection_update(work_order.allowed_tools)
         if env in _PRODUCTION and work_order is None and not self.config.allow_production_deploy:
             allowed.discard('deploy_release')
@@ -102,6 +157,11 @@ class PolicyEngine:
         approvals: list[ApprovalDecision] | None = None, approval_requests: list[ApprovalRequest] | None = None,
         phase: Phase | None = None,
     ) -> None:
+        self.check_grant(work_order, tool_name)
+        if work_order.allowed_commands is not None and tool_name == 'run_command' and operation not in work_order.allowed_commands:
+            raise PolicyViolationError('工单未授权该命令')
+        if work_order.phase and phase and phase != work_order.phase:
+            raise PolicyViolationError('工单阶段与本次授权不符')
         if work_order.project_id != project_id or work_order.role_id != role.id:
             raise PolicyViolationError('Work order does not belong to this project and role')
         phase = phase or work_order.phase
@@ -113,6 +173,8 @@ class PolicyEngine:
                 phase = next((p for p in (Phase.EXECUTION, Phase.VERIFICATION, Phase.RELEASE) if p in role.phases),
                              role.phases[0])
         env = target_environment.strip().lower()
+        if work_order.allowed_environments is not None and env not in work_order.allowed_environments:
+            raise PolicyViolationError('工单未授权该目标环境')
         if tool_name not in self.resolve_effective_tools(role, phase, work_order, env):
             raise PolicyViolationError(f'{role.id} cannot use {tool_name} during {phase} in {env}')
         shell_risk = tool_name == 'run_command' and self.is_sensitive_command(operation, env)
@@ -136,6 +198,10 @@ class PolicyEngine:
                 continue
             decision = decisions.get(request.approval_id)
             if decision and self.validate_approval(request, decision, now=now):
+                with self._lock:
+                    if request.approval_id in self._used_approvals:
+                        raise PolicyViolationError('本次审批已使用，不得重复执行')
+                    self._used_approvals.add(request.approval_id)
                 return
             if not decision and request.status == ApprovalStatus.PENDING and _expires_after(request, now):
                 pending = request

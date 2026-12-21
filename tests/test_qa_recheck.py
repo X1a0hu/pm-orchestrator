@@ -19,10 +19,12 @@ URL = "/api/projects/qa-recheck"
 TEST = "tests/test_ui.py"
 PAGE = "frontend/index.html"
 EXTRA_PATHS = ("src/protocol.py", "tests/test_protocol.py")
+MULTIPLE = [("focus", "Missing panel focus token=sampleCredential"),
+            ("layout", "Clipped panel Bearer secondCredential")]
 
 
 @pytest.fixture
-def blocked(tmp_path, monkeypatch):
+def blocked(tmp_path, monkeypatch, request):
     calls = []
     reviews = []
     control = SimpleNamespace(outcome="pass", attachments=[])
@@ -63,12 +65,13 @@ def blocked(tmp_path, monkeypatch):
             check, = evidence
             check.spec_version = order.spec_version
             check.check_kind, check.commands, delivery.self_check_commands = "static_inspection", [], []
-            check.passed = order.rework_count in (3, 5) and control.outcome == "pass"
+            check.passed = order.rework_count in (3, 5) and control.outcome in {"pass", "wrong_criterion"}
             if order.rework_count == 2 or (order.rework_count == 3 and control.outcome == "help"):
-                delivery.help_requests.append(m.HelpRequest(
-                    request_id="focus", work_order_id=order.order_id, from_instance_id=order.instance_id,
-                    suggested_role_id="frontend", needed_capability="implementation",
-                    discovered_dependency="Missing panel focus", blocks_current_order=True))
+                for request_id, issue in getattr(request, "param", [("focus", "Missing panel focus")]):
+                    delivery.help_requests.append(m.HelpRequest(
+                        request_id=request_id, work_order_id=order.order_id, from_instance_id=order.instance_id,
+                        suggested_role_id="frontend", needed_capability="implementation",
+                        discovered_dependency=issue, blocks_current_order=True))
             if order.rework_count == 3:
                 assert not order.write_scope
                 assert self.workspace.read_file(TEST) == "corrected"
@@ -76,6 +79,8 @@ def blocked(tmp_path, monkeypatch):
                 assert not kwargs["approvals"] and not kwargs["approval_requests"]
                 if control.outcome == "no_evidence":
                     evidence = []
+                if control.outcome == "wrong_criterion":
+                    check.criterion_fingerprints = {cid: "changed" for cid in order.criteria_ids}
             if order.rework_count == 5:
                 assert not order.write_scope and "Inspect revised panel" in order.rework_feedback
                 assert "Repair panel" not in order.rework_feedback
@@ -97,7 +102,7 @@ def blocked(tmp_path, monkeypatch):
                 return report
             if qa.rework_count == 5:
                 return report
-            if qa.rework_count == 3 and control.outcome in {"pass", "no_evidence"}:
+            if qa.rework_count == 3 and control.outcome in {"pass", "no_evidence", "wrong_criterion"}:
                 if control.outcome == "no_evidence":
                     report.verdict = m.AuditVerdict.ACCEPTED
                     report.criteria_statuses[0].status = "verified"
@@ -153,7 +158,7 @@ def blocked(tmp_path, monkeypatch):
         yield client, workspace, detail, grant, calls, reviews, control
 
 
-@pytest.mark.parametrize("outcome", ["pass", "failed", "help", "no_evidence"])
+@pytest.mark.parametrize("outcome", ["pass", "failed", "help", "no_evidence", "wrong_criterion"])
 def test_grant_only_runs_original_qa_and_pm_once(blocked, outcome):
     client, workspace, before, grant, calls, reviews, control = blocked
     control.outcome = outcome
@@ -166,6 +171,20 @@ def test_grant_only_runs_original_qa_and_pm_once(blocked, outcome):
     assert after.view.current_snapshot == workspace.compute_snapshot() == grant.snapshot_hash
     assert after.view.code_accepted == (outcome == "pass")
     assert after.view.status == ("completed" if outcome == "pass" else "blocked")
+    original, = before.help_exchanges
+    wait, = after.help_exchanges
+    assert original.status == "blocked" and original.reason and not original.target_attempt_id
+    if outcome == "pass":
+        completed, = [e for e in after.events if e.event_type == "project.completed"]
+        assert completed.payload["review_only"] is True
+        proof = after.evidence[-1]
+        assert wait.status == "resolved" and wait.evidence_ids == [proof.evidence_id]
+        assert wait.consumed_by_attempt_id == proof.attempt_id != original.source_attempt_id
+        assert wait.snapshot_hash == grant.snapshot_hash and not wait.answer and not wait.target_attempt_id
+        resolved, = [e for e in after.events if e.event_type == "help.resolved"]
+        assert resolved.payload["resolution"] == "qa_recheck" and resolved.payload["reason"] == original.reason
+    else:
+        assert wait == original
     if outcome == "no_evidence":
         assert after.view.latest_review.criteria_statuses[0].status == "unverified"
     if outcome == "help":
@@ -183,12 +202,64 @@ def test_grant_only_runs_original_qa_and_pm_once(blocked, outcome):
     assert all(e.stale for e in after.evidence if e.snapshot_hash != grant.snapshot_hash)
     resume, = [e for e in after.events if e.event_type == "project.resumed"]
     assert resume.payload["phase"] == "qa_recheck" and resume.payload["order_ids"] == [grant.order_id]
+    assert resume.payload["qa_waits"] == {original.target_order_id: dict(request_id=original.request.request_id,
+                                                                    source_attempt_id=original.source_attempt_id)}
     assert resume.payload["previous_tests"] == grant.previous_tests
     assert "host observation" not in str(resume.payload)
     assert client.post(URL + "/resume", json=body).status_code == 409
     assert not after.resume_available
     assert client.post(URL + "/resume", json={"sync": True}).status_code == 409
     assert calls == [("qa", 3)]
+
+
+@pytest.mark.parametrize("blocked", [MULTIPLE], indirect=True)
+@pytest.mark.parametrize("outcome", ["pass", "failed"])
+def test_same_owner_recheck_restores_every_redacted_request_or_none(blocked, outcome):
+    client, workspace, detail, grant, _, _, control = blocked
+    control.outcome = outcome
+    first, second = detail.help_exchanges
+    assert first.target_order_id == second.target_order_id
+    assert first.source_attempt_id == second.source_attempt_id
+    assert "sampleCredential" not in detail.model_dump_json() and "secondCredential" not in detail.model_dump_json()
+    assert all("[已隐藏]" in i.request.discovered_dependency for i in detail.help_exchanges)
+    # Earlier builds persisted the raw delivery but redacted the question and blocking reason.
+    legacy = detail.model_copy(deep=True)
+    delivery = next(d for d in reversed(legacy.deliverables) if d.order_id == grant.order_id)
+    for h, (_, issue) in zip(delivery.help_requests, MULTIPLE, strict=True):
+        h.discovered_dependency = issue
+    assert recovery.pending_qa_recheck(legacy, workspace, grant)
+    delivery.help_requests[0].discovered_dependency = "Changed contract token=sampleCredential"
+    assert recovery.pending_qa_recheck(legacy, workspace, grant) is None
+    for change in ("missing", "duplicate", "wrong target", "wrong attempt", "refusal", "route"):
+        wrong = detail.model_copy(deep=True)
+        item, other = wrong.help_exchanges
+        if change == "missing":
+            wrong.help_exchanges.remove(item)
+        elif change == "duplicate":
+            item.request.request_id = other.request.request_id
+        elif change == "wrong target":
+            item.target_order_id = "other"
+        elif change == "wrong attempt":
+            item.source_attempt_id = "other"
+        elif change == "refusal":
+            item.reason = "declined"
+        else:
+            route = next(e for e in wrong.events if e.event_type == "help.routed" and e.payload["request_id"] == "focus")
+            route.payload["request_id"] = "layout"
+        assert recovery.pending_qa_recheck(wrong, workspace, grant) is None, change
+    result = client.post(URL + "/resume", json=dict(sync=True, qa_recheck=grant.model_dump())).raise_for_status()
+    after = m.ProjectDetailResponse.model_validate(result.json())
+    marker, = [e for e in after.events if e.event_type == "project.resumed"]
+    assert marker.payload["qa_waits"] == {first.target_order_id: [dict(request_id=rid, source_attempt_id=first.source_attempt_id)
+                                                               for rid, _ in MULTIPLE]}
+    assert after.view.code_accepted == (outcome == "pass")
+    if outcome == "pass":
+        proof = after.evidence[-1]
+        assert len(after.help_exchanges) == 2 and all(i.status == "resolved" and i.evidence_ids == [proof.evidence_id]
+            and i.consumed_by_attempt_id == proof.attempt_id for i in after.help_exchanges)
+        assert [e.payload["request_id"] for e in after.events if e.event_type == "help.resolved"] == ["focus", "layout"]
+    else:
+        assert after.help_exchanges == detail.help_exchanges
 
 
 def test_recheck_needs_review_identity_scope_and_manifest(blocked, tmp_path):
@@ -202,7 +273,8 @@ def test_recheck_needs_review_identity_scope_and_manifest(blocked, tmp_path):
     extra = dict(review_id=grant.review_id, snapshot_hash=grant.snapshot_hash, order_ids=[grant.order_id])
     assert client.post(URL + "/resume", json=dict(
         sync=True, qa_recheck=grant.model_dump(), extra_rework=extra)).status_code == 409
-    for change in ["archived", "review", "later", "input", "writable", "tools", "credit", "scope", "pending"]:
+    for change in ["archived", "review", "later", "input", "writable", "tools", "credit", "scope", "pending",
+                   "request_id", "attempt", "started", "finished", "delivery", "target", "refusal", "criteria"]:
         state = detail.model_copy(deep=True)
         qa = next(o for o in state.view.work_orders if o.role_id == "qa")
         author = next(o for o in state.view.work_orders if o.instance_id == "frontend")
@@ -225,6 +297,23 @@ def test_recheck_needs_review_identity_scope_and_manifest(blocked, tmp_path):
             author.write_scope.remove(TEST)
         elif change == "pending":
             author.status = m.WorkOrderStatus.PENDING
+        elif change == "request_id":
+            state.help_exchanges[0].request.request_id = "different"
+        elif change == "attempt":
+            state.help_exchanges[0].source_attempt_id = "another"
+        elif change in {"started", "finished"}:
+            event = next(e for e in reversed(state.events) if e.event_type == f"work.{change}"
+                         and e.payload.get("order_id") == qa.order_id)
+            event.payload["attempt_id" if change == "started" else "snapshot"] = "other"
+        elif change == "delivery":
+            last = next(d for d in reversed(state.deliverables) if d.order_id == qa.order_id)
+            state.deliverables.append(last.model_copy(update={"attempt_id": "newer"}))
+        elif change == "target":
+            state.help_exchanges[0].target_order_id = next(o.order_id for o in state.view.work_orders if o.instance_id == "backend")
+        elif change == "refusal":
+            state.help_exchanges[0].reason = "provider declined"
+        elif change == "criteria":
+            state.help_exchanges[0].criteria_ids = []
         assert recovery.pending_qa_recheck(state, workspace, grant) is None, change
     source = tmp_path / "frontend/result.txt"
     prior = hashlib.sha256(source.read_bytes()).hexdigest()
@@ -246,6 +335,7 @@ def test_read_only_chat_keeps_review_but_execution_events_invalidate_it(blocked)
     for kind, payload in [
         ("harness.activity", {"lane": "execution"}),
         ("conversation.started", {"mode": "plan", "follow_up": False}),
+        ("queue.changed", {"action": "pause"}),  # PM cannot forge a host queue event.
         ("review.invalidated", {}),
         ("work.finished", {}),
         ("unknown", {}),
@@ -254,7 +344,11 @@ def test_read_only_chat_keeps_review_but_execution_events_invalidate_it(blocked)
                                actor="pm", event_type=kind, payload=payload)
         changed = detail.model_copy(update={"events": [*detail.events, event]})
         assert recovery.pending_qa_recheck(changed, workspace, grant) is None, kind
-    client.post(URL + "/resume", json={"sync": True, "qa_recheck": grant.model_dump()}).raise_for_status()
+    queued = dict(queue_action="add", mode="chat", text="wait here", queued_id="q" * 16,
+                  workspace=detail.workspace_path, created_at=detail.created_at)
+    client.post(URL + "/queue", json=queued).raise_for_status()
+    result = client.post(URL + "/resume", json={"sync": True, "qa_recheck": grant.model_dump()}).raise_for_status().json()
+    assert result["pending_turns"][0]["paused"] and result["view"]["code_accepted"]
     assert calls == [("qa", 3)] and reviews == [3]
 
 
@@ -491,11 +585,27 @@ def test_rejects_wrong_approval_or_incomplete_prior_recheck(blocked, missing_att
         next(e for e in wrong.events if e.event_type == "project.resumed").payload[field] = changed
         assert recovery.pending_qa_recheck(wrong, workspace, grant) is None
     wrong = detail.model_copy(deep=True)
+    marker = next(e for e in wrong.events if e.event_type == "project.resumed")
+    next(iter(marker.payload["qa_waits"].values()))["request_id"] = "unrelated"
+    assert recovery.pending_qa_recheck(wrong, workspace, grant) is None
+    wrong = detail.model_copy(deep=True)
     wrong.view.latest_review.rework_instructions[0].evidence_ids = ["unbound"]
     assert recovery.pending_qa_recheck(wrong, workspace, grant) is None
     report.write_bytes(b"altered")
     assert client.post(URL + "/resume", json=dict(sync=True, qa_recheck=grant.model_dump())).status_code == 409
     assert not calls and not reviews and not control.attachments
+
+
+@pytest.mark.parametrize("blocked", [MULTIPLE], indirect=True)
+def test_subsequent_grant_rejects_incomplete_bindings_to_one_owner(blocked, missing_attachments):
+    _, workspace, _, grant, *_ = blocked
+    detail, marker, _, authorize, _ = missing_attachments
+    authorize()
+    assert recovery.pending_qa_recheck(detail, workspace, grant)
+    refs, = marker.payload["qa_waits"].values()
+    assert [item["request_id"] for item in refs] == ["focus", "layout"]
+    refs.pop(0)
+    assert recovery.pending_qa_recheck(detail, workspace, grant) is None
 
 
 def test_evidence_revocation_in_lane_stops_before_resumption(blocked, missing_attachments, monkeypatch):
@@ -645,7 +755,7 @@ def test_candidate_handoff_pins_latest_delivery_without_changing_it(blocked, ame
     delivery.unresolved_issues.append("new finding")
     assert recovery.pending_qa_recheck(detail, workspace, grant) is None
     delivery.unresolved_issues.pop()
-    pm = Mock(workspace=workspace)
+    pm = Mock(workspace=workspace, runner=Mock(spec=["attach_review_evidence"]))
     pm.store.get_project_detail.return_value = detail
     pm._context.return_value = (detail.brief, detail.specs[-1])
     recovery.resume(pm, grant.project_id, qa_recheck=grant)

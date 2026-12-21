@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 
 def utc_now_iso() -> str:
@@ -30,6 +30,16 @@ class HarnessBackend(StrEnum):
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 ServiceTier = Literal["default", "priority"]
+
+
+class ModelIdentity(StrictModel):
+    """Host-side attribution for an execution, a check or the final review."""
+
+    backend: HarnessBackend
+    model: str
+    requested_model: str = ""
+    observed_models: list[str] = Field(default_factory=list)
+    source: Literal["runtime", "binding", "unknown"]
 
 
 class RoleHarnessBinding(StrictModel):
@@ -182,6 +192,10 @@ def criterion_fingerprint(criterion: AcceptanceCriterion) -> str:
 
 
 class RoleAssignment(StrictModel):
+    read_scope: list[str] | None = None
+    allowed_tools: list[str] | None = None
+    allowed_commands: list[str] | None = None
+    allowed_environments: list[str] | None = None
     read_only: bool = False
     instance_id: str = Field(min_length=1)
     role_id: str = Field(min_length=1)
@@ -309,6 +323,15 @@ class UnifiedSpec(StrictModel):
 
 
 class WorkOrder(StrictModel):
+    # Host-only reference used by verification tools, never persisted or included in model prompts.
+    review_base: dict[str, str] | None = Field(default=None, exclude=True)
+    # Computed for one recipient only. Never serialize private notes into shared artifacts.
+    context_notes: dict[str, Any] = Field(default_factory=dict, exclude=True)
+    answer_for: str = ""
+    attempt_id: str = ""
+    read_scope: list[str] | None = None
+    allowed_commands: list[str] | None = None
+    allowed_environments: list[str] | None = None
     phase: Phase | None = None
     order_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
@@ -330,6 +353,28 @@ class WorkOrder(StrictModel):
     blocked_reason: str = ""
 
 
+class TaskGrant(StrictModel):
+    attempt_id: str
+    order_id: str
+    project_id: str
+    instance_id: str
+    role_id: str
+    phase: Phase | None
+    spec_version: int
+    base_snapshot: str
+    read_scope: list[str] | None
+    write_scope: list[str]
+    allowed_tools: list[str]
+    allowed_commands: list[str] | None
+    allowed_environments: list[str] | None = None
+    issued_snapshot: str = ""
+    network_enabled: Literal[False] = False
+    issued_at: str
+    expires_at: str
+    revoked_at: str = ""
+    reason: str = ""
+
+
 class HelpRequest(StrictModel):
     request_id: str = Field(min_length=1)
     from_instance_id: str = Field(min_length=1)
@@ -340,7 +385,38 @@ class HelpRequest(StrictModel):
     blocks_current_order: bool = True
 
 
+class HelpReply(StrictModel):
+    request_id: str = Field(min_length=1)
+    work_order_id: str = Field(min_length=1)
+    answer: str = Field(min_length=1)
+    resolved: bool = True
+
+
+class HelpExchange(StrictModel):
+    """Host-owned receipt. The source order and request ID identify one question."""
+
+    project_id: str
+    spec_version: int
+    request: HelpRequest
+    criteria_ids: list[str] = Field(default_factory=list)
+    source_attempt_id: str = ""
+    target_order_id: str = ""
+    target_instance_id: str = ""
+    target_attempt_id: str = ""
+    answer_order_id: str = ""
+    consumed_by_attempt_id: str = ""
+    verification: bool = False
+    status: Literal["routed", "received", "replied", "resolved", "blocked"] = "routed"
+    answer: str = ""
+    evidence_ids: list[str] = Field(default_factory=list)
+    snapshot_hash: str = ""
+    reason: str = ""
+    created_at: str = Field(default_factory=utc_now_iso)
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
 class ApprovalRequest(StrictModel):
+    requires_principal: bool = Field(default=False, exclude_if=lambda v: not v)
     approval_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     work_order_id: str = Field(min_length=1)
@@ -367,6 +443,11 @@ class ApprovalDecision(StrictModel):
 
 
 class CommandExecutionRecord(StrictModel):
+    criteria_ids: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    verification_eligible: bool = Field(default=True, exclude_if=lambda v: v)
+    attempt_id: str = Field(default="", exclude_if=lambda v: not v)
+    sandboxed: bool = Field(default=False, exclude_if=lambda v: not v)
+    snapshot_hash: str = Field(default="", exclude_if=lambda v: not v)
     command: str = Field(min_length=1)
     exit_code: int
     stdout_excerpt: str = ""
@@ -386,6 +467,10 @@ class BaselineRun(StrictModel):
 
 
 class VerificationEvidence(StrictModel):
+    inconclusive: bool = Field(default=False, exclude_if=lambda v: not v)
+    model_identity: ModelIdentity | None = Field(default=None, exclude_if=lambda v: v is None)
+    attempt_id: str = Field(default="", exclude_if=lambda v: not v)
+    order_id: str = Field(default="", exclude_if=lambda v: not v)
     check_kind: Literal["static_inspection", "command_verification"] = "command_verification"
     spec_version: int = 0
     criterion_fingerprints: dict[str, str] = Field(default_factory=dict)
@@ -406,6 +491,9 @@ class VerificationEvidence(StrictModel):
 
 
 class Deliverable(StrictModel):
+    help_replies: list[HelpReply] = Field(default_factory=list, exclude_if=lambda v: not v)
+    model_identity: ModelIdentity | None = Field(default=None, exclude_if=lambda v: v is None)
+    attempt_id: str = Field(default="", exclude_if=lambda v: not v)
     order_id: str = Field(min_length=1)
     instance_id: str = Field(min_length=1)
     role_id: str = Field(min_length=1)
@@ -455,6 +543,7 @@ class DiffRoutingFinding(StrictModel):
 
 
 class CriterionStatus(StrictModel):
+    assurance: Literal["none", "self_check", "independent", "manual"] = "none"
     criterion_id: str = Field(min_length=1)
     status: Literal["verified", "failed", "unverified"]
     evidence_ids: list[str] = Field(default_factory=list)
@@ -470,6 +559,10 @@ class ReworkInstruction(StrictModel):
 
 
 class ReviewReport(StrictModel):
+    reviewed_attempts: dict[str, str] = Field(default_factory=dict, exclude_if=lambda v: not v)
+    author_models: list[str] = Field(default_factory=list, exclude_if=lambda v: not v)
+    model_identity: ModelIdentity | None = Field(default=None, exclude_if=lambda v: v is None)
+    execution_complete: bool = False
     review_id: str = Field(min_length=1)
     project_id: str = Field(min_length=1)
     spec_version: int = Field(ge=1)
@@ -577,6 +670,10 @@ class DraftPlan(StrictModel):
 
 
 class Workflow(StrictModel):
+    # Detect intentional legacy memo writes independently from stale workflow saves.
+    _loaded_follow_up: str = PrivateAttr(default="")
+    # Only these versions were available at confirmation. Later notes are for future plans.
+    decision_refs: dict[str, int] = Field(default_factory=dict)
     # Older plans retain their original allowance until the next confirmation.
     rework_limit: int = Field(default=2, ge=1, le=20)
     follow_up: str = ""
@@ -593,6 +690,37 @@ class AgentMemory(StrictModel):
     snapshot: str = ""
     binding: str = ""
     summary: str = ""
+    read_scope_key: str = ""
+    spec_version: int = 0
+    source_id: str = ""
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class MemoryEntry(StrictModel):
+    """One immutable version of a project todo or a shared decision."""
+
+    item_id: str
+    version: int = Field(default=1, ge=1)
+    kind: Literal["todo", "decision"]
+    status: Literal["open", "in_progress", "done", "cancelled", "proposed", "confirmed", "withdrawn"]
+    text: str = Field(min_length=1)
+    owner: str = ""
+    dependencies: list[str] = Field(default_factory=list)
+    target_revision: int | None = None
+    applies_to: list[str] = Field(default_factory=list)
+    source_id: str = ""
+    source_revision: int = 0
+    evidence: str = ""
+    updated_by: Literal["user", "pm", "legacy"]
+    updated_at: str = Field(default_factory=utc_now_iso)
+
+
+class MemorySource(StrictModel):
+    source_id: str
+    actor: str
+    text: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    message_id: str = ""
 
 
 class ProjectSummary(StrictModel):
@@ -625,8 +753,25 @@ class Delivery(StrictModel):
     retryable: bool = False
 
 
+class QueuedTurn(StrictModel):
+    """Only ordinary plain text is eligible for durable delivery."""
+    queued_id: str = Field(pattern=r'^[A-Za-z0-9_-]{16,96}$')
+    mode: Literal['chat', 'plan']
+    text: str = Field(min_length=1, max_length=32000)
+    paused: bool = False
+
+
 class ProjectDetailResponse(StrictModel):
+    created_at: str = ""
+    pending_turns: list[QueuedTurn] = Field(default_factory=list)
+    plan_warnings: list[str] = Field(default_factory=list)
+    candidate_changed: bool = False
+    memory_counts: dict[str, int] = Field(default_factory=dict)
+    help_exchanges: list[HelpExchange] = Field(default_factory=list)
+    answer_orders: list[WorkOrder] = Field(default_factory=list)
+    grants: list[TaskGrant] = Field(default_factory=list)
     auto_delivery_enabled: bool = False
+    delivery_ready: bool = False
     delivery: Delivery | None = None
     workspace_busy: bool = False
     extra_rework_order_ids: list[str] = Field(default_factory=list)

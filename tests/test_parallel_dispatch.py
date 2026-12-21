@@ -7,6 +7,7 @@ import pytest
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import Stopped, stop_signal
 from pm_orchestrator.concurrency import ConcurrencySettings
+from pm_orchestrator.cross_review import observe_model
 from pm_orchestrator.cli import DemoRunner
 from pm_orchestrator.harness_rpc import HarnessRateLimit, HarnessTimeout, is_rate_limit
 from pm_orchestrator.harnesses import CodexHarnessRunner
@@ -14,8 +15,10 @@ from pm_orchestrator.orchestrator import create_orchestrator
 
 
 @pytest.fixture
-def batch(tmp_path):
-    pm = create_orchestrator(tmp_path, harness_config=m.ProjectHarnessConfig(default_backend="codex"))
+def batch(tmp_path, monkeypatch):
+    monkeypatch.setattr("pm_orchestrator.harnesses.codex_sandbox", lambda: True)
+    pm = create_orchestrator(tmp_path, harness_config=m.ProjectHarnessConfig(default_backend="codex",
+        default_model="fixture-writer", role_bindings={"qa": {"backend": "codex", "model": "fixture-reviewer"}}))
     snapshot = pm.workspace.compute_snapshot()
     pm.store.create_project("p", "build", snapshot)
     demo = DemoRunner("contract", pm.workspace, pm.policy)
@@ -46,6 +49,7 @@ def test_staging_is_concurrent_but_promotion_and_qa_are_ordered(batch, monkeypat
 
     def invoke(self, root, messages, schema, writable):
         assert stop_signal.get() is cancel
+        observe_model(f"runtime-{self.actor}")
         calls.append(self.actor)
         if self.actor == "qa":
             assert all((root / part / "new.txt").exists() for part in ("backend", "frontend"))
@@ -82,6 +86,7 @@ def test_staging_is_concurrent_but_promotion_and_qa_are_ordered(batch, monkeypat
     failed = [e for e in pm.store.list_events("p") if e.event_type == "work.blocked"]
     assert [e.payload["transient"] for e in failed] == ([True] if timeout else [])
     for d in pm.store.list_deliverables("p"):
+        assert d.model_identity.model == f"runtime-{d.instance_id}"
         if d.role_id == "implementer":
             assert d.changed_files == [f"{d.instance_id}/new.txt"]
 

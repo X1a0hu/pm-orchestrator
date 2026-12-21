@@ -37,8 +37,9 @@ def test_mixed_web(fakes, monkeypatch):
 
     monkeypatch.setattr(RoutingAgentRunner, "run_pm_intake", undecided_preferences)
     (fakes.parent / "skip-release").touch()
-    cfg = {"default_backend": "codex", "default_model": None, "role_bindings": {
-        name: {"backend": "antigravity", "model": None} for name in ("ui", "implementer-frontend")}}
+    cfg = {"default_backend": "codex", "default_model": "reviewer", "role_bindings": {
+        "implementer": {"backend": "codex", "model": "writer"},
+        **{name: {"backend": "antigravity", "model": "designer"} for name in ("ui", "implementer-frontend")}}}
     with TestClient(create_app(fakes)) as client:
         response = client.post("/api/projects", json=dict(mode="live", user_request="build", project_id="p",
             harness_config=cfg, sync=True, workflow="plan", change_intent="refactor"))

@@ -5,8 +5,10 @@ from __future__ import annotations
 import difflib
 import fnmatch
 import hashlib
+import json
 import os
 import re
+import selectors
 import shlex
 import shutil
 import signal
@@ -22,10 +24,10 @@ from typing import Any
 import re2
 from pathspec import GitIgnoreSpec
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from pm_orchestrator.interfaces import OrchestratorError, PolicyEngineProtocol, PolicyViolationError
-from pm_orchestrator.cancellation import checkpoint, stop_signal
+from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError, PolicyEngineProtocol, PolicyViolationError
+from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch,
     RepositoryContext, RoleManifest, WorkOrder,
@@ -37,7 +39,6 @@ _PROTECTED = {'.git', '.pm-agent'}
 _INVALID_TEXT = re.compile(r'[\x00-\x1f\ud800-\udfff]')
 _BASE_ENV = {
     'PATH', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'COMSPEC', 'TEMP', 'TMP', 'TMPDIR',
-    'HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'PYTHONPATH', 'VIRTUAL_ENV',
     'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'OS', 'NUMBER_OF_PROCESSORS',
 }
 
@@ -280,8 +281,10 @@ class WorkspaceManager:
                     end_line=last, total_lines=len(lines), numbered_content=output.decode(errors='ignore'),
                     truncated=clipped or start_line > 1 or last < len(lines))
 
-    def _discover(self, pattern: str = '**/*'):
+    def _discover(self, pattern: str = '**/*', read_scope: list[str] | None = None):
         for name in self.list_files(pattern):
+            if read_scope is not None and not in_scope(name, read_scope):
+                continue
             try:
                 if self._path(name).stat().st_size <= _MAX_DISCOVERY_BYTES:
                     yield name, self._text(name)
@@ -289,7 +292,8 @@ class WorkspaceManager:
                 continue
 
     def search_files(self, query: str, *, glob_pattern: str = '**/*', regex: bool = False,
-                     case_sensitive: bool = False, context_lines: int = 1, max_results: int = 30) -> dict[str, Any]:
+                     case_sensitive: bool = False, context_lines: int = 1, max_results: int = 30,
+                     read_scope: list[str] | None = None) -> dict[str, Any]:
         if not 0 < len(query) <= 512 or not 0 <= context_lines <= 5 or not 1 <= max_results <= 50:
             raise OrchestratorError('Invalid search bounds')
         if not any(c in glob_pattern for c in '*?['):
@@ -305,7 +309,7 @@ class WorkspaceManager:
         matches = []
         budget = 32 * 1024 * 1024
         clipped = False
-        for name, content in self._discover(glob_pattern):
+        for name, content in self._discover(glob_pattern, read_scope):
             budget -= len(content.encode())
             if budget < 0:
                 return dict(matches=matches, truncated=True)
@@ -321,11 +325,11 @@ class WorkspaceManager:
                                     context=[row[:512] for row in context]))
         return dict(matches=matches, truncated=clipped)
 
-    def build_repository_context(self, *, max_files: int = 200) -> RepositoryContext:
+    def build_repository_context(self, *, max_files: int = 200, read_scope: list[str] | None = None) -> RepositoryContext:
         stacks = {'pyproject.toml': 'Python', 'requirements.txt': 'Python', 'package.json': 'Node.js',
                   'Cargo.toml': 'Rust', 'go.mod': 'Go', 'pom.xml': 'Java', 'tsconfig.json': 'TypeScript'}
         commands = {'Python': 'pytest', 'Node.js': 'npm test', 'Rust': 'cargo test', 'Go': 'go test ./...'}
-        files = [name for name, _ in self._discover()]
+        files = [name for name, _ in self._discover(read_scope=read_scope)]
         sample = files[:max_files]
         names = {Path(name).name for name in sample}
         stack = {v for k, v in stacks.items() if k in names}
@@ -577,16 +581,47 @@ class WorkspaceManager:
             raise OrchestratorError('File not in workspace or baseline')
         return self._patch(name, base_files.get(name), current.get(name), max_chars)
 
+    def _sandbox_command(self, argv, env):
+        if sys.platform != 'linux':
+            raise PolicyViolationError('当前宿主缺少受支持的命令沙箱，命令未执行')
+        runtime = ['/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64', '/usr/share', '/usr/local/bin',
+                   '/usr/local/lib', '/bin', '/lib', '/lib64', '/etc/ld.so.cache', '/etc/localtime',
+                   '/dev/urandom', '/dev/random', '/dev/zero']
+        if any(self._root.is_relative_to(Path(folder).resolve()) for folder in runtime):
+            raise PolicyViolationError('项目目录与命令运行时重叠，拒绝执行')
+        for venv in (Path(sys.prefix), self._root / '.venv'):
+            if venv == Path(sys.base_prefix) or _linked(venv):
+                continue
+            for name in ('pyvenv.cfg', 'lib', 'bin'):
+                path = venv / name
+                if path.exists() and path.resolve() == path and not self._root.is_relative_to(path):
+                    runtime.append(str(path))
+        if argv[0] == str(Path.home() / '.local/bin/uv') and not Path(argv[0]).resolve().is_relative_to(self._root):
+            runtime.append(argv[0])
+        if 'PLAYWRIGHT_BROWSERS_PATH' in env:
+            cache = Path(env['PLAYWRIGHT_BROWSERS_PATH'])
+            if (cache.is_absolute() and cache.resolve() == cache and cache.name == 'ms-playwright'
+                    and not self._root.is_relative_to(cache) and not cache.is_relative_to(self._root)):
+                runtime.append(str(cache))
+            elif str(cache) != '0':
+                env.pop('PLAYWRIGHT_BROWSERS_PATH')
+        helper = Path(__file__).with_name('_command_sandbox.py').resolve()
+        return [sys.executable, '-I', '-S', str(helper), json.dumps(runtime), *argv]
+
     @_locked
     def run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
                     timeout_seconds: int = 30, approvals: list[ApprovalDecision] | None = None,
-                    approval_requests: list[ApprovalRequest] | None = None,
-                    candidate_copy: Path | None = None) -> CommandExecutionRecord:
+                    approval_requests: list[ApprovalRequest] | None = None) -> CommandExecutionRecord:
         checkpoint()
+        if not command.strip():
+            raise PolicyViolationError('命令不能为空')
+        snapshot = self.compute_snapshot()
+        if work_order.attempt_id and artifact_version and artifact_version != snapshot:
+            raise PolicyViolationError('命令所绑定的候选版本已变化')
         policy.check_operation(project_id=project_id, work_order=work_order, role=role, tool_name='run_command',
                                operation=command, target_environment=target_environment,
-                               artifact_version=artifact_version or self.compute_snapshot(),
+                               artifact_version=artifact_version or snapshot,
                                approvals=approvals, approval_requests=approval_requests)
         config = getattr(policy, 'config', None)
         prefixes = tuple(p.upper() for p in getattr(config, 'sensitive_env_prefixes', ()))
@@ -607,40 +642,67 @@ class WorkspaceManager:
                 base = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
                 if base.is_absolute() and (base / "ms-playwright").is_dir():
                     clean_env["PLAYWRIGHT_BROWSERS_PATH"] = str(base / "ms-playwright")
-        shell = isinstance(invocation, str)
-        cwd = self._root
-        if candidate_copy is not None:
-            if (shell or role.id != "qa" or work_order.instance_id != "qa@regression"
-                    or command not in {"python -m pytest -q", "python -m pytest -q -rs"}
-                    or target_environment != "isolated"):
-                raise PolicyViolationError("候选副本仅允许宿主固定的回归检查")
-            cwd = candidate_copy
-            clean_env.update(HOME=str(cwd), PYTHONPATH=str(cwd / "src"),
-                             PYTHONNOUSERSITE="1", PYTHONDONTWRITEBYTECODE="1")
+        # Keep the real project, its state database and the parent's home out of the command.
+        from pm_orchestrator.harnesses import StagingWorkspace
+        with (StagingWorkspace(self, work_order.read_scope) as stage,
+              TemporaryDirectory(prefix='pm-check-') as scratch):
+            cwd = stage.root
+            clean_env.update(HOME=scratch, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
+                             PYTHONPATH=str(cwd / 'src'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+            argv = ['/bin/sh', '-c', invocation] if isinstance(invocation, str) else invocation
+            # A project-relative executable must come from the filtered copy.
+            if not isinstance(invocation, str) and '/' in first[0] and not os.path.isabs(first[0]):
+                argv[0] = str(cwd / normalize_relative(first[0]))
+            invocation = self._sandbox_command(argv, clean_env)
+            def validate_lease():
+                if hasattr(policy, 'check_grant'):
+                    policy.check_grant(work_order, 'run_command')
+            validate_lease()
+            result = self._launch_command(invocation, cwd, clean_env, timeout_seconds, validate_lease)
+            validate_lease()
+            if result.returncode == 126 and 'PM sandbox:' in result.stderr:
+                raise PolicyViolationError('命令隔离环境不可用，已拒绝执行：' + result.stderr[:256])
+            if WorkspaceManager(cwd).compute_snapshot() != self.snapshot_for(stage.staging_before):
+                if work_order.instance_id == 'qa@baseline':
+                    raise CandidateChangedError('Baseline mutated isolated candidate')
+                raise CandidateChangedError('检查改变了候选副本，已丢弃副本，此结果不能作为验收依据')
+            if self.compute_snapshot() != snapshot:
+                raise CandidateChangedError('检查期间项目已变化，结果不能作为验收依据')
+            return CommandExecutionRecord(command=command, snapshot_hash=snapshot, exit_code=result.returncode,
+                attempt_id=work_order.attempt_id, sandboxed=True,
+                verification_eligible=(target_environment == 'isolated'
+                    and not getattr(policy, 'is_sensitive_command', lambda *_: False)(command, target_environment)),
+                stdout_excerpt=result.stdout[-8192:], stderr_excerpt=result.stderr[-8192:], environment=target_environment)
+
+    @staticmethod
+    def _launch_command(invocation, cwd, clean_env, timeout_seconds, validate_lease):
         try:
-            if stop_signal.get() is None or os.name != 'posix':
-                result = subprocess.run(invocation, shell=shell, cwd=cwd, env=clean_env, capture_output=True,
-                                        text=True, errors='replace', timeout=timeout_seconds)
-            else:
-                deadline = time.monotonic() + timeout_seconds
-                with subprocess.Popen(invocation, shell=shell, cwd=cwd, env=clean_env, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, text=True, errors='replace', start_new_session=True) as proc:
-                    try:
-                        while True:
+            with subprocess.Popen(invocation, cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+                try:
+                    deadline = time.monotonic() + timeout_seconds
+                    # Drain both pipes, keeping only a bounded tail even for very noisy builds.
+                    tails = [bytearray(), bytearray()]
+                    with selectors.DefaultSelector() as streams:
+                        for stream, tail in zip((proc.stdout, proc.stderr), tails):
+                            streams.register(stream, selectors.EVENT_READ, tail)
+                        while streams.get_map() or proc.poll() is None:
                             checkpoint()
+                            validate_lease()
                             left = deadline - time.monotonic()
                             if left <= 0:
-                                raise subprocess.TimeoutExpired(command, timeout_seconds)
-                            try:
-                                stdout, stderr = proc.communicate(timeout=min(left, .25))
-                                result = subprocess.CompletedProcess(command, proc.returncode, stdout, stderr)
-                                break
-                            except subprocess.TimeoutExpired:
-                                continue
-                    finally:
-                        with suppress(ProcessLookupError):
-                            os.killpg(proc.pid, signal.SIGKILL)
+                                raise subprocess.TimeoutExpired(invocation, timeout_seconds)
+                            for key, _ in streams.select(min(left, .1)):
+                                data = os.read(key.fd, 65536)
+                                if data:
+                                    key.data.extend(data)
+                                    del key.data[:-32768]
+                                else:
+                                    streams.unregister(key.fileobj)
+                    return subprocess.CompletedProcess(invocation, proc.returncode,
+                        *(tail.decode(errors='replace') for tail in tails))
+                finally:
+                    with suppress(ProcessLookupError):
+                        os.killpg(proc.pid, signal.SIGKILL)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise OrchestratorError(f'Command execution failed: {exc}') from exc
-        return CommandExecutionRecord(command=command, exit_code=result.returncode, stdout_excerpt=result.stdout[-8192:],
-                                      stderr_excerpt=result.stderr[-8192:], environment=target_environment)

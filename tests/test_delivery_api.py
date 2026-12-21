@@ -63,6 +63,8 @@ def site(tmp_path, monkeypatch):
             return m.Deliverable(order_id=work_order.order_id, instance_id="dev", role_id="implementer",
                 spec_version=spec.version, base_snapshot=work_order.base_snapshot, summary="Changed",
                 result_snapshot=self.workspace.compute_snapshot(), changed_files=[TARGET], criteria_claimed=["A"],
+                self_check_commands=[m.CommandExecutionRecord(command="compare label",
+                    exit_code=int(self.workspace.read_file(TARGET) != "保存"), snapshot_hash=self.workspace.compute_snapshot())],
                 unresolved_issues=["Required verification failed"] if "blocked" in work_order.goal else []), []
 
     def deliver(store, pid, workspace, config):
@@ -94,6 +96,50 @@ def test_auto_execute_confirms_and_delivers_once_after_acceptance(site):
         assert client.get(URL).json()["auto_delivery_enabled"]
         client.post(URL + "/turn", json=dict(text="progress?", mode="chat", sync=True)).raise_for_status()
         assert site.calls == [("trip", site.repo, "completed", True)]
+
+
+def test_blocked_model_retry_waits_for_manual_delivery_even_in_authorized_workspace(site, monkeypatch):
+    from pm_orchestrator.harnesses import RoutingAgentRunner
+    from test_cross_review import Team, config, project
+
+    monkeypatch.setenv("PM_FEATURES_PRESET", "full")
+    pm = project(site.repo, config())
+    with pm.store:
+        assert pm.store.get_project_view("p").status == "blocked"
+        pm.store.set_project_meta("p", harness_config=config(qa="reader"))
+    team = Team()
+    team.client = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(server, "RoutingAgentRunner", RoutingAgentRunner)
+    monkeypatch.setattr(server, "OpenAICompatibleClient", lambda config: team)
+    with site.client() as client:
+        response = client.post("/api/projects/p/resume", json={"sync": True})
+        response.raise_for_status()
+        detail = response.json()
+        assert detail["view"]["code_accepted"] and detail["auto_delivery_enabled"] and detail["delivery_ready"]
+        completed, = [e for e in detail["events"] if e["event_type"] == "project.completed"]
+        assert completed["payload"]["review_only"] is True
+        assert team.calls == [("qa", "reader"), ("final", "reader")]
+        assert not site.calls
+        client.post("/api/projects/p/deliver", json={"sync": True}).raise_for_status()
+        assert site.calls == [("p", site.repo, "completed", True)]
+
+
+@pytest.mark.parametrize("restriction", [dict(phase="cross_review"), dict(phase="qa_recheck"),
+                                          dict(phase="rework", extra_rework_ids=["dev"])])
+def test_restricted_resumption_is_not_publication_permission_even_after_interruption(restriction):
+    from pm_orchestrator.delivery import automatic_completion
+
+    def event(seq, name, **payload):
+        return m.ProjectEvent(project_id="trip", actor="pm", event_type=name, seq=seq, payload=payload)
+
+    events = [event(1, "batch.started"), event(2, "project.resumed", **restriction),
+              event(3, "project.stopped"), event(4, "project.resumed"), event(5, "project.completed")]
+    assert not automatic_completion(events, 3)
+    events.extend([event(6, "plan.confirmed"), event(7, "batch.started"), event(8, "project.completed")])
+    assert automatic_completion(events, 5)
+    assert not automatic_completion(events, 8)
+    events[-1].payload["review_only"] = True
+    assert not automatic_completion(events, 5)
 
 
 @pytest.mark.parametrize("automatic", [False, True])
@@ -161,10 +207,38 @@ def test_retry_rejects_changes_since_acceptance(site):
         response = client.post("/api/projects", json=dict(CREATE, auto_execute=True))
         response.raise_for_status()
         (site.repo / TARGET).write_text("external edit")
+        assert not client.get(URL).json()["delivery_ready"]
         response = client.post(URL + "/deliver", json={"sync": True})
         assert response.status_code == 409 and "工作区已变化" in response.json()["detail"]
         assert (site.repo / TARGET).read_text() == "external edit"
         assert site.calls == [("trip", site.repo, "completed", True)]
+
+
+def test_delivery_admission_pauses_the_queue_only_after_validation(site, monkeypatch):
+    emit = server.PMOrchestrator._event
+
+    def add_after_build(pm, pid, event, *args, **kwargs):
+        emit(pm, pid, event, *args, **kwargs)
+        if event == "project.completed":
+            item = m.QueuedTurn(queued_id="a" * 16, mode="chat", text="while building")
+            pm.store.queue_turn(pid, pm.store.get_project_meta(pid)["created_at"], item.queued_id, item)
+
+    monkeypatch.setattr(server.PMOrchestrator, "_event", add_after_build)
+    with site.client() as client:
+        detail = client.post("/api/projects", json=dict(CREATE, auto_execute=True)).raise_for_status().json()
+        assert [q["paused"] for q in detail["pending_turns"]] == [True]
+        body = dict(queue_action="add", mode="chat", text="before retry", queued_id="b" * 16,
+                    workspace=detail["workspace_path"], created_at=detail["created_at"])
+        client.post(URL + "/queue", json=body).raise_for_status()
+        (site.repo / TARGET).write_text("external edit")
+        assert client.post(URL + "/deliver", json={"sync": True}).status_code == 409
+        assert [q["paused"] for q in client.get(URL).json()["pending_turns"]] == [True, False]
+        (site.repo / TARGET).write_text("保存")
+        result = client.post(URL + "/deliver", json={"sync": True}).raise_for_status().json()
+        assert [q["paused"] for q in result["pending_turns"]] == [True, True]
+        assert [e["payload"]["action"] for e in result["events"] if e["event_type"] == "queue.changed"] == [
+            "add", "pause", "add", "pause"]
+        assert site.calls == [("trip", site.repo, "completed", True)] * 2
 
 
 @pytest.mark.parametrize("auth_token", [None, "test-token"])

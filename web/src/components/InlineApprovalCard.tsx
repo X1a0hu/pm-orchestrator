@@ -12,18 +12,18 @@ export function InlineApprovalCard({
   disabled: boolean;
   onSubmit: (payload: {
     approved: boolean;
-    approver: string;
+    approvalToken?: string;
     reason: string;
   }) => Promise<void>;
 }) {
-  const [approver, setApprover] = useState("release-owner");
+  const [token, setToken] = useState("");
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
   async function decide(approved: boolean) {
-    if (!approver.trim()) {
-      setError("请填写审批人名称。");
+    if (approval.requires_principal && !token.trim()) {
+      setError("请输入个人审批令牌。");
       return;
     }
     setError("");
@@ -31,12 +31,13 @@ export function InlineApprovalCard({
     try {
       await onSubmit({
         approved,
-        approver: approver.trim(),
+        approvalToken: token.trim(),
         reason: reason.trim(),
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "提交审批失败");
     } finally {
+      setToken("");
       setSubmitting(false);
     }
   }
@@ -78,15 +79,16 @@ export function InlineApprovalCard({
       </dl>
 
       <div className="approval-inputs">
-        <input
-          type="text"
+        {approval.requires_principal ? <input
+          type="password"
           className="input"
-          aria-label="审批人"
-          placeholder="审批人"
-          value={approver}
-          onChange={(event) => setApprover(event.target.value)}
+          aria-label="个人审批令牌"
+          placeholder="个人审批令牌（仅本次使用）"
+          autoComplete="off"
+          value={token}
+          onChange={(event) => setToken(event.target.value)}
           disabled={disabled || submitting}
-        />
+        /> : <span className="field-helper">单用户模式，由工作台记录当前操作者。</span>}
         <input
           type="text"
           className="input"

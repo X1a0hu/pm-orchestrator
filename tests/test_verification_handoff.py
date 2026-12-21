@@ -71,25 +71,26 @@ def test_report_preserves_verification_requirements(tmp_path, monkeypatch, backe
         assert limitation in delivery.summary
 
 
-def assert_handoff(deliverable, evidence):
+def assert_handoff(deliverable, evidence, *, blocking=False):
     assert not evidence and not deliverable.self_check_commands
     request, = deliverable.help_requests
     assert request.suggested_role_id == "qa"
     assert request.from_instance_id == "instance" and request.work_order_id == "work"
     assert request.needed_capability == "independent_verification"
-    assert not request.blocks_current_order
+    assert request.blocks_current_order is blocking
     assert "should-not-run" not in request.model_dump_json()
 
 
 @pytest.mark.parametrize("role_id", ["implementer", "ui"])
-def test_environment_description_preserves_deliverable_without_running_command(tmp_path, monkeypatch, role_id):
+@pytest.mark.parametrize("env", ["host with chromium and python", "machine with local development and productivity tools"])
+def test_environment_description_preserves_deliverable_without_running_command(tmp_path, monkeypatch, role_id, env):
     runner, args = setup_order(tmp_path, role_id)
 
     def invoke(root, messages, schema, writable):
         assert writable and "rework_feedback" in messages[0]["content"]
         (root / "src").mkdir()
         (root / "src/file").write_text("changes")
-        return schema(summary="done", requested_operations=[operation(env="host with chromium and python")])
+        return schema(summary="done", requested_operations=[operation(env=env)])
 
     monkeypatch.setattr(runner, "_invoke", invoke)
     monkeypatch.setattr(runner.workspace, "run_command", lambda *a, **kw: pytest.fail("unauthorized execution"))
@@ -114,7 +115,9 @@ def test_repeated_handoff_contains_no_model_supplied_command(tmp_path, monkeypat
                         needed_capability="independent_verification", discovered_dependency="echo should-not-run")
     monkeypatch.setattr(runner, "_invoke", lambda root, messages, schema, writable: schema(
         summary="done", requested_operations=[operation()], help_requests=[help_request, help_request]))
-    assert_handoff(*runner.run_member_execution(**args))
+    delivery, evidence = runner.run_member_execution(**args)
+    assert_handoff(delivery, evidence, blocking=True)
+    assert delivery.help_requests[0].request_id == "suggested"
 
 
 @pytest.mark.parametrize(("command", "env"), [("echo normal", "production"), ("printenv", "isolated")])
@@ -145,3 +148,158 @@ def test_custom_api_unauthorized_command_becomes_independent_check(tmp_path):
     delivery, evidence = runner.run_member_execution(**args)
     assert not delivery.unresolved_issues
     assert_handoff(delivery, evidence)
+
+
+def verification_request():
+    return m.HelpRequest(request_id="more", work_order_id="work", from_instance_id="instance",
+                         suggested_role_id="qa-main", needed_capability="independent_verification",
+                         discovered_dependency="echo should-not-run", blocks_current_order=False)
+
+
+@pytest.mark.parametrize("handoff", ["unknown_env", "host with chromium and python", "report"])
+def test_extra_qa_failure_blocks_a_passing_named_qa_after_handoff(tmp_path, handoff):
+    from test_cross_review import Team, config, project
+
+    class ExtraCheck(Team):
+        def chat_with_tools(self, messages, tools, *, model=None):
+            response = super().chat_with_tools(messages, tools, model=model)
+            if len(messages) == 2 and json.loads(messages[1]["content"])["work_order"]["instance_id"] == "qa-extra":
+                response.tool_calls[:] = [ToolCallRequest("fail", "run_command", {"command": "false"})]
+                if handoff != "report":
+                    response.tool_calls.append(ToolCallRequest("more", "run_command", {
+                        "command": "echo should-not-run", "target_environment": handoff}))
+            return response
+
+        def complete_json(self, messages, schema, *, model=None):
+            result = super().complete_json(messages, schema, model=model)
+            order = json.loads(messages[1]["content"]).get("work_order")
+            if order and order["instance_id"] == "qa-extra" and handoff == "report":
+                result.help_requests.append(verification_request())
+            return result
+
+    team = ExtraCheck(commands=("test -f src/label.txt",))
+    pm = project(tmp_path, config(qa="reader", pm="final-reader"), team,
+                 reviewers=("qa-extra", "qa-main"), verifier="qa-main")
+    with pm.store:
+        detail = pm.store.get_project_detail("p")
+        assert not detail.view.code_accepted
+        by_actor = {e.produced_by: e for e in detail.evidence}
+        assert by_actor["qa-main"].passed and not by_actor["qa-extra"].passed
+        failed = by_actor["qa-extra"]
+        status, = detail.view.latest_review.criteria_statuses
+        assert status.status == "failed" and status.evidence_ids == [failed.evidence_id]
+        delivery, = (d for d in detail.deliverables if d.instance_id == "qa-extra")
+        assert failed.commands == delivery.self_check_commands
+        assert [(c.command, c.exit_code) for c in failed.commands] == [("false", 1)]
+        assert bool(delivery.unresolved_issues) == (handoff == "unknown_env")
+        assert bool(delivery.help_requests) == (handoff != "unknown_env")
+        assert all("should-not-run" not in r.model_dump_json() for r in delivery.help_requests)
+
+
+@pytest.mark.parametrize("handoff", ["unknown_env", "host with chromium and python", "report", "denied_check"])
+def test_host_regression_failure_survives_a_later_handoff(tmp_path, monkeypatch, handoff):
+    runner, args = setup_order(tmp_path, "qa", "verification", ("read_file", "run_command"))
+    runner.workspace.write_file("tests/test_app.py", "def test_app(): assert False", write_scope=["tests"])
+    command = "python -m pytest -q -rs"
+    order = args["work_order"]
+    order.base_snapshot = runner.workspace.compute_snapshot()
+    order.status = m.WorkOrderStatus.IN_PROGRESS
+    if handoff == "denied_check":
+        order.allowed_commands = [command]
+    runner.policy.issue(order)
+    args["spec"].preservation_contract = m.PreservationContract(baseline_checks=[command], regression_checks=[command])
+
+    def regression(argv, *_):
+        assert argv[-4:] == ["-m", "pytest", "-q", "-rs"]
+        return SimpleNamespace(returncode=1, stdout="1 failed", stderr="")
+
+    monkeypatch.setattr(runner.workspace, "_launch_command", regression)
+    options = ({"help_requests": [verification_request()]} if handoff in ("report", "denied_check") else
+               {"requested_operations": [operation(env=handoff)]})
+    if handoff == "denied_check":
+        options["proposed_verification_commands"] = ["echo should-not-run"]
+    monkeypatch.setattr(runner, "_invoke", lambda root, messages, schema, writable: schema(
+        summary="claimed", verification_passed=True, criteria_claimed=["A"], **options))
+    delivery, evidence = runner.run_member_execution(**args)
+    failure, = evidence
+    assert not failure.passed and not failure.inconclusive and failure.criteria_ids == ["A"]
+    assert failure.commands == delivery.self_check_commands
+    assert [(c.command, c.exit_code, c.attempt_id) for c in failure.commands] == [(command, 1, order.attempt_id)]
+    assert bool(delivery.unresolved_issues) == (handoff in ("unknown_env", "denied_check"))
+    assert bool(delivery.help_requests) == (handoff != "unknown_env")
+    assert all("should-not-run" not in r.model_dump_json() for r in delivery.help_requests)
+
+
+@pytest.mark.parametrize("retry_item", ["A", "B"])
+def test_handoff_honors_only_a_matching_retry_and_never_creates_a_pass(tmp_path, monkeypatch, retry_item):
+    runner, args = setup_order(tmp_path, "qa", "verification", ("read_file", "run_command"))
+    args["work_order"].criteria_ids.append("B")
+    args["spec"].acceptance_criteria.append(args["spec"].acceptance_criteria[0].model_copy(update={"id": "B"}))
+    outcomes = iter([1, 0])
+
+    def retry(command, **kwargs):
+        return m.CommandExecutionRecord(command=command, exit_code=next(outcomes), sandboxed=True,
+                                        snapshot_hash=runner.workspace.compute_snapshot())
+
+    monkeypatch.setattr(runner.workspace, "run_command", retry)
+    calls = [ToolCallRequest(str(i), "run_command", {"command": "test -d src", "criteria_ids": [cid]})
+             for i, cid in enumerate(["A", retry_item])]
+    client = SimpleNamespace(chat_with_tools=lambda *a, **kw: SimpleNamespace(content="", tool_calls=calls),
+                             complete_json=lambda messages, schema, **kw: schema(
+                                 summary="claimed", verification_passed=True, criteria_claimed=["B"],
+                                 help_requests=[verification_request()]))
+    api = AgentRunner(client, runner.policy, runner.workspace, max_tool_steps=1)
+    delivery, evidence = api.run_member_execution(**args)
+    assert [c.exit_code for c in delivery.self_check_commands] == [1, 0]
+    if retry_item == "A":
+        assert not evidence
+    else:
+        failure, = evidence
+        assert failure.criteria_ids == ["A"] and not failure.passed and not failure.inconclusive
+        assert failure.commands == delivery.self_check_commands
+
+
+def test_handoff_keeps_a_failed_static_inspection(tmp_path, monkeypatch):
+    runner, args = setup_order(tmp_path, "qa", "verification", ("read_file",))
+    runner.workspace.write_file("src/label.txt", "old", write_scope=["src"])
+    monkeypatch.setattr(runner, "_invoke", lambda root, messages, schema, writable: schema(
+        summary="old label", verification_passed=False, criteria_claimed=["A"], test_cases=["read src/label.txt"],
+        expected_vs_actual="expected new, found old", help_requests=[verification_request()]))
+    delivery, evidence = runner.run_member_execution(**args)
+    failure, = evidence
+    assert not failure.passed and failure.check_kind == "static_inspection"
+    assert failure.expected_vs_actual == "expected new, found old" and delivery.help_requests
+
+
+@pytest.mark.parametrize("env,tools,limits", [
+    ("unlisted_env", ["run_command"], {"allowed_environments": ["isolated"]}),
+    ("unlisted_env", ["read_file"], {}),
+    ("dev", ["read_file"], {"allowed_environments": ["isolated"]}),
+    ("isolated", ["read_file"], {"allowed_environments": []}),
+    ("isolated", ["read_file"], {"allowed_commands": ["test -d src"]}),
+    ("host with chromium and python", ["run_command"], {"allowed_commands": []}),
+    ("host with production_db", ["run_command"], {}),
+    ("machine with prod1", ["run_command"], {}),
+    ("host with staging", ["run_command"], {}),
+    ("machine with python and eu_STAGING2", ["run_command"], {}),
+])
+@pytest.mark.parametrize("backend", ["api", "codex"])
+def test_explicit_denial_is_never_downgraded_to_a_handoff(tmp_path, monkeypatch, env, tools, limits, backend):
+    runner, args = setup_order(tmp_path, tools=tools)
+    order = args["work_order"].model_copy(update=limits)
+    order.status = m.WorkOrderStatus.IN_PROGRESS
+    runner.policy.issue(order)
+    args["work_order"] = order
+    monkeypatch.setattr(runner.workspace, "_launch_command", lambda *a, **kw: pytest.fail("unauthorized command"))
+    if backend == "codex":
+        monkeypatch.setattr(runner, "_invoke", lambda root, messages, schema, writable: schema(
+            summary="done", requested_operations=[operation(env=env)]))
+        with pytest.raises(PolicyViolationError):
+            runner.run_member_execution(**args)
+    else:
+        call = ToolCallRequest("1", "run_command", {"command": "echo should-not-run", "target_environment": env})
+        client = SimpleNamespace(chat_with_tools=lambda *a, **kw: SimpleNamespace(content="", tool_calls=[call]),
+                                 complete_json=lambda messages, schema, **kw: schema(summary="done"))
+        delivery, evidence = AgentRunner(client, runner.policy, runner.workspace, max_tool_steps=1).run_member_execution(**args)
+        assert delivery.unresolved_issues and not delivery.help_requests
+        assert not delivery.self_check_commands and not evidence

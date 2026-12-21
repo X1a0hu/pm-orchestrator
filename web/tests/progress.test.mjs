@@ -164,6 +164,27 @@ test("new live sessions use three steps and retain explicit approval, demos keep
   assert.match(render("live"), /允许写入.*app.*确认并开工/s);
 });
 
+test("only the queue head can pause or resume, and stale snapshots cannot enable a manual send", () => {
+  const detail = {
+    mode: "live", session_state: "active", harness_config: {default_backend: "custom_api", role_bindings: {}},
+    view: {status: "chat", pending_approvals: [], work_orders: []}, messages: [], events: [], current_step: 1,
+    workflow: {mode: "chat"}, pending_turns: ["a", "b"].map(k => ({queued_id: k.repeat(16), text: k, mode: "chat"})),
+  };
+  const render = fields => renderToStaticMarkup(createElement(ChatStage, {
+    detail: {...detail, ...fields}, activeBotId: "pm", engines: null, config: null,
+  }));
+  const active = render({discussing: true});
+  assert.match(active, /停止回复并暂停排队，保留待发消息/);
+  assert.equal(active.match(/暂停排队<\/button>/g).length, 1);
+  assert.equal(active.match(/取消排队/g).length, 2);
+  for (const item of detail.pending_turns) item.paused = true;
+  assert.equal(render({}).match(/继续发送/g).length, 1);
+  assert.doesNotMatch(render({}), /disabled="">继续发送/);
+  for (const fields of [{queueSyncing: true}, {discussing: true}, {workspace_busy: true}, {session_state: "archived"}]) {
+    assert.match(render(fields), /disabled="">继续发送/);
+  }
+});
+
 test("without an engine the home composer offers setup and keeps demo launches explicit", () => {
   const html = renderToStaticMarkup(createElement(ChatStage, {
     detail: null, roles: [], activeBotId: "pm", engines: {harnesses: []},

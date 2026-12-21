@@ -83,6 +83,12 @@ export function executionProgress(detail: ProjectDetailResponse) {
   const running = orders.filter(o => o.status === "in_progress");
   const workers = running.map(o => o.instance_id);
   if (running.length && running.every(o => o.phase === "verification")) stage = "独立验证";
+  const answering = detail.answer_orders?.find(a => a.status === "in_progress" &&
+    orders.some(o => o.order_id === a.answer_for && o.instance_id === a.instance_id));
+  if (answering && detail.executing) {
+    stage = "只读答疑";
+    workers.push(answering.instance_id);
+  }
   if (orders.length && !workers.length && submitted + blocked === orders.length) stage = "等待审校";
   const roles = new Map(detail.brief?.selected_members.map(m => [m.instance_id, m.role_id]));
   for (const order of orders) roles.set(order.instance_id, order.role_id);

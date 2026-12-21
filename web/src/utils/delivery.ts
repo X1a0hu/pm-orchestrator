@@ -1,4 +1,5 @@
 import type { DialogMode, ProjectDetailResponse } from "../types/api";
+import { staleReview } from "./verification";
 
 export type ComposerMode = DialogMode | "auto";
 
@@ -22,10 +23,12 @@ export function deliveryStage(stage: string) {
 }
 
 export function deliveryInfo(detail: ProjectDetailResponse) {
-  if (detail.mode !== "live" || !detail.auto_delivery_enabled) return null;
+  if (detail.mode !== "live" || !detail.auto_delivery_enabled || staleReview(detail)) return null;
   const {delivery, view} = detail;
+  const ready = detail.delivery_ready && view.status === "completed" && view.code_accepted &&
+    !view.deployed_to_production && !view.pending_approvals.length && !detail.running;
   if (!delivery) {
-    if (!view.code_accepted || view.deployed_to_production || detail.running) return null;
+    if (!ready) return null;
     return {title: "代码已验收，等待交付", action: "交付当前版本"};
   }
   if (delivery.status === "completed") return {title: "交付完成", action: ""};
@@ -33,6 +36,6 @@ export function deliveryInfo(detail: ProjectDetailResponse) {
   const stage = deliveryStage(delivery.stage);
   return {
     title: [failed ? "交付失败" : "交付中", stage].filter(Boolean).join(" · "),
-    action: failed && delivery.retryable ? "重新交付" : "",
+    action: ready && failed && delivery.retryable ? "重新交付" : "",
   };
 }

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowLeft, CheckCircle2, ChevronDown, Network, Paperclip, Play, Square, X } from "lucide-react";
+import { verificationLabel } from "../utils/verification";
 import { stopProject } from "../api/client";
 import { currentOrders, resumeLabel } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
@@ -9,7 +10,7 @@ import { MemberThread } from "./MemberThread";
 import { ReworkCard } from "./ReworkCard";
 import { AgentMessage } from "./AgentMessage";
 import type {
-  Attachment, DialogAction, Turn,
+  Attachment, DialogAction, QueuedTurn, Turn,
   ConfigResponse,
   CreateProjectPayload,
   HarnessesResponse,
@@ -62,7 +63,7 @@ function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailRespo
   const summary = results.length === 1 && results[0]?.summary;
   const preview = summary && text.includes(summary) && summary.match(/^[^。\n]{1,160}。/)?.[0];
   return <div className="review-summary">
-    <strong><CheckCircle2 size={16} aria-hidden/>代码已验收{files.size > 0 && <> · 变更 {files.size} 个文件</>}</strong>
+    <strong><CheckCircle2 size={16} aria-hidden/>开发自测通过，未经独立复核{files.size > 0 && <> · 变更 {files.size} 个文件</>}</strong>
     {preview && <AgentMessage text={preview}/>}
     <details><summary>完整执行记录<ChevronDown size={14} aria-hidden/></summary>
       <AgentMessage text={text}/>
@@ -95,7 +96,7 @@ interface ChatStageProps {
   onIterate: (feedback: string) => Promise<void>;
   onDecideApproval: (
     approvalId: string,
-    payload: { approved: boolean; approver: string; reason: string }
+    payload: { approved: boolean; approvalToken?: string; reason: string }
   ) => Promise<void>;
 }
 
@@ -212,10 +213,16 @@ export function ChatStage({
   const confirmationRef = useRef<HTMLDivElement>(null);
   const [files, setFiles] = useState<Attachment[]>([]);
   const [readingFiles, setReadingFiles] = useState(false);
-  const [queue, setQueue] = useState<Turn[]>([]);
-  const [queueError, setQueueError] = useState("");
+  const queue = detail?.pending_turns ?? [];
+  const firstQueued = queue[0];
+  const queuePending = queue.length > 0 || !!detail?.queueSyncing;
+  const waitingForQueue = useRef("");
+  const enqueueAttempt = useRef<{text: string; mode: string; id: string} | null>(null);
+  const [queueHold, setQueueHold] = useState<{id: string; error?: string} | null>(null);
+  const held = !!firstQueued && queueHold?.id === firstQueued.queued_id;
+  const queueError = held ? queueHold?.error : "";
   const autoAvailable = deliveryEnabled && !scopeLocked && !discussing && !detail?.running &&
-    !detail?.workspace_busy && !queue.length;
+    !detail?.workspace_busy && !queuePending;
   const mode = scopeLocked || (selectedMode === "auto" && !autoAvailable) ? "chat" :
     selectedMode ?? (!detail || detail.workflow.mode === "plan" ? "plan" : "chat");
   useEffect(() => {
@@ -227,22 +234,40 @@ export function ChatStage({
   const composerEnabled = !busy && !submitting && !readingFiles && !stoppingDiscussion && isPmChannel &&
     (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
   const hasDraft = !!composerText.trim() || !!files.length;
-  const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queue.length;
+  const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
   const canExecute = canManagePlan && !!plan && !hasDraft && !detail?.workspace_busy;
   const canDeliver = canManagePlan && !!delivery?.action && !detail?.workspace_busy && !discussing;
+  const queueFollowUp = firstQueued?.mode === "chat" && detail?.workflow.mode === "execute";
+  const queueReady = composerEnabled && live && detail?.session_state === "active" && !discussing &&
+    !detail.queueSyncing && (queueFollowUp || !(scopeLocked || detail.workspace_busy));
 
   useEffect(() => { if (!executing) setStoppingExecution(false); }, [executing]);
   useEffect(() => { if (!discussing) setStoppingDiscussion(false); }, [discussing]);
-  useEffect(() => {
-    if (discussing) return;
-    if (!detail || !composerEnabled || !queue.length || queueError) return;
-    const next = queue[0];
-    if (scopeLocked && next.mode === "plan") return;
+  async function processQueue(item: QueuedTurn, action: "send" | "pause" | "cancel", automatic = false) {
+    if (!detail || waitingForQueue.current || submitting) return;
+    waitingForQueue.current = item.queued_id;
     setSubmitting(true);
-    void onDialog(next).then(() => setQueue(items => items.filter(item => item !== next)))
-      .catch(err => setQueueError(err instanceof Error ? err.message : "发送失败"))
-      .finally(() => setSubmitting(false));
-  }, [discussing, scopeLocked, composerEnabled, queue, queueError]);
+    const head = item.queued_id === firstQueued?.queued_id;
+    // A 202 or a lost reply may leave the same head visible. Never replay an
+    // accepted send automatically, and never let a previous head block its successor.
+    if (head) setQueueHold({id: item.queued_id});
+    try {
+      const target = {queued_id: item.queued_id, workspace: detail.workspace_path, created_at: detail.created_at};
+      await onDialog(action === "send" ? {...target, queue_action: action, automatic} : {...target, queue_action: action});
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "排队操作失败";
+      if (head) setQueueHold({id: item.queued_id, error: message});
+      else setComposerError(message);
+    } finally {
+      waitingForQueue.current = "";
+      setSubmitting(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!queueReady || !firstQueued || firstQueued.paused || held) return;
+    void processQueue(firstQueued, "send", true);
+  }, [queueReady, firstQueued, held]);
 
   async function stop(lane: "execution" | "discussion") {
     if (!detail) return;
@@ -251,8 +276,8 @@ export function ChatStage({
     try {
       const result = await stopProject(detail.view.project_id, lane);
       if (lane === "discussion") {
-        setQueue([]);
-        setQueueError("");
+        if (firstQueued) setQueueHold({id: firstQueued.queued_id});
+        onRefresh();
       }
       if (!result.stopping) { setStopping(false); onRefresh(); }
     }
@@ -296,7 +321,7 @@ export function ChatStage({
   const defaults = defaultHarness(engines);
   const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
   const needsSetup = !detail && (!engines || !canStartLive);
-  const shouldQueue = discussing || queue.length > 0;
+  const shouldQueue = discussing || queuePending;
 
   const composerPlaceholder = needsSetup ? "输入需求，配置引擎后发送，或选择上方离线演练…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" :
@@ -335,9 +360,22 @@ export function ChatStage({
           setSelectedMode("chat");
           await onDialog({text, mode: "plan", auto_execute: true, attachments: files});
         } else {
-          const turn: Turn = {text, mode: generatePlan ? "plan" : mode, attachments: files};
-          if (shouldQueue) setQueue(items => [...items, turn]);
-          else await onDialog(turn);
+          const turnMode = generatePlan ? "plan" : mode;
+          const retry = enqueueAttempt.current?.text === text && enqueueAttempt.current.mode === turnMode;
+          if (shouldQueue || retry) {
+            if (files.length) throw new Error("附件仅在本轮使用。请等前面的消息处理完后再发送，本次输入仍保留。");
+            // Keep the same id if acknowledgement was lost. No attachment bytes or executable actions are serialized.
+            if (enqueueAttempt.current?.text !== text || enqueueAttempt.current.mode !== turnMode) {
+              const bytes = crypto.getRandomValues(new Uint8Array(16));
+              enqueueAttempt.current = {text, mode: turnMode, id: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("")};
+            }
+            await onDialog({queue_action: "add", queued_id: enqueueAttempt.current.id, text, mode: turnMode,
+              workspace: detail.workspace_path, created_at: detail.created_at});
+            enqueueAttempt.current = null;
+          } else {
+            const turn: Turn = {text, mode: turnMode, attachments: files};
+            await onDialog(turn);
+          }
         }
         if (generatePlan) setSelectedMode("plan");
       } else if (canAnswer) {
@@ -519,9 +557,7 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              {lightweight
-                ? (detail.view.code_accepted ? "代码已完成" : executing ? "研发进行中" : "代码未完成")
-                : `代码验收：${detail.view.code_accepted ? "已通过" : "未完成"}`}
+              {executing ? "研发进行中" : verificationLabel(detail)}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
               <span
@@ -676,6 +712,7 @@ export function ChatStage({
             {plan && !detail.running && <div key={plan.token} ref={confirmationRef} className="execution-confirm">
               <strong>{planLabel} v{plan.revision} · 快照 {shortHash(plan.snapshot)}</strong>
               <div>允许写入：{plan.write_scope.join("、")}</div>
+              {detail.plan_warnings?.map(warning => <div key={warning} role="status" className="delivery-note">{warning}</div>)}
               {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
               {workOrdersEnabled ? (
                 <label className="rework-row">每单自动返工上限
@@ -687,7 +724,7 @@ export function ChatStage({
                 </label>
               ) : (
                 <div className="field-helper">
-                  轻量直接执行模式（已停用{disabledModuleNames.join("、")}，确认后直接写入允许范围）
+                  轻量直接执行模式（已停用{disabledModuleNames.join("、")}，确认后直接写入允许范围）。执行后按项核对开发自测，本轮不派发独立 QA。
                 </div>
               )}
               <div className="dialog-options">
@@ -771,17 +808,17 @@ export function ChatStage({
                 onClick={() => void resumeExecution()}><Play size={13} />继续{resumePhase}</button>
             </div>}
           {queue.length > 0 && <div className="pending-turns">
-            {queue.map((item,i) => <div className="pending-turn" key={i}>
-              <span>{i === 0 && queueError ? "已暂停" : i === 0 && submitting ? "发送中" :
+            {queue.map((item,i) => <div className="pending-turn" key={item.queued_id}>
+              <span>{item.paused || i === 0 && queueError ? "已暂停" : waitingForQueue.current === item.queued_id ? "处理中" :
+                i === 0 && held ? "等待送达确认" :
                 scopeLocked && item.mode === "plan" ? "等待解除规划限制" : "排队中"} · {item.text}</span>
-              {i === 0 && queueError && <button type="button" className="btn"
-                disabled={!composerEnabled || discussing || (scopeLocked && item.mode === "plan")}
-                onClick={() => setQueueError("")}>重试发送</button>}
-              <button type="button" className="icon-btn" title="取消排队" disabled={i === 0 && submitting}
-                onClick={() => {
-                  setQueue(items => items.filter((_,n) => i !== n));
-                  if (i === 0) setQueueError("");
-                }}><X size={14}/></button>
+              {i === 0 && !item.paused && <button type="button" className="btn" disabled={submitting || stoppingDiscussion}
+                onClick={() => void processQueue(item, "pause")}>暂停排队</button>}
+              {i === 0 && (item.paused || held && !discussing && !submitting) && <button type="button" className="btn"
+                disabled={!queueReady}
+                onClick={() => void processQueue(item, "send")}>{item.paused ? "继续发送" : "重试发送"}</button>}
+              <button type="button" className="icon-btn" title="取消排队" disabled={submitting}
+                onClick={() => void processQueue(item, "cancel")}><X size={14}/></button>
             </div>)}
           </div>}
           {queueError && <div role="alert" className="composer-hint composer-hint--error">排队已暂停，{queueError}</div>}
@@ -844,7 +881,7 @@ export function ChatStage({
               </div>
             </>}
             <div className="toolbar-spacer"/>
-            {discussing && live && <button type="button" className="icon-btn" title="停止回复并清空排队消息"
+            {discussing && live && <button type="button" className="icon-btn" title="停止回复并暂停排队，保留待发消息"
               aria-label="停止回复" disabled={stoppingDiscussion} onClick={() => void stop("discussion")}>
               <Square size={15} fill="currentColor"/>
             </button>}

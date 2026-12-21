@@ -11,7 +11,7 @@ const modules: Array<{
   {
     key: "devops_enabled",
     label: "运维角色（DevOps）",
-    description: "关闭后在规划、咨询与派发中屏蔽 devops，并跳过发布门控。",
+    description: "开启后可分配运维任务。生产操作始终需要审批。",
   },
   {
     key: "qa_enabled",
@@ -115,6 +115,10 @@ export function FeaturesForm({ active, saving, setSaving, onSaved }: Props) {
         <span className="field-helper">
           保留原有全部代码与历史数据，停用模块后可随时在此重新开启恢复。
         </span>
+        {values.qa_enabled && !values.work_orders_enabled && <p className="field-helper field-helper--error" role="status">
+          测试角色已开启，工单系统已关闭。轻量模式不会派发独立 QA，请同时开启工单系统。
+        </p>}
+        {values.work_orders_enabled && <p className="field-helper">请为开发与代码审查指定不同模型。身份冲突时系统会暂停复核，保留已有改动。</p>}
         {modules.map(({ key, label, description }) => (
           <div className="field" key={key}>
             <label className="checkbox-row">

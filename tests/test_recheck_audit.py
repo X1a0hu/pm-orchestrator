@@ -45,7 +45,8 @@ def test_readonly_recheck_preserves_prior_audit_and_rejects_actual_writes(batch,
         if write:
             (tmp_path / write).write_text("unexpected edit")
         return original.model_copy(update=dict(base_snapshot=backend.base_snapshot,
-            result_snapshot=pm.workspace.compute_snapshot(), changed_files=[])), []
+            result_snapshot=pm.workspace.compute_snapshot(), changed_files=[],
+            attempt_id=backend.attempt_id, self_check_commands=[])), []
 
     monkeypatch.setattr(pm.runner, "run_member_execution", inspect)
     checked = pm._execute(spec, backend)
@@ -61,6 +62,26 @@ def test_readonly_recheck_preserves_prior_audit_and_rejects_actual_writes(batch,
         assert checked.base_snapshot == original.base_snapshot
         assert last["finding"] == first["finding"]
         assert last["finding"]["triggered_roles"] == ["qa"]
+
+
+@pytest.mark.parametrize("replay", ["delivery", "command"])
+def test_rechecking_same_snapshot_cannot_replay_prior_receipts(batch, monkeypatch, replay):
+    pm, spec = batch
+    backend, *_ = pm._active_orders("p")
+    previous = pm._execute(spec, backend)
+    old_attempt = previous.attempt_id
+
+    def inspect(**kwargs):
+        return previous.model_copy(update=dict(base_snapshot=backend.base_snapshot,
+            result_snapshot=pm.workspace.compute_snapshot(), changed_files=[],
+            attempt_id=old_attempt if replay == "delivery" else backend.attempt_id,
+            self_check_commands=previous.self_check_commands if replay == "command" else [])), []
+
+    monkeypatch.setattr(pm.runner, "run_member_execution", inspect)
+    assert pm._execute(spec, backend) is None
+    assert backend.status == m.WorkOrderStatus.BLOCKED and backend.attempt_id != old_attempt
+    assert len(pm.store.list_deliverables("p")) == 1
+    assert all(g.revoked_at for g in pm.store.list_grants("p"))
 
 
 def test_readonly_recheck_retains_existing_violation(batch):

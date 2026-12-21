@@ -212,6 +212,7 @@ export function phaseLabel(phase: string): string {
 
 export const ROLE_LABELS: Record<string, string> = {
   pm: "项目经理",
+  review: "代码终审",
   architect: "系统架构师",
   implementer: "开发工程师",
   ui: "界面设计师",

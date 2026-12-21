@@ -18,7 +18,7 @@ export function updateModel(config: ProjectHarnessConfig, role: string, backend:
 
 // Keep existing overrides editable even when a plugin has been removed.
 export function roleTargets(roles: RoleManifest[], config: ProjectHarnessConfig, initial = "") {
-  const ids = new Set([...roles.map(role => role.id), "pm", ...Object.keys(config.role_bindings)]);
+  const ids = new Set([...roles.map(role => role.id), "pm", "review", ...Object.keys(config.role_bindings)]);
   if (initial) ids.add(initial);
   return [...ids];
 }

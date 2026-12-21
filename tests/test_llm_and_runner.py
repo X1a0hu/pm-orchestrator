@@ -284,7 +284,8 @@ def test_execution_uses_observed_files_commands_and_current_snapshot(spec):
     assert deliverable.base_snapshot == base != deliverable.result_snapshot == workspace.compute_snapshot()
     assert [c.command for c in deliverable.self_check_commands] == ["pytest"]
     assert evidence[0].commands == deliverable.self_check_commands
-    assert evidence[0].passed and evidence[0].criteria_ids == ["AC1"]
+    # The successful pytest receipt cannot clear two policy violations on this attempt.
+    assert not evidence[0].passed and evidence[0].criteria_ids == ["AC1"]
     assert evidence[0].snapshot_hash == deliverable.result_snapshot
     assert llm.prompts[-1][2] == "model-qa"
 

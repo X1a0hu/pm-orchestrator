@@ -211,7 +211,7 @@ def test_guard_and_child_process_environment(tmp_path, monkeypatch, role, order)
     result = ws.run_command(f'"{sys.executable}" child.py', **args)
     assert result.exit_code == 0, result.stderr_excerpt
     cwd, child_keys = json.loads(result.stdout_excerpt)
-    assert Path(cwd) == tmp_path and 'PATH' in child_keys
+    assert Path(cwd) != tmp_path and not Path(cwd).exists() and 'PATH' in child_keys
     assert set(keys).isdisjoint(child_keys)
 
 

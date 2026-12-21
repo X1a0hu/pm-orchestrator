@@ -103,7 +103,7 @@ export function ActivitySummaryCard({
 
   const acceptedCount = orders.filter((o) => o.status === "accepted").length;
   const freshEvidence = detail.evidence.filter(
-    (e) => !e.stale && e.snapshot_hash === detail.view.current_snapshot
+    (e) => !detail.candidate_changed && !e.stale && e.snapshot_hash === detail.view.current_snapshot
   );
 
   return (

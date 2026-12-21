@@ -35,6 +35,7 @@ def test_security_tools_scope_and_snapshot_provenance(tmp_path):
     assert {r.id for r in registry.list_roles()} == ROLES
     role = registry.get('security')
     assert role.default_write_scope == [] and role.phases == ['planning', 'verification']
+    workspace.write_file('auth/config', 'default=deny', write_scope=['auth'])
     spec = demo_team.synthesize(demo_team.intake('p', '权限检查'), 2)
     order = m.WorkOrder(order_id='order', project_id='p', instance_id='security', role_id=role.id, title='复核',
         goal='核对配置', spec_version=2, base_snapshot=workspace.compute_snapshot(), criteria_ids=['AC2'],
@@ -49,14 +50,19 @@ def test_security_tools_scope_and_snapshot_provenance(tmp_path):
 
     class Reader:
         def chat_with_tools(self, messages, tools, **kwargs):
-            assert [tool['function']['name'] for tool in tools] == ['list_files']
+            assert {tool['function']['name'] for tool in tools} == ({'read_file'} if 'read_file' in order.allowed_tools else {'list_files'})
             if messages[-1]['role'] == 'tool':
                 return LLMChatResponse(content='检查完成')
+            if 'read_file' in order.allowed_tools:
+                return LLMChatResponse(tool_calls=[ToolCallRequest(id='read', name='read_file', arguments={'relative_path': 'auth/config'})])
             return LLMChatResponse(tool_calls=[ToolCallRequest(id='read', name='list_files', arguments={})])
 
         def complete_json(self, messages, schema, **kwargs):
             return schema(summary='检查清单', verification_passed=True, criteria_claimed=['AC2'])
 
+    delivery, evidence = AgentRunner(Reader(), policy, workspace).run_member_execution(spec=spec, work_order=order, role=role)
+    assert delivery.changed_files == [] and not evidence[0].passed  # File names cannot prove static review.
+    order.allowed_tools = ['read_file']
     delivery, evidence = AgentRunner(Reader(), policy, workspace).run_member_execution(spec=spec, work_order=order, role=role)
     assert delivery.changed_files == [] and evidence[0].passed
     assert evidence[0].role_id == 'security' and evidence[0].snapshot_hash == delivery.result_snapshot
@@ -238,7 +244,7 @@ def test_http_persistence_answer_approval_iteration_and_sse_replay(tmp_path):
         assert approval.status_code == 200
         detail = approval.json()
         assert detail['view']['deployed_to_production'] and detail['external_operations'][0]['status'] == 'confirmed_succeeded'
-        assert next(msg for msg in detail['messages'] if msg['kind'] == 'approval_decision')['actor'] == '发布负责人'
+        assert next(msg for msg in detail['messages'] if msg['kind'] == 'approval_decision')['actor'] == 'local-owner'
         assert detail['approval_decisions'][0]['approved']
         compressed = client.get('/api/projects/release', headers={'Accept-Encoding': 'gzip'})
         assert compressed.headers['content-encoding'] == 'gzip' and compressed.json() == detail

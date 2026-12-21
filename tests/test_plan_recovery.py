@@ -52,6 +52,10 @@ def test_resume_only_the_interrupted_read_only_dispatch(tmp_path, monkeypatch, f
         assert result.status_code == (200 if isinstance(failure, Stopped) else 500)
         detail = m.ProjectDetailResponse.model_validate(client.get(URL).json())
         assert detail.resume_available and not detail.view.work_orders and not detail.brief
+        queued = dict(queue_action="add", mode="chat", text="before resume", queued_id="r" * 16,
+                      workspace=detail.workspace_path, created_at=detail.created_at)
+        added = client.post(URL + "/queue", json=queued).raise_for_status().json()
+        assert added["resume_available"] and not added["pending_turns"][0]["paused"]
         assert not recovery._can_resume_dispatch(detail, plan["snapshot"], FeatureSettings.full())
         for change in (lambda d: d.workflow.plan.write_scope.append("extra"),
                        lambda d: setattr(d.workflow.plan, "token", "changed"),
@@ -63,6 +67,7 @@ def test_resume_only_the_interrupted_read_only_dispatch(tmp_path, monkeypatch, f
         (tmp_path / "external.txt").touch()
         assert not client.get(URL).json()["resume_available"]
         assert client.post(URL + "/resume", json={"sync": True}).status_code == 409
+        assert not client.get(URL).json()["pending_turns"][0]["paused"]
         (tmp_path / "external.txt").unlink()
     with TestClient(server.create_app(tmp_path)) as client:
         assert Team.attempts == 1 and client.get(URL).json()["resume_available"]
@@ -70,6 +75,8 @@ def test_resume_only_the_interrupted_read_only_dispatch(tmp_path, monkeypatch, f
         after.raise_for_status()
         data = after.json()
         assert data["view"]["status"] == "completed" and Team.attempts == 2
+        assert data["pending_turns"][0]["paused"]
+        assert client.post(URL + "/queue", json=dict(queued, queue_action="send", automatic=True)).status_code == 409
         assert sum(e["event_type"] == "plan.confirmed" for e in data["events"]) == 1
         assert sum(msg["kind"] == "confirmation" for msg in data["messages"]) == 1
         assert (tmp_path / "frontend/result.txt").read_text() == "保存"

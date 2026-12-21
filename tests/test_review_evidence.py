@@ -26,6 +26,7 @@ def _digest(data):
 
 @pytest.fixture
 def context(tmp_path, monkeypatch):
+    monkeypatch.setattr(h, "codex_sandbox", lambda: True)
     host = tmp_path / "host"
     monitor = host / ".pm-agent/monitor"
     monitor.mkdir(parents=True, mode=0o700)

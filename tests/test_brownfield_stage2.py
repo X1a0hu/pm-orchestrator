@@ -11,7 +11,7 @@ from pm_orchestrator.interfaces import LLMChatResponse, OrchestratorError, Polic
 from pm_orchestrator.orchestrator import create_orchestrator
 from pm_orchestrator.state import StateStore
 from pm_orchestrator.workspace import WorkspaceManager
-from test_full_stack_e2e import _ContractScenarioLLM
+from test_full_stack_e2e import SCRIPTED_MODELS, _ContractScenarioLLM
 
 
 def test_controlled_move_and_delete(tmp_path):
@@ -111,7 +111,8 @@ class RefactorLLM(_ContractScenarioLLM):
         calls = []
         if order["role_id"] == "qa":
             self.contexts.append(data["latest_baseline"])
-            calls = [("list_files", {})] if self.static else [("run_command", {"command": "test -f backend/new"})]
+            calls = ([("read_file", {"relative_path": "backend/new"})] if self.static else
+                     [("run_command", {"command": "test -f backend/new"})])
         elif order["instance_id"] == "implementer-backend" and order["spec_version"] == 2:
             calls = [("move_file", {"source_path": "backend/old", "destination_path": "backend/new"}),
                      ("delete_file", {"relative_path": "backend/remove"})]
@@ -123,7 +124,7 @@ def pm(tmp_path):
     (tmp_path / "backend").mkdir()
     for name in ("old", "remove"):
         (tmp_path / "backend" / name).write_text("original\n")
-    system = create_orchestrator(tmp_path, llm=RefactorLLM())
+    system = create_orchestrator(tmp_path, llm=RefactorLLM(), harness_config=SCRIPTED_MODELS)
     yield system
     system.store.close()
 
@@ -150,6 +151,10 @@ def test_refactoring_flow(pm, check, passed):
     detail = pm.store.get_project_detail("p")
     run, = detail.baseline_runs
     assert run.snapshot_hash == before != view.current_snapshot
+    baseline, = (g for g in detail.grants if g.order_id == run.run_id)
+    assert baseline.revoked_at and baseline.attempt_id == run.commands[0].attempt_id
+    assert baseline.allowed_commands == [check] and baseline.allowed_environments == ["isolated"]
+    assert baseline.allowed_tools == ["run_command"] and not baseline.write_scope
     assert run.passed is passed and run.commands[0].exit_code == int(not passed)
     assert [ctx["run_id"] for ctx in llm.contexts] == [run.run_id, run.run_id]
     evidence, = detail.evidence
@@ -167,7 +172,8 @@ def test_static_qa_and_passing_baseline_are_not_regression_proof(pm):
     pm.runner.llm.static = True
     view = start(pm)
     assert pm.store.list_baseline_runs("p")[0].passed
-    assert pm.store.list_evidence("p")[0].check_kind == "static_inspection"
+    check, = pm.store.list_evidence("p")
+    assert check.check_kind == "static_inspection" and check.passed
     assert not view.code_accepted and view.latest_review.criteria_statuses[0].status == "unverified"
 
 

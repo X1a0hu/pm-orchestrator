@@ -211,7 +211,7 @@ test("ChatStage, RightDrawer and CollaborationBoard hide rework, work orders and
 test("PM delivery state, stage and retry stay scoped to the accepted live version", () => {
   const config = {workspace: "/repo", llm: {configured: false}, features: disabledFeatures, auto_delivery_enabled: true};
   const detail = {
-    mode: "live", auto_delivery_enabled: true, running: false, executing: false, discussing: false,
+    mode: "live", auto_delivery_enabled: true, delivery_ready: true, running: false, executing: false, discussing: false,
     current_step: 5, harness_config: {default_backend: "codex", role_bindings: {}},
     workflow: {mode: "execute", consultants: []},
     view: {project_id: "example", status: "completed", work_orders: [], pending_approvals: [], code_accepted: true},
@@ -224,7 +224,12 @@ test("PM delivery state, stage and retry stay scoped to the accepted live versio
   assert.match(render(), /等待交付.*交付当前版本/s);
   assert.match(render({delivery: failure}), /交付失败 · 6\/6 推送代码.*提交 01234567.*远端不可用.*重新交付/s);
   assert.match(render({delivery: failure, workspace_busy: true}), /disabled="">重新交付/);
-  assert.match(render({delivery: failure, view: {...detail.view, deployed_to_production: true}}), /重新交付/);
+  assert.doesNotMatch(render({delivery: failure, view: {...detail.view, deployed_to_production: true}}), /重新交付/);
+  for (const state of [{delivery_ready: false}, {delivery_ready: undefined},
+    {view: {...detail.view, status: "waiting_approval"}}]) {
+    assert.doesNotMatch(render(state), /交付当前版本/);
+    assert.doesNotMatch(render({...state, delivery: failure}), /重新交付/);
+  }
   assert.doesNotMatch(render({delivery: {...failure, retryable: false}}), /重新交付/);
   assert.doesNotMatch(render({view: {...detail.view, code_accepted: false}}), /交付当前版本/);
   assert.doesNotMatch(render({view: {...detail.view, deployed_to_production: true}}), /交付当前版本/);

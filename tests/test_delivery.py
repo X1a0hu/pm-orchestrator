@@ -73,17 +73,50 @@ def target(tmp_path, monkeypatch):
         store.save_spec(m.UnifiedSpec(project_id='p', version=1, status='locked', summary='UI',
             clauses=[dict(clause_id='a', title='UI', owner_instance_id='dev', details='test')],
             acceptance_criteria=[dict(id='a', description='UI', verifiable_by='dev')]))
+        store.save_work_order(m.WorkOrder(order_id='w', project_id='p', instance_id='dev', role_id='implementer',
+            spec_version=1, title='edit', goal='UI', attempt_id='round1', status='accepted',
+            base_snapshot=plan.snapshot, criteria_ids=['a']))
         store.save_review_report(m.ReviewReport(review_id='r', project_id='p', spec_version=1,
+            execution_complete=True, reviewed_attempts={'w': 'round1'},
             snapshot_hash=snapshot, verdict='accepted', summary='OK', code_accepted=True,
-            criteria_statuses=[dict(criterion_id='a', status='verified')]))
+            criteria_statuses=[dict(criterion_id='a', status='verified', assurance='self_check')]))
         store.update_project_status('p', status='completed', code_accepted=True)
         store.append_event(m.ProjectEvent(project_id='p', actor='pm', event_type='batch.started',
-            payload=dict(batch_base_files=base, batch_base_snapshot=plan.snapshot)))
+            payload=dict(batch_base_files=base, batch_base_snapshot=plan.snapshot, previous_orders=[])))
         store.append_event(m.ProjectEvent(project_id='p', actor='pm', event_type='project.completed'))
         def run():
             d.deliver(store, 'p', workspace, cfg)
             return d.present(store.get_project_detail('p'), cfg)
         yield SimpleNamespace(**locals())
+
+
+@pytest.mark.parametrize('change', ['old_report', 'old_attempt', 'no_assurance', 'code_blocker'])
+def test_old_or_unbound_review_cannot_start_delivery(target, change):
+    detail = target.store.get_project_detail('p')
+    review = detail.view.latest_review
+    if change == 'old_report':
+        review.execution_complete = False
+        review.reviewed_attempts = {}
+    elif change == 'old_attempt':
+        detail.view.work_orders[0].attempt_id = 'round2'
+    elif change == 'no_assurance':
+        review.criteria_statuses[0].assurance = 'none'
+    elif change == 'code_blocker':
+        review.blocking_reasons.append('must fix')
+    assert not d.present(detail, target.cfg).delivery_ready
+    with pytest.raises(d.DeliveryError, match='重新验收'):
+        d.accepted(detail, target.workspace, target.cfg)
+    assert not target.actions
+
+
+def test_delivery_action_reflects_current_approval_and_accepted_batch(target):
+    detail = target.store.get_project_detail('p')
+    assert d.present(detail, target.cfg).delivery_ready
+    detail.view.status = 'waiting_approval'
+    assert not d.present(detail, target.cfg).delivery_ready
+    detail.view.status = 'completed'
+    detail.view.deployed_to_production = True
+    assert not d.present(detail, target.cfg).delivery_ready
 
 
 def test_release_identical_tree_and_keep_unrelated_index(target):

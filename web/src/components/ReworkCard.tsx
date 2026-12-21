@@ -13,7 +13,7 @@ export function ReworkCard({detail, onGrant, disabled}: {
   const ids = detail.extra_rework_order_ids;
   const review = detail.view.latest_review;
   if (!ids?.length || !review || detail.running || detail.view.status !== "blocked" ||
-      detail.view.pending_approvals.length || review.snapshot_hash !== detail.view.current_snapshot) return null;
+      detail.candidate_changed || detail.view.pending_approvals.length || review.snapshot_hash !== detail.view.current_snapshot) return null;
   const orders = detail.view.work_orders.filter(o => ids.includes(o.order_id));
   if (orders.length !== ids.length) return null;
   return <details className="rework-card" key={review.review_id}>

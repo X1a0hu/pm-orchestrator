@@ -12,10 +12,23 @@ import dotenv
 import openai
 
 from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cross_review import observe_model
 from pydantic import Field, ValidationError
 
 from pm_orchestrator.interfaces import LLMChatResponse, OrchestratorError, TModel, ToolCallRequest
-from pm_orchestrator.models import StrictModel
+from pm_orchestrator.models import ReviewReport, StrictModel
+
+
+def output_schema(schema: type[TModel]) -> dict[str, Any]:
+    """The model never supplies host attribution, completion or assurance labels."""
+    result = schema.model_json_schema()
+    if issubclass(schema, ReviewReport):
+        for field in ("author_models", "model_identity", "reviewed_attempts", "execution_complete"):
+            result["properties"].pop(field, None)
+        definitions = result.get("$defs", {})
+        definitions.pop("ModelIdentity", None)
+        definitions.get("CriterionStatus", {}).get("properties", {}).pop("assurance", None)
+    return result
 
 
 class OpenAIConfig(StrictModel):
@@ -117,7 +130,7 @@ class OpenAICompatibleClient:
         model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
     ) -> TModel:
         instruction = "仅输出一个符合以下 JSON Schema 的 JSON 值：\n" + json.dumps(
-            schema.model_json_schema(), ensure_ascii=False
+            output_schema(schema), ensure_ascii=False
         )
         history = list(messages)
         if history and history[0]["role"] == "system" and isinstance(history[0].get("content"), str):
@@ -139,6 +152,7 @@ class OpenAICompatibleClient:
                 del options["response_format"]
                 response = self.client.chat.completions.create(messages=history, **options)
             checkpoint()
+            observe_model(getattr(response, "model", None))
             content = _message(response).content or ""
             try:
                 return _parse_json(content, schema)
@@ -161,6 +175,7 @@ class OpenAICompatibleClient:
             **({"tools": tools} if tools else {}),
         )
         checkpoint()
+        observe_model(getattr(response, "model", None))
         message = _message(response)
         calls = []
         for call in getattr(message, "tool_calls", None) or []:

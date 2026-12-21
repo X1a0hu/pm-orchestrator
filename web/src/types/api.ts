@@ -197,7 +197,33 @@ export interface UnifiedSpec {
   user_decisions_needed: string[];
 }
 
+export interface TaskGrant {
+  attempt_id: string;
+  order_id: string;
+  instance_id: string;
+  role_id: string;
+  phase: string;
+  spec_version: number;
+  base_snapshot: string;
+  issued_snapshot?: string;
+  read_scope: string[] | null;
+  write_scope: string[];
+  allowed_tools: string[];
+  allowed_commands: string[] | null;
+  allowed_environments: string[] | null;
+  network_enabled: false;
+  issued_at: string;
+  expires_at: string;
+  revoked_at: string;
+  reason: string;
+}
+
 export interface WorkOrder {
+  read_scope?: string[] | null;
+  allowed_commands?: string[] | null;
+  allowed_environments?: string[] | null;
+  attempt_id?: string;
+  answer_for?: string;
   phase?: string | null;
   order_id: string;
   project_id: string;
@@ -229,7 +255,36 @@ export interface HelpRequest {
   blocks_current_order: boolean;
 }
 
+export interface HelpReply {
+  request_id: string;
+  work_order_id: string;
+  answer: string;
+  resolved: boolean;
+}
+
+export interface HelpExchange {
+  project_id: string;
+  spec_version: number;
+  request: HelpRequest;
+  criteria_ids: string[];
+  source_attempt_id: string;
+  target_order_id: string;
+  target_instance_id: string;
+  target_attempt_id: string;
+  answer_order_id: string;
+  consumed_by_attempt_id: string;
+  verification: boolean;
+  status: "routed" | "received" | "replied" | "resolved" | "blocked";
+  answer: string;
+  evidence_ids: string[];
+  snapshot_hash: string;
+  reason: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ApprovalRequest {
+  requires_principal?: boolean;
   approval_id: string;
   project_id: string;
   work_order_id: string;
@@ -256,6 +311,11 @@ export interface ApprovalDecision {
 }
 
 export interface CommandExecutionRecord {
+  criteria_ids?: string[];
+  verification_eligible?: boolean;
+  sandboxed?: boolean;
+  snapshot_hash?: string;
+  attempt_id?: string;
   command: string;
   exit_code: number;
   stdout_excerpt: string;
@@ -263,7 +323,20 @@ export interface CommandExecutionRecord {
   environment: string;
 }
 
+export interface ModelIdentity {
+  backend: HarnessBackend;
+  model: string;
+  requested_model: string;
+  observed_models: string[];
+  source: "runtime" | "binding" | "unknown";
+}
+
 export interface VerificationEvidence {
+  inconclusive?: boolean;
+  attempt_id?: string;
+  order_id?: string;
+  spec_version?: number;
+  model_identity?: ModelIdentity | null;
   check_kind: "static_inspection" | "command_verification";
   evidence_id: string;
   project_id: string;
@@ -282,6 +355,9 @@ export interface VerificationEvidence {
 }
 
 export interface Deliverable {
+  attempt_id?: string;
+  help_replies?: HelpReply[];
+  model_identity?: ModelIdentity | null;
   order_id: string;
   instance_id: string;
   role_id: string;
@@ -297,6 +373,7 @@ export interface Deliverable {
 }
 
 export interface CriterionStatus {
+  assurance?: "none" | "self_check" | "independent" | "manual";
   criterion_id: string;
   status: "verified" | "failed" | "unverified";
   evidence_ids: string[];
@@ -312,6 +389,10 @@ export interface ReworkInstruction {
 }
 
 export interface ReviewReport {
+  reviewed_attempts?: Record<string, string>;
+  execution_complete?: boolean;
+  author_models?: string[];
+  model_identity?: ModelIdentity | null;
   review_id: string;
   project_id: string;
   spec_version: number;
@@ -459,6 +540,34 @@ export type UpdateCustomAPIPayload = Partial<Omit<CustomAPIConfigView, "configur
 export type SessionAction = "rename" | "archive" | "trash" | "restore" | "purge";
 export type SessionChange = (project: ProjectSummary, action: SessionAction, title?: string) => Promise<void>;
 
+export type MemorySession = {projectId: string; workspace: string; created_at: string};
+export type MemoryView = "todo" | "decision" | "history" | "sources" | "members";
+export interface MemoryEntry {
+  kind: "todo" | "decision";
+  status: "open" | "in_progress" | "done" | "cancelled" | "proposed" | "confirmed" | "withdrawn";
+  item_id: string;
+  version: number;
+  text: string;
+  owner: string;
+  dependencies: string[];
+  target_revision: number | null;
+  applies_to: string[];
+  source_id: string;
+  source_revision: number;
+  evidence: string;
+  updated_by: "user" | "pm" | "legacy";
+  updated_at: string;
+}
+export type MemorySource = {source_id: string; actor: string; text: string; created_at: string; message_id: string};
+export type MemoryHeader = {
+  actor: string; updated_at: string | null; snapshot: string; spec_version: number | null; versions: number;
+};
+export type MemoryPage = {rows: (MemoryEntry | MemorySource | MemoryHeader)[]; has_more: boolean};
+export type MemoryEdit = Partial<Omit<MemoryEntry, "status" | "updated_by" | "updated_at" | "source_revision">> & {
+  kind: MemoryEntry["kind"];
+  action: "add" | "update" | "start" | "complete" | "cancel" | "reopen" | "confirm" | "withdraw";
+};
+
 export interface ProjectSummary {
   title: string;
   session_state: "active" | "archived" | "trashed";
@@ -501,7 +610,12 @@ export interface ExtraRework {
   attempts: number;
   note?: string;
 }
-export type DialogAction = Turn | { plan: DraftPlan; rework_limit?: number } |
+export type QueuedTurn = {queued_id: string; text: string; mode: DialogMode; paused: boolean};
+export type QueueAction = {workspace: string; created_at: string; queued_id: string} & (
+  {queue_action: "add"; mode: DialogMode; text: string} | {queue_action: "send"; automatic: boolean} |
+  {queue_action: "cancel" | "pause"}
+);
+export type DialogAction = Turn | QueueAction | { plan: DraftPlan; rework_limit?: number } |
   { resume: true; extra_rework?: ExtraRework } | { deliver: true };
 
 export interface Delivery {
@@ -513,7 +627,18 @@ export interface Delivery {
 }
 
 export interface ProjectDetailResponse {
+  created_at: string;
+  pending_turns?: QueuedTurn[];
+  /** Local only. Wait for the reconciled queue and activity flags before dispatching the next turn. */
+  queueSyncing?: boolean;
+  candidate_changed?: boolean;
+  plan_warnings?: string[];
+  grants?: TaskGrant[];
+  memory_counts?: Record<string, number>;
+  help_exchanges?: HelpExchange[];
+  answer_orders?: WorkOrder[];
   auto_delivery_enabled?: boolean;
+  delivery_ready?: boolean;
   delivery?: Delivery | null;
   extra_rework_order_ids?: string[];
   current_order_ids?: string[];

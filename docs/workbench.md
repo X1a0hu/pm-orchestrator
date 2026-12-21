@@ -37,6 +37,8 @@ pm-orchestrator serve --workspace ../pm-demo --env-file .env
 
 服务默认监听 `127.0.0.1:8765`。如需启用登录，使用 `--auto-token`。未另行指定令牌或文件时，服务会在启动工作区的 `.pm-agent/auth_token` 中生成并保留令牌。也可用 `--auth-token-file`、`PM_AUTH_TOKEN_FILE` 或 `PM_AUTH_TOKEN`。请勿将令牌、私有配置或会话数据库提交到仓库。
 
+共享工作台需要区分审批人时，设置宿主进程的 `PM_APPROVERS_FILE`。审批卡会要求个人令牌，并按目标目录、项目和环境核对权限。详见 [个人审批身份](permissions.md#个人审批身份)。
+
 ## 执行模式
 
 新建会话时可以选择 `auto`、`greenfield`、`modify` 或 `refactor`，分别用于自动判断、新建项目、修改代码和重构。重构任务可查看行为保留约定（`PreservationContract`）、基线测试（`BaselineRun`）和实际文件差异。
@@ -44,6 +46,10 @@ pm-orchestrator serve --workspace ../pm-demo --env-file .env
 默认启用 PM、开发、UI 和架构四个角色。轻量模式不进行独立 QA 签核或多轮返工，高危操作仍需人工审批。只有一个实现负责人时，测试文件随业务代码一起修改。多个独立模块并行时，单独负责测试文件的成员会等相关实现全部交付后再启动。隔离副本中的 Python 测试缓存不会写回工作区。
 
 运维、QA、安全、文档和工单系统可分别开启。设置保存在启动工作区的 `.pm-agent/features.json`。没有保存的配置时，可以用环境变量 `PM_FEATURES_PRESET=full` 启用完整流程，或用 `PM_ENABLE_DEVOPS`、`PM_ENABLE_QA`、`PM_ENABLE_SECURITY`、`PM_ENABLE_DOCS`、`PM_ENABLE_WORK_ORDERS` 分别设置为 `1` 或 `0`。四个离线演示场景始终使用完整流程。
+
+独立 QA 同时依赖测试角色和工单系统。仅打开 QA 时，轻量模式仍只进行开发自测。需要独立验收时先绑定不同的开发模型和复核模型，涉及权限时建议启用安全角色。确认计划前留意模块和模型提示。遇到模型冲突时，等会话停止后更换复核模型，按提示从已有候选继续。详见 [跨模型代码复核](cross-review.md)。
+
+「证据与审批」可逐项查看开发自测、静态检查或命令实测，以及检查命令、退出码、模型身份和临时授权。QA 与 PM 使用本批次开始时的文件状态查看差异。代码、规格或执行轮次变化后，旧报告仅供追溯。涉及权限、迁移、发布和重构等变更时，请先配置独立验证。详见 [任务授权与验收](permissions.md)。
 
 启用完整流程后，Web 真实会话按任务决定开工前的准备工作。
 
@@ -65,6 +71,10 @@ PM 对话和成员记录在工作时显示最近三项进度和已用时间，�
 
 PM 按需请求受控文件片段，可并行咨询最多三位成员。消息支持最多三个 PNG、JPEG、WebP 或 UTF-8 文本附件。原件只发给本轮参与的引擎，历史保存文件名及对话摘要。新的咨询事件保存发给对方的问答摘录，每条最多 1,200 字，遮盖常见凭据，含附件的咨询跳过正文。旧记录缺少的正文或时间会标明，私有记忆和模型推理不会写入看板。
 
+智能看板的「本轮求助」按请求号保留转交、接收、答复和解决状态。目标成员已提交时，可以通过只读答疑单补充回复。详情见 [成员求助与交接](handoff.md)。
+
+真实会话可从聊天页右上角的项目检查器打开「记忆与待办」。在这里检索来源、确认团队决策、指定负责人，或查看成员交接摘要的更新时间。确认计划时会固定本轮采用的决策版本。详情见 [项目记忆与待办](memory.md)。
+
 ### 并发和超时
 
 Codex / Antigravity 使用隔离副本，主控按完成顺序校验并写入。范围重叠、发布和自定义 API 施工仍串行。
@@ -81,7 +91,9 @@ Codex / Antigravity 单次调用默认连续 5 分钟无有效活动或累计 30
 
 其他项目正在使用同一目录时，确认和续跑会保留原计划及断点，工作台会在目录空闲后刷新。执行期间切换了工单系统开关，需要恢复原模式才能续跑或批准操作。没有可用断点时，点击「重新规划」，PM 会参考上次受阻原因和最新文件整理剩余工作，等你确认后再开工。
 
-施工期间可以同时讨论下一版。PM 根据已确认方案、进度和对话记录整理后续想法，不读取正在改写的文件，不扩大本次授权。执行结束后可用「规划下一版」结合最新代码生成新草稿，再次确认才会施工。停止讨论与停止施工相互独立，停止不撤销已写入的改动，排队中的消息仅留在当前聊天页面。
+施工期间可以同时讨论下一版。PM 根据已确认方案、进度和对话记录整理后续想法，不读取正在改写的文件，不扩大本次授权。执行结束后可用「规划下一版」结合最新代码生成新草稿，再次确认才会施工。停止讨论与停止施工相互独立，停止不撤销已写入的改动。
+
+普通文字消息按会话保存在服务端，刷新、切换成员或重启后仍可查看。每个会话最多保留 100 条待发消息。打开聊天页时会按顺序发送。停止讨论或点击「暂停排队」后，可以从队首逐条手动继续或取消。每条消息按编号去重。附件、审批、自动执行、恢复和发布请求不进入自动发送队列。
 
 ## 返工与浏览器验证
 
@@ -89,7 +101,7 @@ Codex / Antigravity 单次调用默认连续 5 分钟无有效活动或累计 30
 
 在 PM 对话、智能看板或工单页展开「追加返工」，核对工单，可选填复现信息，确认本次每单允许再修 1 至 5 次。每次追加都会重新计算连续无进展次数。服务端按原工单、文件权限、终审编号与快照复核，审批、目录变化和外部操作异常不会被自动放行。API 在确认计划时接受 `rework_limit`。会话详情的 `extra_rework_order_ids` 列出可选工单，向 `/resume` 提交 `extra_rework`，包含 `review_id`、`snapshot_hash`、`order_ids`、`attempts` 和可选 `note`。
 
-使用 Python Playwright 的项目需要在项目虚拟环境中安装 `playwright`，用工作台运行账户执行 `.venv/bin/python -m playwright install chromium --only-shell`，并安装 Chromium 系统依赖。Linux 宿主回归会将已安装的浏览器缓存路径传入临时副本，支持默认缓存目录或服务配置的绝对路径 `PLAYWRIGHT_BROWSERS_PATH`。副本使用独立 HOME。连接真实服务的测试仍需单独配置隔离服务与授权，跳过项不计为通过。
+使用 Python Playwright 的项目需要在项目虚拟环境中安装 `playwright`，用工作台运行账户执行 `.venv/bin/python -m playwright install chromium --only-shell`，并安装 Chromium 系统依赖。Linux 宿主回归可以只读使用项目外的 `ms-playwright` 浏览器缓存目录。可用默认目录，或将 `PLAYWRIGHT_BROWSERS_PATH` 设为名称为 `ms-playwright` 的无链接绝对路径。副本使用独立 HOME。宿主命令禁止联网，也会限制进程操作，依赖本地服务或完整浏览器环境的测试可能无法运行。需要这些条件时，应另行在获授权的环境收集证据，不能将跳过项当作通过。
 
 ## 命令行
 
@@ -109,7 +121,8 @@ pm-orchestrator demo --scenario full_team
 | 重构 | `pm-orchestrator start "拆分鉴权模块并保持接口兼容" --intent refactor --workspace ./my-app` |
 | 查看状态 | `pm-orchestrator status PROJECT_ID --workspace ./my-app` |
 | 查看方案 | `pm-orchestrator spec PROJECT_ID --workspace ./my-app` |
-| 批准操作 | `pm-orchestrator approve PROJECT_ID APPROVAL_ID --approver your-name --workspace ./my-app` |
+| 批准操作 | `pm-orchestrator approve PROJECT_ID APPROVAL_ID --workspace ./my-app` |
+| 仅重试独立复核 | `pm-orchestrator review PROJECT_ID --review-model reviewer-model --workspace ./my-app` |
 | 增量迭代 | `pm-orchestrator iterate PROJECT_ID "将筛选栏移到顶部并补回归测试" --workspace ./my-app` |
 
 对于在 Web 中创建的会话，CLI 的 `--workspace` 指向存放会话数据库的目录。审批会自动使用会话绑定的项目目录和已确认的写入范围。如果 Web 服务启动时指定了外部配置文件，在另一个进程中使用 CLI 时也需传入相同的 `--env-file`。要继续修改这类项目，请在工作台中选择「规划下一版」并确认新范围。直接使用 `iterate` 适用于 CLI 立项和离线演练。
@@ -130,6 +143,8 @@ curl -sS http://127.0.0.1:8765/api/projects \
 | --- | --- |
 | `GET /api/projects/{id}` | 查看 `executing` 和 `discussing`。`current_order_ids` 只含当前批次，`view.work_orders` 保留历史。 |
 | `POST /turn` | 提交 `text` 和 `mode`（`chat` 或 `plan`），继续讨论或制定计划。 |
+| `POST /queue` | 排队、暂停、取消或发送普通文字。传 `queue_action`（`add`、`pause`、`cancel`、`send`）、`workspace`、`created_at` 和 `queued_id`。新增时带 `text` 和 `mode`。 |
+| `POST /memory/search`、`POST /memory`、`POST /memory/forget` | [检索和管理项目记忆](memory.md#存储与接口)。 |
 | `POST /execute` | 提交 `plan` 字段，值为详情中完整的 `workflow.plan` 对象。 |
 | `POST /stop?lane=discussion` | 停止讨论。`lane=execution` 停止执行，省略 `lane` 则停止两者。 |
 | `POST /resume` | 以 `{}` 请求从可用断点继续。追加返工的请求字段见上文。 |

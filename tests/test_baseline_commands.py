@@ -88,8 +88,7 @@ def test_candidate_can_find_browser_cache_without_sharing_home_or_credentials(tm
     import subprocess
 
     workspace = WorkspaceManager(tmp_path / "project")
-    candidate = tmp_path / "isolated"
-    candidate.mkdir()
+    workspace.write_file("visible", "test", write_scope=["visible"])
     cache = tmp_path / "host-cache" / "ms-playwright"
     cache.mkdir(parents=True)
     monkeypatch.setenv("XDG_CACHE_HOME", str(cache.parent))
@@ -100,12 +99,14 @@ def test_candidate_can_find_browser_cache_without_sharing_home_or_credentials(tm
                         phase=m.Phase.VERIFICATION, title="test", goal="test", spec_version=1,
                         base_snapshot="snap", allowed_tools=["run_command"])
 
-    def run(args, *, env, cwd, **kwargs):
-        assert cwd == candidate and env["HOME"] == str(candidate)
+    def run(args, cwd, env, timeout, validate_lease):
+        validate_lease()
+        assert cwd != Path(workspace.root_path) and (cwd / "visible").read_text() == "test"
+        assert env["HOME"] == env["TMPDIR"] and env["HOME"] != str(cwd)
         assert env["PLAYWRIGHT_BROWSERS_PATH"] == str(cache)
         assert "TRAVEL_WORKBENCH_QA_PORT" not in env and "OPENAI_API_KEY" not in env
         return subprocess.CompletedProcess(args, 0, "passed", "")
 
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(workspace, "_launch_command", run)
     workspace.run_command("python -m pytest -q -rs", project_id="p", role=RoleRegistry.load_default().get("qa"),
-                          policy=PolicyEngine(), work_order=order, candidate_copy=candidate)
+                          policy=PolicyEngine(), work_order=order)

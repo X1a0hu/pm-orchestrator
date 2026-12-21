@@ -13,7 +13,7 @@ import pytest
 
 from pm_orchestrator import models as m
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
-from pm_orchestrator.interfaces import ApprovalRequiredError, PolicyViolationError
+from pm_orchestrator.interfaces import ApprovalRequiredError, OrchestratorError, PolicyViolationError
 from pm_orchestrator.orchestrator import PMOrchestrator
 from pm_orchestrator.registry import RoleRegistry
 
@@ -28,6 +28,7 @@ class MemoryStore:
         self.evidence, self.reports, self.requests = {}, {}, {}
         self.decisions, self.operations, self.events = defaultdict(list), {}, defaultdict(list)
         self.operation_history = []
+        self.exchanges = {}
 
     def create_project(self, project_id, user_request, initial_snapshot):
         assert project_id not in self.projects
@@ -47,7 +48,7 @@ class MemoryStore:
         spec = self.get_latest_spec(project_id)
         view.current_spec_version = spec.version if spec else 0
         view.latest_review = self.get_latest_review(project_id)
-        view.work_orders = self.list_work_orders(project_id)
+        view.work_orders = [o for o in self.list_work_orders(project_id) if not o.answer_for]
         view.pending_approvals = [r for r in self.list_approval_requests(project_id) if r.status == m.ApprovalStatus.PENDING]
         return view
 
@@ -83,6 +84,14 @@ class MemoryStore:
 
     def list_work_orders(self, project_id):
         return deepcopy([o for o in self.orders.values() if o.project_id == project_id])
+
+    def save_help_exchange(self, exchange, *orders):
+        self.exchanges[exchange.project_id, exchange.request.work_order_id, exchange.request.request_id] = deepcopy(exchange)
+        for order in orders:
+            self.save_work_order(order)
+
+    def list_help_exchanges(self, project_id):
+        return deepcopy([x for x in self.exchanges.values() if x.project_id == project_id])
 
     def save_deliverable(self, project_id, deliverable):
         self.deliveries[project_id].append(deepcopy(deliverable))
@@ -258,6 +267,26 @@ def test_support_and_production_approval_survive_new_coordinator():
     assert pm.store.operation_history == ["pending_dispatch", "dispatched_unknown", "confirmed_succeeded"]
     assert pm.approve_and_resume("p", "approval-1", approved=True, approver="again") == view
     assert len(pm.store.list_external_operations("p")) == 1
+
+
+def test_release_approval_cannot_override_a_separate_review_blocker(monkeypatch):
+    pm = system("devops")
+    review = pm.runner.run_pm_review
+
+    def blocked(**kwargs):
+        report = review(**kwargs)
+        report.code_accepted = True
+        report.verdict = m.AuditVerdict.BLOCKED
+        report.blocking_reasons = ["授权范围需要重新确认"]
+        return report
+
+    monkeypatch.setattr(pm.runner, "run_pm_review", blocked)
+    view = start(pm, "devops")
+    assert view.status == "waiting_approval" and not view.code_accepted
+    with pytest.raises(OrchestratorError, match="尚未通过"):
+        pm.approve_and_resume("p", "approval-1", approved=True, approver="operator")
+    assert not pm.store.list_external_operations("p")
+    assert pm.approve_and_resume("p", "approval-1", approved=False, approver="operator").status == "blocked"
 
 
 def test_iteration_rechecks_new_snapshot_and_only_dispatches_affected_members():

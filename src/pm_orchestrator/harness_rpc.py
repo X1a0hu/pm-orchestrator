@@ -16,6 +16,7 @@ from pathlib import Path
 
 from pm_orchestrator.interfaces import OrchestratorError
 from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cross_review import observe_model
 
 
 class TransportUnavailable(Exception):
@@ -182,6 +183,7 @@ def _start_codex(rpc, root, writable, model):
     # Leave modelProvider unset: the CLI must resolve its existing provider and credentials.
     thread = rpc.call("thread/start", options)
     thread_id = thread["thread"]["id"]
+    observe_model(thread.get("model") or thread["thread"].get("model"))
     expected = "workspaceWrite" if writable else "readOnly"
     if thread["sandbox"]["type"] != expected or thread["approvalPolicy"] != "never":
         raise OrchestratorError("Codex App Server 未应用指定的沙箱或审批策略")
@@ -220,7 +222,9 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, 
         nonlocal final, completed
         if params.get("threadId") != thread_id:
             return
-        if method == "error" and is_rate_limit(params.get("error")):
+        if method == "model/rerouted":
+            observe_model(params.get("toModel"))
+        elif method == "error" and is_rate_limit(params.get("error")):
             if params.get("willRetry"):
                 activity("turn.rate_limited")
             else:
@@ -274,7 +278,10 @@ def _start_acp(rpc, root, writable, model, effort):
     if modes.get("currentModeId") != mode:
         rpc.call("session/set_mode", dict(sessionId=sid, modeId=mode))
     if model:
-        rpc.call("session/set_model", dict(sessionId=sid, modelId=model))
+        chosen = rpc.call("session/set_model", dict(sessionId=sid, modelId=model)) or {}
+        observe_model(chosen.get("currentModelId") or chosen.get("modelId"))
+    else:
+        observe_model((session.get("models") or {}).get("currentModelId"))
     if effort:
         option = next((o for o in session.get("configOptions") or []
                        if o.get("category") == "thought_level" or o.get("id") in
@@ -294,6 +301,8 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
             return
         update = params["update"]
         kind = update.get("sessionUpdate")
+        if kind == "current_model_update":
+            observe_model(update.get("currentModelId"))
         if kind in ("agent_message_chunk", "agent_thought_chunk") and update["content"]["type"] == "text":
             text = update["content"]["text"]
             if isinstance(text, str) and text:
