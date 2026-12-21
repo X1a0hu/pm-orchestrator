@@ -210,7 +210,7 @@ export function Sidebar({
             onCloseMobile();
           }}
         >
-          <img src="/icon.svg" width="24" height="24" alt="" />
+          <img src="/icon.svg?v=306ff00b7d" width="24" height="24" alt="" />
           <span>PM Orchestrator</span>
         </button>
         <div className="sidebar-top-actions">

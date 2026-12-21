@@ -33,7 +33,7 @@ export function TokenGate({ initialError, onLogin, onToggleSkin }: TokenGateProp
     <main className="token-page">
       <form className="token-card" method="post" onSubmit={submit}>
         <header>
-          <img src="/icon.svg" width="44" height="44" alt="" />
+          <img src="/icon.svg?v=306ff00b7d" width="44" height="44" alt="" />
           <span className="token-badge">Token Access</span>
           <button type="button" className="icon-btn" title="切换主题" aria-label="切换主题" onClick={onToggleSkin}>
             <SunMoonIcon size={18} />
