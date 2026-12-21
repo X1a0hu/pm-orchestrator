@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { ApiError, loginWithToken } from "../api/client";
 import type { AuthStatusResponse } from "../types/api";
-import { BotAvatar } from "./BotAvatar";
 import { SunMoonIcon } from "./Icons";
 
 interface TokenGateProps {
@@ -34,7 +33,7 @@ export function TokenGate({ initialError, onLogin, onToggleSkin }: TokenGateProp
     <main className="token-page">
       <form className="token-card" method="post" onSubmit={submit}>
         <header>
-          <BotAvatar roleId="pm" size={44} />
+          <img src="/icon.svg" width="44" height="44" alt="" />
           <span className="token-badge">Token Access</span>
           <button type="button" className="icon-btn" title="切换主题" aria-label="切换主题" onClick={onToggleSkin}>
             <SunMoonIcon size={18} />

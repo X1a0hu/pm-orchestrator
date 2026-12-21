@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" fill="none" role="img" aria-labelledby="title">
+  <title id="title">PM Orchestrator</title>
+  <defs>
+    <linearGradient id="tile" x1="12" y1="0" x2="82" y2="96" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#1FA6FF"/>
+      <stop offset=".54" stop-color="#1363EC"/>
+      <stop offset="1" stop-color="#1C31B7"/>
+    </linearGradient>
+    <linearGradient id="route" x1="25" y1="78" x2="52" y2="33" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#37DFEC"/>
+      <stop offset="1" stop-color="#96FFD4"/>
+    </linearGradient>
+  </defs>
+  <rect width="96" height="96" rx="25" fill="url(#tile)"/>
+  <path d="M25 62V39a15 15 0 0 1 15-15h14a18 18 0 1 1 0 36H44"
+        stroke="white" stroke-width="12" stroke-linecap="round"/>
+  <path d="M25 69V65Q25 42 52 42" stroke="url(#route)" stroke-width="12"/>
+  <g fill="url(#route)">
+    <circle cx="25" cy="69" r="9"/>
+    <circle cx="52" cy="42" r="9"/>
+  </g>
+</svg>

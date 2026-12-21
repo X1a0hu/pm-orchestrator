@@ -210,7 +210,7 @@ export function Sidebar({
             onCloseMobile();
           }}
         >
-          <BotAvatar roleId="pm" size={22} />
+          <img src="/icon.svg" width="24" height="24" alt="" />
           <span>PM Orchestrator</span>
         </button>
         <div className="sidebar-top-actions">
