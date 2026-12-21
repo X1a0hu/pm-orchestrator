@@ -9,6 +9,8 @@ import type {
   HarnessesResponse,
   HarnessBackend,
   HarnessLogin,
+  HistoryKind,
+  HistoryPage,
   UpdateCustomAPIPayload,
   CreateProjectPayload,
   ConversationMessage,
@@ -25,6 +27,7 @@ import type {
   SessionAction,
   RoleManifest,
 } from "../types/api";
+import type { UsageGrouping, UsagePage } from "../types/usage";
 
 export class ApiError extends Error {
   status: number;
@@ -186,9 +189,22 @@ export async function listProjects(): Promise<ProjectSummary[]> {
 }
 
 export function changeSession(workspace: string, project: ProjectSummary, action: SessionAction, title?: string) {
+  if (action === "primary" || action === "unprimary") {
+    return requestJson<{primary_project_id: string | null}>("/api/workspace/primary-session", {
+      method: "PUT", body: JSON.stringify({workspace, project_id: project.project_id,
+        created_at: project.created_at, primary: action === "primary"}),
+    });
+  }
   return requestJson<void>(`/api/projects/${encodeURIComponent(project.project_id)}/session`, {
     method: "POST",
     body: JSON.stringify({ workspace, created_at: project.created_at, action, title }),
+  });
+}
+
+export function getProjectUsage({projectId, workspace, created_at}: MemorySession, group_by: UsageGrouping,
+                                offset: number, limit: number, signal?: AbortSignal) {
+  return requestJson<UsagePage>('/api/projects/' + encodeURIComponent(projectId) + '/usage', {
+    method: "POST", signal, body: JSON.stringify({workspace, created_at, group_by, offset, limit}),
   });
 }
 
@@ -211,27 +227,44 @@ export function forgetMemory({projectId, ...session}: MemorySession, {actor, upd
   });
 }
 
+function sessionHeaders(createdAt?: string): Record<string, string> {
+  return createdAt ? {"X-PM-Session-Created-At": createdAt} : {};
+}
+
+function requestDetail(url: string, init: RequestInit, createdAt?: string) {
+  return requestJson<ProjectDetailResponse>(url, {...init,
+    headers: {...init.headers, ...sessionHeaders(createdAt), "X-PM-History-Limit": "80"}});
+}
+
+export function earlierHistory(projectId: string, detail: ProjectDetailResponse, kind: HistoryKind,
+                               beforeSeq: number, signal: AbortSignal) {
+  return requestJson<HistoryPage>(`/api/projects/${encodeURIComponent(projectId)}/history`, {
+    method: "POST", signal, body: JSON.stringify({workspace: detail.workspace_path, created_at: detail.created_at,
+      kind, before_seq: beforeSeq, limit: detail.history?.limit}),
+  });
+}
+
 export async function createProject(
   payload: CreateProjectPayload
 ): Promise<ProjectDetailResponse> {
-  return requestJson<ProjectDetailResponse>("/api/projects", {
+  return requestDetail("/api/projects", {
     method: "POST",
     body: JSON.stringify(payload),
   });
 }
 
-export async function getProject(projectId: string, signal?: AbortSignal): Promise<ProjectDetailResponse> {
-  return requestJson<ProjectDetailResponse>(
-    `/api/projects/${encodeURIComponent(projectId)}`, { signal }
+export async function getProject(projectId: string, signal?: AbortSignal, createdAt?: string): Promise<ProjectDetailResponse> {
+  return requestDetail(
+    `/api/projects/${encodeURIComponent(projectId)}`, { signal }, createdAt
   );
 }
 
-export function sendDialog(projectId: string, action: import("../types/api").DialogAction) {
+export function sendDialog(projectId: string, action: import("../types/api").DialogAction, createdAt?: string) {
   const route = "queue_action" in action ? "queue" : "deliver" in action ? "deliver" : "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
   const body = "deliver" in action ? {sync: false} :
     "resume" in action ? {sync: false, extra_rework: action.extra_rework} : action;
-  return requestJson<ProjectDetailResponse>(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
-    {method: "POST", body: JSON.stringify(body)});
+  return requestDetail(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
+    {method: "POST", body: JSON.stringify(body)}, createdAt);
 }
 
 export function checkEngine(backend: string, model: string) {
@@ -239,49 +272,53 @@ export function checkEngine(backend: string, model: string) {
     `/api/harnesses/${backend}/check?model=${encodeURIComponent(model)}`, {method:"POST"}, 30 * 60_000);
 }
 
-export function stopProject(projectId: string, lane: "discussion" | "execution") {
-  return requestJson<{stopping: boolean}>(`/api/projects/${encodeURIComponent(projectId)}/stop?lane=${lane}`, {method: "POST"});
+export function stopProject(projectId: string, lane: "discussion" | "execution", createdAt?: string) {
+  return requestJson<{stopping: boolean}>(`/api/projects/${encodeURIComponent(projectId)}/stop?lane=${lane}`,
+    {method: "POST", headers: sessionHeaders(createdAt)});
 }
 
 export async function submitAnswer(
   projectId: string,
   answer: string,
-  responder = "user"
+  responder = "user",
+  createdAt?: string
 ): Promise<ProjectDetailResponse> {
-  return requestJson<ProjectDetailResponse>(
+  return requestDetail(
     `/api/projects/${encodeURIComponent(projectId)}/answer`,
     {
       method: "POST",
       body: JSON.stringify({ answer, responder, sync: false }),
-    }
+    }, createdAt
   );
 }
 
 export async function decideApproval(
   projectId: string,
   approvalId: string,
-  payload: { approved: boolean; approvalToken?: string; reason: string }
+  payload: { approved: boolean; approvalToken?: string; reason: string },
+  createdAt?: string
 ): Promise<ProjectDetailResponse> {
-  return requestJson<ProjectDetailResponse>(
+  return requestDetail(
     `/api/projects/${encodeURIComponent(projectId)}/approvals/${encodeURIComponent(approvalId)}`,
     {
       method: "POST",
       headers: payload.approvalToken ? {"X-PM-Approval-Token": payload.approvalToken} : {},
       body: JSON.stringify({ approved: payload.approved, reason: payload.reason, sync: false }),
-    }
+    }, createdAt
   );
 }
 
 export async function submitIterate(
   projectId: string,
-  feedback: string
+  feedback: string,
+  createdAt?: string
 ): Promise<ProjectDetailResponse> {
-  return requestJson<ProjectDetailResponse>(
+  return requestDetail(
     `/api/projects/${encodeURIComponent(projectId)}/iterate`,
     {
       method: "POST",
       body: JSON.stringify({ feedback, sync: false }),
-    }
+    }, createdAt
   );
 }
 
@@ -307,9 +344,11 @@ export function subscribeProjectEvents(
   projectId: string,
   afterSeq: number,
   afterMessageSeq: number,
-  handlers: StreamHandlers
+  handlers: StreamHandlers,
+  createdAt?: string,
 ): () => void {
-  const url = `/api/projects/${encodeURIComponent(projectId)}/events/stream?after_seq=${afterSeq}&after_message_seq=${afterMessageSeq}`;
+  const url = `/api/projects/${encodeURIComponent(projectId)}/events/stream?after_seq=${afterSeq}&after_message_seq=${afterMessageSeq}`
+    + (createdAt ? "&created_at=" + encodeURIComponent(createdAt) : "");
   const source = new EventSource(url);
   source.addEventListener("session_closed", () => {
     source.close();

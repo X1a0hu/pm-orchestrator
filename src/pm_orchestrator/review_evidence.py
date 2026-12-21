@@ -208,7 +208,7 @@ class ReviewEvidence(m.StrictModel, frozen=True):
                 or (root / _DEST).exists() or (root / _DEST).is_symlink()
                 or qa.role_id != "qa" or qa.phase != m.Phase.VERIFICATION or qa.write_scope
                 or not set(qa.allowed_tools) <= READ_ONLY_TOOLS or "read_file" not in qa.allowed_tools
-                or config.resolve("qa", qa.instance_id).backend != m.HarnessBackend.CODEX
+                or config.resolve("qa", qa.instance_id, qa.routing_tier).backend != m.HarnessBackend.CODEX
                 or config.resolve("pm").backend != m.HarnessBackend.CODEX):
             raise PolicyViolationError("验收附件仅支持独立的 Codex 只读 QA 工单及 PM 终审")
         if workspace.compute_snapshot() != snapshot_hash:

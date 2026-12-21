@@ -1,7 +1,9 @@
-import { Check, ChevronDown, FileCode2, ListChecks } from "lucide-react";
+import { Check, ChevronDown, FileCode2, ListChecks, Route } from "lucide-react";
 import type { ProjectDetailResponse, WorkOrder } from "../types/api";
+import { routedEvent, routingSummary, routingTierLabels } from "../utils/format";
 import { criterionLabel, staleReview } from "../utils/verification";
 import { AgentMessage } from "./AgentMessage";
+import { RoutingFacts } from "./RoutingFacts";
 
 // Match the dispatcher's assignment block, leaving any revision request and
 // the original Markdown (including references inside code blocks) intact.
@@ -50,11 +52,22 @@ export function TaskContent({detail, order}: {detail: ProjectDetailResponse; ord
   const spec = detail.specs.find(s => s.version === order.spec_version);
   const criteria = new Map(spec?.acceptance_criteria.map(c => [c.id, c.description]));
   const report = detail.view.latest_review;
+  const event = routedEvent(detail.events, order);
+  const route = event ? routingSummary(event) : null;
+  const tier = order.routing_tier && routingTierLabels[order.routing_tier];
   const checks = new Map(report?.spec_version === order.spec_version && !staleReview(detail) &&
     (!report.reviewed_attempts || report.reviewed_attempts[order.order_id] === order.attempt_id)
     ? report.criteria_statuses.map(c => [c.criterion_id, c]) : []);
   return <div className="task-content">
     <AgentMessage text={content}/>
+    {(route || tier || order.routing_reason || order.task_guidance) && <details className="task-fold">
+      <summary><Route size={16} aria-hidden/>派工与模型 <span>{route?.label || (tier ? "建议" + tier + "档" : "任务提示")}</span><ChevronDown size={15}/></summary>
+      <dl className="approval-detail-box">
+        {!route && tier && <div className="approval-kv"><dt>派工选择</dt><dd>暂无本次派工记录</dd></div>}
+        <RoutingFacts event={event} reason={order.routing_reason}/>
+        {order.task_guidance && <div className="approval-kv"><dt>任务提示</dt><dd>{order.task_guidance}</dd></div>}
+      </dl>
+    </details>}
     {order.criteria_ids.length > 0 && <details className="task-fold">
       <summary><ListChecks size={16} aria-hidden/>验收明细 <span>{order.criteria_ids.length} 项</span><ChevronDown size={15}/></summary>
       <div className="task-criteria">

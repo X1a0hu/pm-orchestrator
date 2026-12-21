@@ -107,7 +107,20 @@ export interface AcceptanceCriterion {
   mandatory: boolean;
 }
 
-export interface RoleAssignment {
+export type RoutingTier = "fast" | "balanced" | "deep";
+
+export interface TaskRouting {
+  routing_tier?: RoutingTier | null;
+  routing_reason?: string;
+  task_guidance?: string;
+}
+
+export interface RoleAssignment extends TaskRouting {
+  read_only?: boolean;
+  read_scope?: string[] | null;
+  allowed_tools?: string[] | null;
+  allowed_commands?: string[] | null;
+  allowed_environments?: string[] | null;
   instance_id: string;
   role_id: string;
   deliverable_owner_for: string[];
@@ -218,7 +231,7 @@ export interface TaskGrant {
   reason: string;
 }
 
-export interface WorkOrder {
+export interface WorkOrder extends TaskRouting {
   read_scope?: string[] | null;
   allowed_commands?: string[] | null;
   allowed_environments?: string[] | null;
@@ -488,11 +501,13 @@ export interface RoleHarnessBinding {
   service_tier?: ServiceTier | null;
 }
 export interface ProjectHarnessConfig {
+  max_consultants?: number;
   default_backend: HarnessBackend;
   default_model?: string | null;
   default_effort?: ReasoningEffort | null;
   default_service_tier?: ServiceTier | null;
   role_bindings: Record<string, RoleHarnessBinding>;
+  tier_bindings?: Partial<Record<RoutingTier, RoleHarnessBinding>>;
 }
 export interface HarnessStatus {
   default_effort?: ReasoningEffort | null;
@@ -521,6 +536,7 @@ export interface CustomAPIConfigView {
   timeout_seconds: number;
 }
 export interface HarnessesResponse {
+  codex_effort_caps?: Record<string, ReasoningEffort>;
   defaults: ProjectHarnessConfig | null;
   web_login_enabled: boolean;
   harnesses: HarnessStatus[];
@@ -537,7 +553,7 @@ export type UpdateCustomAPIPayload = Partial<Omit<CustomAPIConfigView, "configur
   api_key?: string;
 };
 
-export type SessionAction = "rename" | "archive" | "trash" | "restore" | "purge";
+export type SessionAction = "rename" | "archive" | "trash" | "restore" | "purge" | "primary" | "unprimary";
 export type SessionChange = (project: ProjectSummary, action: SessionAction, title?: string) => Promise<void>;
 
 export type MemorySession = {projectId: string; workspace: string; created_at: string};
@@ -569,6 +585,7 @@ export type MemoryEdit = Partial<Omit<MemoryEntry, "status" | "updated_by" | "up
 };
 
 export interface ProjectSummary {
+  is_primary?: boolean;
   title: string;
   session_state: "active" | "archived" | "trashed";
   harness_config: ProjectHarnessConfig;
@@ -597,12 +614,21 @@ export interface AwaitingInput {
   approval_ids?: string[];
 }
 
-export type DialogMode = "chat" | "plan";
+export type DialogMode = "chat" | "plan" | "assistant";
 export type Attachment = { name: string; mime: string; data: string };
 export type Turn = { text: string; attachments: Attachment[] } & (
-  {mode: "chat"; auto_execute?: never} | {mode: "plan"; auto_execute?: true}
+  {mode: "chat" | "assistant"; auto_execute?: never} | {mode: "plan"; auto_execute?: true}
 );
-export type DraftPlan = { revision: number; token: string; snapshot: string; content: string; write_scope: string[] };
+export interface DispatchPreview {
+  proposal: Pick<RequirementBrief, "summary" | "change_intent" | "risk_signals" | "selected_members" | "acceptance_criteria">;
+  routes: {instance_id: string; binding: RoleHarnessBinding; source: "instance" | "role" | "tier" | "default"}[];
+  context_key: string;
+  decision_refs: Record<string, number>;
+}
+export type DraftPlan = {
+  revision: number; token: string; snapshot: string; content: string; write_scope: string[];
+  dispatch_preview?: DispatchPreview | null;
+};
 export interface ExtraRework {
   review_id: string;
   snapshot_hash: string;
@@ -626,13 +652,26 @@ export interface Delivery {
   retryable: boolean;
 }
 
+export type HistoryKind = "messages" | "events";
+
+export type HistoryPage = {
+  project_id: string;
+  workspace: string;
+  created_at: string;
+  before_seq: number;
+  offset: number;
+} & ({kind: "messages"; rows: ConversationMessage[]} | {kind: "events"; rows: ProjectEvent[]});
+
 export interface ProjectDetailResponse {
+  /** Sequence numbers before the contiguous tails. Older board milestones may also be present. */
+  history?: {limit: number; message_offset: number; event_offset: number};
   created_at: string;
   pending_turns?: QueuedTurn[];
   /** Local only. Wait for the reconciled queue and activity flags before dispatching the next turn. */
   queueSyncing?: boolean;
   candidate_changed?: boolean;
   plan_warnings?: string[];
+  dispatch_issue?: string;
   grants?: TaskGrant[];
   memory_counts?: Record<string, number>;
   help_exchanges?: HelpExchange[];
@@ -693,6 +732,8 @@ export interface FeaturesResponse {
 }
 
 export interface ConfigResponse {
+  primary_project_id?: string | null;
+  primary_created_at?: string | null;
   auto_delivery_enabled?: boolean;
   custom_api: Omit<CustomAPIConfigView, "masked_api_key"> & { masked_api_key?: string };
   default_workspace: string;
@@ -709,6 +750,7 @@ export interface ConfigResponse {
 }
 
 export interface CreateProjectPayload {
+  primary_workspace?: string;
   workflow?: DialogMode;
   auto_execute?: true;
   attachments?: Attachment[];

@@ -161,6 +161,7 @@ class ReviewSession:
     authors: Authors | None = None
     observed: list[str] = field(default_factory=list)
     unresolved: bool = False
+    alternate: bool = False
 
     @property
     def identity(self) -> m.ModelIdentity | None:
@@ -201,6 +202,11 @@ def current_binding() -> m.RoleHarnessBinding | None:
     return session.binding if session else None
 
 
+def using_alternate_reviewer() -> bool:
+    session = _active.get()
+    return bool(session and session.alternate)
+
+
 def observe_model(model: object) -> None:
     """Only trusted transport callbacks call this, never parsed agent reports."""
     session = _active.get()
@@ -226,6 +232,25 @@ def adopt_stage(stage: ReviewSession) -> None:
         session.check()
 
 
+def review_candidates(config: m.ProjectHarnessConfig, reviewers: list[m.RoleAssignment] | list[m.WorkOrder],
+                      primary: m.RoleHarnessBinding | None = None) -> list[m.RoleHarnessBinding]:
+    """Shared preview and runtime order. Only designated reviewers may receive the diff."""
+    primary = primary or config.role_bindings.get("review") or config.resolve("pm")
+    alternates = ["review", *(o.role_id for o in reviewers), "pm", *(o.instance_id for o in reviewers)]
+    return [primary, *(config.role_bindings[key] for key in alternates if key in config.role_bindings),
+            config.default_binding()]
+
+
+def preview_has_reviewer(config: m.ProjectHarnessConfig, preview: m.DispatchPreview) -> bool:
+    """Forecast from proposed writes. The actual gate still checks all observed authors."""
+    members = preview.proposal.selected_members
+    by_actor = {r.instance_id: model_key(r.binding.model or "") for r in preview.routes}
+    authors = {by_actor.get(a.instance_id, "") for a in members if a.write_scope and not a.read_only}
+    reviewers = [a for a in members if a.role_id == "qa"]
+    candidates = {model_key(b.model or "") for b in review_candidates(config, reviewers)}
+    return "" not in authors and bool(candidates - authors - {""})
+
+
 def reviewer_session(runner, authors: Authors | None, orders, member=None, *, attachment=False) -> ReviewSession:
     if authors is None:
         # Deterministic host integrations (e.g. the offline demo) have no LLM.
@@ -237,10 +262,10 @@ def reviewer_session(runner, authors: Authors | None, orders, member=None, *, at
     # Admission sees the validated bundle before it is pinned to a runner.
     # Apply the same restricted catalog as the actual attachment review.
     options = {"attachment": True} if attachment else {}
-    for binding in runner.model_bindings(member, orders, **options):
+    for index, binding in enumerate(runner.model_bindings(member, orders, **options)):
         key = model_key(binding.model)
         if key and key not in authors.keys:
-            return ReviewSession(binding=binding, authors=authors)
+            return ReviewSession(binding=binding, authors=authors, alternate=index > 0)
     writer = "、".join(authors.names) or "未知"
     who = member.instance_id if member else "PM 终审"
     raise ReviewBlocked(f"{who} 缺少独立模型。请为 QA 或 PM 绑定与作者（{writer}）不同的明确模型后重试。")

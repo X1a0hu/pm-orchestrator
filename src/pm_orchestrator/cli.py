@@ -216,6 +216,11 @@ def _existing_project(args, root: Path):
     if not path.is_file() or path.resolve() != path:
         raise OrchestratorError(f"工作区缺少有效的项目数据库 {path}")
     with StateStore(path) as store, ExitStack() as resources:
+        if getattr(args, "primary", False):
+            pid = store.primary_project_id(str(root))
+            if not pid:
+                raise OrchestratorError("当前工作区还没有主会话，请先在工作台设置")
+            WorkspacePaths().project(root, pid, store.get_project_meta(pid))
         if args.command == "status":
             return store.get_project_view(pid)
         if args.command == "spec":
@@ -287,6 +292,10 @@ def main(argv: list[str] | None = None) -> int:
             sub.add_argument("request", help="需求描述")
             sub.add_argument("--project-id")
             sub.add_argument("--intent", type=m.ChangeIntent, choices=list(m.ChangeIntent))
+        elif name in {"status", "spec"}:
+            target = sub.add_mutually_exclusive_group(required=True)
+            target.add_argument("project_id", nargs="?")
+            target.add_argument("--primary", action="store_true", help="查看此工作区的主会话")
         elif name not in {"roles", "harnesses"}:
             sub.add_argument("project_id")
         if name == "approve":

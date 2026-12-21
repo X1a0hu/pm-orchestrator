@@ -1,8 +1,20 @@
 import { useEffect, useState } from "react";
 import { getRoles } from "../api/client";
-import type { HarnessBackend, ProjectHarnessConfig, RoleHarnessBinding, RoleManifest } from "../types/api";
+import type { HarnessBackend, ProjectHarnessConfig, RoleHarnessBinding, RoleManifest, RoutingTier } from "../types/api";
 
 export type ModelTuning = Pick<RoleHarnessBinding, "effort" | "service_tier">;
+
+export const routingTiers = ["fast", "balanced", "deep"] as const;
+
+export function updateTier(config: ProjectHarnessConfig, tier: RoutingTier, backend: HarnessBackend | "",
+                           model = "", options: ModelTuning = {}): ProjectHarnessConfig {
+  const bindings = {...config.tier_bindings};
+  if (backend) bindings[tier] = {backend, model: model || null, ...options};
+  else delete bindings[tier];
+  const updated: ProjectHarnessConfig = {...config, tier_bindings: bindings};
+  if (!Object.keys(bindings).length) delete updated.tier_bindings;
+  return updated;
+}
 
 export function updateModel(config: ProjectHarnessConfig, role: string, backend: HarnessBackend | "",
                             model = "", options: ModelTuning = {}): ProjectHarnessConfig {

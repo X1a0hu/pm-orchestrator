@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -30,6 +30,8 @@ class HarnessBackend(StrEnum):
 
 ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 ServiceTier = Literal["default", "priority"]
+RoutingTier = Literal["fast", "balanced", "deep"]
+RouteSource = Literal["instance", "role", "tier", "default"]
 
 
 class ModelIdentity(StrictModel):
@@ -58,11 +60,13 @@ class RoleHarnessBinding(StrictModel):
 
 
 class ProjectHarnessConfig(StrictModel):
+    max_consultants: int = Field(default=3, ge=0, le=3, strict=True, exclude_if=lambda v: v == 3)
     default_backend: HarnessBackend = HarnessBackend.CUSTOM_API
     default_model: str | None = None
     default_effort: ReasoningEffort | None = Field(default=None, exclude_if=lambda v: v is None)
     default_service_tier: ServiceTier | None = Field(default=None, exclude_if=lambda v: v is None)
     role_bindings: dict[str, RoleHarnessBinding] = Field(default_factory=dict)
+    tier_bindings: dict[RoutingTier, RoleHarnessBinding] = Field(default_factory=dict, exclude_if=lambda v: not v)
 
     def default_binding(self) -> RoleHarnessBinding:
         return RoleHarnessBinding(backend=self.default_backend, model=self.default_model,
@@ -73,9 +77,27 @@ class ProjectHarnessConfig(StrictModel):
         self.default_binding()
         return self
 
-    def resolve(self, role_id: str, instance_id: str | None = None) -> RoleHarnessBinding:
-        binding = self.role_bindings.get(instance_id or role_id) or self.role_bindings.get(role_id)
-        return binding or self.default_binding()
+    def route_source(self, role_id: str, instance_id: str | None = None,
+                     routing_tier: RoutingTier | None = None) -> RouteSource:
+        if instance_id and instance_id != role_id and instance_id in self.role_bindings:
+            return "instance"
+        if role_id in self.role_bindings:
+            return "role"
+        if routing_tier and routing_tier in self.tier_bindings:
+            return "tier"
+        return "default"
+
+    def resolve(self, role_id: str, instance_id: str | None = None,
+                routing_tier: RoutingTier | None = None) -> RoleHarnessBinding:
+        """A PM can suggest a preset, never supply the engine, model or its tuning."""
+        source = self.route_source(role_id, instance_id, routing_tier)
+        if source == "instance" and instance_id:
+            return self.role_bindings[instance_id]
+        if source == "role":
+            return self.role_bindings[role_id]
+        if source == "tier" and routing_tier:
+            return self.tier_bindings[routing_tier]
+        return self.default_binding()
 
 
 class HarnessStatus(StrictModel):
@@ -191,7 +213,22 @@ def criterion_fingerprint(criterion: AcceptanceCriterion) -> str:
     return hashlib.sha256(json.dumps(semantics, separators=(',', ':')).encode()).hexdigest()
 
 
-class RoleAssignment(StrictModel):
+class TaskRouting(StrictModel):
+    """Advisory task data only. The host resolves the binding and grants separately."""
+
+    routing_tier: RoutingTier | None = Field(default=None, exclude_if=lambda v: v is None)
+    routing_reason: str = Field(default="", max_length=240, exclude_if=lambda v: not v)
+    task_guidance: str = Field(default="", max_length=1200, exclude_if=lambda v: not v)
+
+    @field_validator("routing_reason", "task_guidance", mode="before")
+    @classmethod
+    def clean_guidance(cls, value: Any) -> Any:
+        from pm_orchestrator.memory import redact
+
+        return redact(value.strip()) if isinstance(value, str) else value
+
+
+class RoleAssignment(TaskRouting):
     read_scope: list[str] | None = None
     allowed_tools: list[str] | None = None
     allowed_commands: list[str] | None = None
@@ -322,7 +359,7 @@ class UnifiedSpec(StrictModel):
     user_decisions_needed: list[str] = Field(default_factory=list)
 
 
-class WorkOrder(StrictModel):
+class WorkOrder(TaskRouting):
     # Host-only reference used by verification tools, never persisted or included in model prompts.
     review_base: dict[str, str] | None = Field(default=None, exclude=True)
     # Computed for one recipient only. Never serialize private notes into shared artifacts.
@@ -661,12 +698,36 @@ SessionState = Literal["active", "archived", "trashed"]
 SessionAction = Literal["rename", "archive", "trash", "restore", "purge"]
 
 
+class DispatchProposal(StrictModel):
+    """Optional structured part of a plan. The PM cannot set a backend, model or host identity."""
+
+    summary: str = Field(min_length=1, max_length=600)
+    change_intent: ChangeIntent = ChangeIntent.AUTO
+    risk_signals: list[RiskCategory] = Field(default_factory=list, max_length=8)
+    acceptance_criteria: list[AcceptanceCriterion] = Field(min_length=1, max_length=20)
+    selected_members: list[RoleAssignment] = Field(min_length=1, max_length=8)
+
+
+class DispatchRoute(StrictModel):
+    instance_id: str
+    binding: RoleHarnessBinding
+    source: RouteSource
+
+
+class DispatchPreview(StrictModel):
+    proposal: DispatchProposal
+    routes: list[DispatchRoute]
+    context_key: str
+    decision_refs: dict[str, int] = Field(default_factory=dict)
+
+
 class DraftPlan(StrictModel):
     revision: int
     token: str
     snapshot: str
     content: str
     write_scope: list[str]
+    dispatch_preview: DispatchPreview | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Workflow(StrictModel):
@@ -724,6 +785,7 @@ class MemorySource(StrictModel):
 
 
 class ProjectSummary(StrictModel):
+    is_primary: bool = False
     title: str = ""
     session_state: SessionState = "active"
     harness_config: ProjectHarnessConfig = Field(default_factory=ProjectHarnessConfig)
@@ -756,15 +818,25 @@ class Delivery(StrictModel):
 class QueuedTurn(StrictModel):
     """Only ordinary plain text is eligible for durable delivery."""
     queued_id: str = Field(pattern=r'^[A-Za-z0-9_-]{16,96}$')
-    mode: Literal['chat', 'plan']
+    mode: Literal['chat', 'plan', 'assistant']
     text: str = Field(min_length=1, max_length=32000)
     paused: bool = False
 
 
+class HistoryWindow(StrictModel):
+    """Offsets count rows before each contiguous tail. Older milestones may also be present."""
+
+    limit: int = Field(ge=1, le=200)
+    message_offset: int = Field(default=0, ge=0)
+    event_offset: int = Field(default=0, ge=0)
+
+
 class ProjectDetailResponse(StrictModel):
+    history: HistoryWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: str = ""
     pending_turns: list[QueuedTurn] = Field(default_factory=list)
     plan_warnings: list[str] = Field(default_factory=list)
+    dispatch_issue: str = Field(default='', exclude_if=lambda v: not v)
     candidate_changed: bool = False
     memory_counts: dict[str, int] = Field(default_factory=dict)
     help_exchanges: list[HelpExchange] = Field(default_factory=list)

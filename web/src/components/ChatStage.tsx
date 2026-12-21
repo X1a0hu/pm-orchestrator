@@ -1,13 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowLeft, CheckCircle2, ChevronDown, Network, Paperclip, Play, Square, X } from "lucide-react";
 import { verificationLabel } from "../utils/verification";
 import { stopProject } from "../api/client";
+import { messageCursor } from "../api/projectSync";
+import { EarlierHistory } from "./EarlierHistory";
 import { currentOrders, resumeLabel } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
 import { MemberThread } from "./MemberThread";
 import { ReworkCard } from "./ReworkCard";
+import { DispatchPreviewCard } from "./DispatchPreviewCard";
 import { AgentMessage } from "./AgentMessage";
 import type {
   Attachment, DialogAction, QueuedTurn, Turn,
@@ -23,6 +26,8 @@ import {
   formatTime,
   isHumanActor,
   memberLabel,
+  routedEvent,
+  routingSummary,
   shortHash,
   statusLabel,
 } from "../utils/format";
@@ -72,6 +77,8 @@ function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailRespo
 }
 
 interface ChatStageProps {
+  primaryId?: string;
+  onOpenPrimary: () => void;
   config: ConfigResponse | null;
   engines: HarnessesResponse | null;
   detail: ProjectDetailResponse | null;
@@ -89,6 +96,7 @@ interface ChatStageProps {
   onToggleDrawer: () => void;
   onOpenNewDialog: () => void;
   onRefresh: () => void;
+  onEarlier: () => Promise<void>;
   onSelectBot: (instanceId: string) => void;
   onQuickCreate: (payload: CreateProjectPayload) => Promise<void>;
   onDialog: (action: DialogAction) => Promise<void>;
@@ -111,6 +119,8 @@ async function attachment(file: File): Promise<Attachment> {
 }
 
 export function ChatStage({
+  primaryId,
+  onOpenPrimary,
   config,
   engines,
   detail,
@@ -128,6 +138,7 @@ export function ChatStage({
   onToggleDrawer,
   onOpenNewDialog,
   onRefresh,
+  onEarlier,
   onSelectBot,
   onQuickCreate,
   onDialog,
@@ -151,17 +162,37 @@ export function ChatStage({
       (o) => o.instance_id === activeBotId
     );
     const roleId = fromBrief?.role_id ?? fromOrder?.role_id ?? activeBotId;
-    return { roleId, fromBrief };
+    return { roleId, fromBrief, fromOrder };
   }, [detail, isPmChannel, activeBotId]);
 
   const followBottom = useRef(true);
+  const anchor = useRef<{row: Element; top: number} | null>(null);
+  const latestMessage = detail && messageCursor(detail);
   const [unread, setUnread] = useState(false);
   function showLatest() {
+    anchor.current = null;
     const el = scrollRef.current;
     if (el) el.scrollTop = el.scrollHeight;
     followBottom.current = true;
     setUnread(false);
   }
+
+  async function earlierMessages() {
+    const row = scrollRef.current?.querySelector(".bubble-row");
+    if (row) anchor.current = {row, top: row.getBoundingClientRect().top};
+    try { await onEarlier(); }
+    catch (err) { anchor.current = null; throw err; }
+  }
+
+  useLayoutEffect(() => {
+    const saved = anchor.current;
+    anchor.current = null;
+    // Measure the same keyed row on each side of the prepend. New messages or
+    // activity below it must not contribute to the scroll adjustment.
+    if (saved && scrollRef.current?.contains(saved.row)) {
+      scrollRef.current.scrollTop += saved.row.getBoundingClientRect().top - saved.top;
+    }
+  }, [detail?.messages[0]?.message_id]);
 
   useEffect(() => {
     if (hidden || !scrollRef.current) return;
@@ -173,7 +204,7 @@ export function ChatStage({
     if (hidden || !isPmChannel) return;
     if (followBottom.current) showLatest();
     else setUnread(true);
-  }, [detail?.messages.length, detail?.view.pending_approvals.length, detail?.events.at(-1)?.seq,
+  }, [latestMessage, detail?.view.pending_approvals.length, detail?.events.at(-1)?.seq,
       detail?.view.status, detail?.delivery?.status, detail?.running, isPmChannel, hidden]);
 
   const status = detail?.view.status ?? "empty";
@@ -223,8 +254,11 @@ export function ChatStage({
   const queueError = held ? queueHold?.error : "";
   const autoAvailable = deliveryEnabled && !scopeLocked && !discussing && !detail?.running &&
     !detail?.workspace_busy && !queuePending;
-  const mode = scopeLocked || (selectedMode === "auto" && !autoAvailable) ? "chat" :
-    selectedMode ?? (!detail || detail.workflow.mode === "plan" ? "plan" : "chat");
+  const primaryChannel = detail ? detail.view.project_id === primaryId : !primaryId;
+  const assistantAvailable = live && !scopeLocked && (!executionView || canIterate);
+  const mode = scopeLocked || (selectedMode === "auto" && !autoAvailable) ||
+    (selectedMode === "assistant" && !assistantAvailable) ? "chat" :
+    selectedMode ?? (primaryChannel && assistantAvailable ? "assistant" : !detail || detail.workflow.mode === "plan" ? "plan" : "chat");
   useEffect(() => {
     if (!autoAvailable && selectedMode === "auto") setSelectedMode(null);
   }, [autoAvailable, selectedMode]);
@@ -235,9 +269,11 @@ export function ChatStage({
     (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
   const hasDraft = !!composerText.trim() || !!files.length;
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
-  const canExecute = canManagePlan && !!plan && !hasDraft && !detail?.workspace_busy;
+  const canEditPlan = canManagePlan && !!plan && !hasDraft && !detail?.workspace_busy;
+  const canExecute = canEditPlan && !detail?.dispatch_issue;
   const canDeliver = canManagePlan && !!delivery?.action && !detail?.workspace_busy && !discussing;
-  const queueFollowUp = firstQueued?.mode === "chat" && detail?.workflow.mode === "execute";
+  const queueFollowUp = detail?.workflow.mode === "execute" &&
+    (firstQueued?.mode === "chat" || (firstQueued?.mode === "assistant" && !canIterate));
   const queueReady = composerEnabled && live && detail?.session_state === "active" && !discussing &&
     !detail.queueSyncing && (queueFollowUp || !(scopeLocked || detail.workspace_busy));
 
@@ -274,7 +310,7 @@ export function ChatStage({
     const setStopping = lane === "execution" ? setStoppingExecution : setStoppingDiscussion;
     setStopping(true);
     try {
-      const result = await stopProject(detail.view.project_id, lane);
+      const result = await stopProject(detail.view.project_id, lane, detail.created_at);
       if (lane === "discussion") {
         if (firstQueued) setQueueHold({id: firstQueued.queued_id});
         onRefresh();
@@ -290,7 +326,7 @@ export function ChatStage({
     setComposerError("");
     try {
       await onDialog(workOrdersEnabled ? {plan, rework_limit: reworkLimit} : {plan});
-      setSelectedMode("chat");
+      setSelectedMode(primaryChannel ? null : "chat");
     }
     catch (err) { setComposerError(String(err)); }
     finally { setSubmitting(false); }
@@ -325,7 +361,7 @@ export function ChatStage({
 
   const composerPlaceholder = needsSetup ? "输入需求，配置引擎后发送，或选择上方离线演练…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" :
-    shouldQueue ? "补充消息，排队发送…" : mode === "plan" ?
+    shouldQueue ? "补充消息，排队发送…" : mode === "assistant" ? "直接提问或描述改动，计划确认后才开工…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
 
@@ -347,6 +383,7 @@ export function ChatStage({
         }
         await onQuickCreate({
           mode: "live",
+          primary_workspace: !primaryId && mode !== "auto" ? config?.workspace : undefined,
           ...creationOptions(mode), attachments: files,
           harness_config: defaults,
           workspace_path: config?.workspace,
@@ -406,17 +443,19 @@ export function ChatStage({
     ? "alert"
     : "idle";
 
+  const dispatchEvent = detail && routedEvent(detail.events, activeMember?.fromOrder);
   const modelPillText =
     detail?.mode === "demo"
       ? `演示 · ${detail.demo_scenario ?? "demo"}`
+      : dispatchEvent ? routingSummary(dispatchEvent).model
       : detail || canStartLive
-      ? modelLabel(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId)
+      ? modelLabel(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId,
+          activeMember?.fromOrder?.routing_tier ?? activeMember?.fromBrief?.routing_tier)
       : "配置引擎";
   const chooseModel = () => {
     if (needsSetup) return onConfigureEngines();
     if (detail?.mode === "demo") return onOpenNewDialog();
-    const bindings = (detail?.harness_config ?? defaults).role_bindings;
-    onOpenSettings(bindings[activeBotId] ? activeBotId : activeMember?.roleId ?? "");
+    onOpenSettings(activeMember || detail?.harness_config.role_bindings[activeBotId] ? activeBotId : "");
   };
   const activeWorkspacePath = detail?.workspace_path || config?.workspace || "";
 
@@ -446,14 +485,15 @@ export function ChatStage({
               {isPmChannel
                 ? detail
                   ? detail.title || detail.view.user_request || "PM 主控室"
-                  : "新会话"
+                  : primaryId || mode === "auto" ? "新会话" : "PM 主控室"
                 : memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
             </span>
             <span className="stage-subtitle">
+              {isPmChannel && primaryId && primaryId === detail?.view.project_id && "主会话 · "}
               {isPmChannel
                 ? detail
-                  ? planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) : mode === "auto" ? "自动交付" : mode === "chat" ? "对话" : planLabel
-                  : mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : "对话"
+                  ? planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) : mode === "auto" ? "自动交付" : plan || mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话"
+                  : mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话"
                 : detail?.title || detail?.view.user_request || "成员工作记录"}
             </span>
           </div>
@@ -580,6 +620,8 @@ export function ChatStage({
         <div className="welcome-stage">
           <BotAvatar roleId="pm" size={62} mood="idle" />
           <h1 className="welcome-title">想让项目经理帮你做什么？</h1>
+          {primaryId ? <button type="button" className="btn" onClick={onOpenPrimary}>继续主会话</button> :
+            mode !== "auto" && <span className="welcome-desc">直接发消息即可建立主会话，下次打开工作区会回到这里。离线演练单独保存。</span>}
 
           <div className="starter-grid" aria-label="快捷离线体验场景">
             {demoScenarios.map((item) => (
@@ -619,13 +661,15 @@ export function ChatStage({
       ) : isPmChannel ? (
         <div className="chat-scroll" ref={scrollRef} onScroll={event => {
           const el = event.currentTarget;
+          if (anchor.current) anchor.current.top = anchor.current.row.getBoundingClientRect().top;
           followBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
           if (followBottom.current) setUnread(false);
         }}>
           <div className="chat-column">
-            {detail.events[0] ? (
+            <EarlierHistory label="加载更早的消息" remaining={detail.history?.message_offset ?? 0} onEarlier={earlierMessages} />
+            {detail.messages[0] ? (
               <div className="chat-day-stamp">
-                {formatTime(detail.events[0].created_at)}
+                {formatTime(detail.messages[0].created_at)}
               </div>
             ) : null}
 
@@ -712,6 +756,8 @@ export function ChatStage({
             {plan && !detail.running && <div key={plan.token} ref={confirmationRef} className="execution-confirm">
               <strong>{planLabel} v{plan.revision} · 快照 {shortHash(plan.snapshot)}</strong>
               <div>允许写入：{plan.write_scope.join("、")}</div>
+              {detail.dispatch_issue ? <div role="alert" className="delivery-note">{detail.dispatch_issue}</div> :
+                plan.dispatch_preview && <DispatchPreviewCard preview={plan.dispatch_preview} />}
               {detail.plan_warnings?.map(warning => <div key={warning} role="status" className="delivery-note">{warning}</div>)}
               {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
               {workOrdersEnabled ? (
@@ -728,7 +774,7 @@ export function ChatStage({
                 </div>
               )}
               <div className="dialog-options">
-                <button type="button" className="btn" disabled={!canExecute} onClick={() => {
+                <button type="button" className="btn" disabled={!canEditPlan} onClick={() => {
                   setSelectedMode("plan"); setComposerText(plan.content);
                 }}>编辑计划</button>
                 <button type="button" className="btn btn--primary" disabled={!canExecute} onClick={confirmPlan}>确认并开工</button>
@@ -811,7 +857,7 @@ export function ChatStage({
             {queue.map((item,i) => <div className="pending-turn" key={item.queued_id}>
               <span>{item.paused || i === 0 && queueError ? "已暂停" : waitingForQueue.current === item.queued_id ? "处理中" :
                 i === 0 && held ? "等待送达确认" :
-                scopeLocked && item.mode === "plan" ? "等待解除规划限制" : "排队中"} · {item.text}</span>
+                scopeLocked && item.mode !== "chat" ? "等待解除规划限制" : "排队中"} · {item.text}</span>
               {i === 0 && !item.paused && <button type="button" className="btn" disabled={submitting || stoppingDiscussion}
                 onClick={() => void processQueue(item, "pause")}>暂停排队</button>}
               {i === 0 && (item.paused || held && !discussing && !submitting) && <button type="button" className="btn"
@@ -864,13 +910,15 @@ export function ChatStage({
               <button type="button" className="icon-btn" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={16}/></button>
               <div className="dialog-modes" role="group" aria-label="工作模式">
                 {scopeLocked ? <span className="next-discussion">讨论下一版</span> : <>
+                {assistantAvailable && <button type="button" aria-pressed={mode === "assistant"}
+                  title="由 PM 判断直接回答或起草计划，确认后才开工" onClick={() => setSelectedMode("assistant")}>智能</button>}
                 {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id}
                   onClick={() => setSelectedMode(id)}>{id === "chat" ? "对话" : "规划"}</button>)}
                 {deliveryEnabled && <button type="button" className="auto-mode" aria-pressed={mode === "auto"}
                   disabled={!autoAvailable || !composerEnabled}
                   title={automaticHint} onClick={() => setSelectedMode("auto")}>自动交付</button>}
                 {detail && mode !== "auto" && !(mode === "plan" && hasDraft) && (plan && !hasDraft ? (
-                  <button type="button" disabled={!canExecute}
+                  <button type="button" disabled={!canEditPlan}
                     onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>查看计划</button>
                 ) : (
                   <button type="button" disabled={!canManagePlan} onClick={() => void sendMessage(true)}>

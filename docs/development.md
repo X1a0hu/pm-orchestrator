@@ -30,6 +30,14 @@ pytest -q tests/test_verification_gate.py tests/test_task_grants.py tests/test_c
 node --test web/tests/{verification,memory,collaboration}.test.mjs
 ```
 
+主会话和调度可以通过临时工作区与模拟引擎单独验证。以下测试不需要模型凭据。
+
+```bash
+pytest -q tests/test_primary_session.py tests/test_assistant_turn.py tests/test_dispatch_preview.py \
+  tests/test_task_routing.py tests/test_usage.py tests/test_history_window.py
+node --test web/tests/{assistant,task-routing,usage,project-sync}.test.mjs
+```
+
 ### 离线场景
 
 用 `pm-orchestrator demo --scenario all` 运行所有场景，或将 `all` 换成下表中的名称。命令行在临时目录中运行，自动完成模拟审批。工作台能在需要回答问题或审批时暂停，便于检查交互过程。
@@ -43,7 +51,7 @@ node --test web/tests/{verification,memory,collaboration}.test.mjs
 
 ## 从需求到验收
 
-1. PM 将需求拆成可验证的验收项，根据交付物和风险选择成员。交互模式下，遇到需要用户决定的问题会暂停。
+1. [智能模式](assistant.md)让 PM 在回复中选取回答或规划。制定计划时，PM 将需求拆成可验证的验收项，根据交付物和风险选择成员。交互模式下，遇到需要用户决定的问题会暂停。
 2. 已经确认的 Web 计划跳过逐人提案。分工明确、风险较低的任务可直接派工，其余任务按需准备版本化的 `UnifiedSpec` 和定向签核。跨角色契约要覆盖至少一个正常样例和一个关键异常样例。签核超时不会自动通过。
 3. 成员在各自的 `write_scope` 内工作，遵守共享文件的归属规则。需要协助时通过 `HelpRequest` 引入相关角色。`PolicyEngine` 拦截高危操作，等待人工审批。
 4. 终审将文件差异与当前快照对应的验证记录一起核对，决定通过或退回相关工单。代码变化会使旧证据失效。生产部署有独立的状态和审批记录。
@@ -52,7 +60,7 @@ node --test web/tests/{verification,memory,collaboration}.test.mjs
 
 ### 升级已有工作区
 
-首次打开 SQLite 时会创建授权、交接、项目记忆和排队消息表。交付历史按执行轮次追加，旧版已被覆盖的记录无法恢复。旧的非空备忘会在没有待办时导入。升级前建议在服务停止时备份工作区的 `.pm-agent/`。不要在新旧服务之间同时共享一个数据库。
+首次打开 SQLite 时会创建授权、交接、项目记忆、排队消息、主会话绑定和用量表，并为长会话建立查询索引。升级不会自动设置主会话，也不追算过去的模型用量。旧的计划和模型配置可以继续使用。交付历史按执行轮次追加，旧版已被覆盖的记录无法恢复。旧的非空备忘会在没有待办时导入。升级前建议在服务停止时备份工作区的 `.pm-agent/`。不要在新旧服务之间同时共享一个数据库。
 
 验收时，先看 [任务授权](permissions.md) 和 [跨模型复核](cross-review.md) 中的版本与身份证据，再通过 [求助记录](handoff.md) 和 [记忆与待办](memory.md) 核查阻断原因及交接。旧版缺少作者身份的改动无法凭新模型配置补签。
 
@@ -93,6 +101,8 @@ src/pm_orchestrator/
   llm.py               # OpenAI 官方 + 第三方 OpenAI 兼容客户端
   agent_runner.py      # 分阶段工具投影、成员执行循环与变更与快照采集
   conversation.py      # 对话、只读规划、单次确认和直接派工条件
+  dispatch.py          # 核对派工建议、固定模型与决策版本、复用已确认的分工
+  usage.py             # 按调用记录传输层用量并按模型、成员、阶段与轮次聚合
   orchestrator.py      # 规格评审、派发、交付验收、审批与迭代
   project_session.py   # Web 与 CLI 共用的工作区绑定和审批范围
   spec_review.py       # 定向签核、评审异议和签名复用规则

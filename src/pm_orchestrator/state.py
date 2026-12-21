@@ -9,13 +9,14 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import RLock
-from typing import Any, Self
+from typing import Any, Literal, Self
 from uuid import uuid4
 
+from pm_orchestrator import usage
 from pm_orchestrator.interfaces import OrchestratorError, ProjectNotFoundError
 from pm_orchestrator.memory import excerpt, redact
 from pm_orchestrator.models import (
-    MemoryEntry, MemorySource, QueuedTurn,
+    HistoryWindow, MemoryEntry, MemorySource, QueuedTurn,
     HelpExchange,
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConversationMessage, Deliverable, ExternalOperationRecord,
     ExternalOpStatus, ProjectDetailResponse, ProjectEvent, ProjectSnapshotView, ProjectSummary, Proposal,
@@ -93,12 +94,26 @@ CREATE TABLE IF NOT EXISTS external_operations (
 CREATE TABLE IF NOT EXISTS events (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
 );
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+    actor TEXT NOT NULL, phase TEXT NOT NULL, backend TEXT NOT NULL, model TEXT NOT NULL,
+    model_source TEXT NOT NULL, effort TEXT, spec_version INTEGER, order_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL, created_at TEXT NOT NULL, duration_ms INTEGER NOT NULL,
+    prompt_chars INTEGER NOT NULL, session_reused INTEGER, failed INTEGER NOT NULL, source TEXT NOT NULL,
+    input_tokens INTEGER, output_tokens INTEGER, total_tokens INTEGER,
+    cached_input_tokens INTEGER, reasoning_tokens INTEGER
+);
+CREATE INDEX IF NOT EXISTS usage_by_project ON usage_ledger(project_id);
 CREATE TABLE IF NOT EXISTS project_meta (
     project_id TEXT PRIMARY KEY REFERENCES projects, mode TEXT NOT NULL DEFAULT 'live', demo_scenario TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS harness_defaults (
     workspace TEXT PRIMARY KEY, config TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS workspace_primary_sessions (
+    workspace TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects ON DELETE CASCADE,
+    created_at TEXT NOT NULL, target TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS messages (
     project_id TEXT NOT NULL REFERENCES projects, seq INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(project_id, seq)
@@ -139,6 +154,12 @@ _ATTACHED_TURN = '''(COALESCE(json_array_length(data,'$.metadata.attachments'),0
 _PUBLIC_MESSAGES = f'''json_extract(data,'$.role') IN ('pm','user') AND json_extract(data,'$.kind') IN
     ('request','answer','question','chat','plan','iteration')
     AND NOT {_ATTACHED_TURN}'''
+
+# Only these routine events can be skipped inside an idle chat snapshot.
+# A new, unknown or malformed event always forces the full event read.
+_OUTSIDE_CHAT = '''COALESCE(CASE WHEN json_valid(data) THEN json_extract(data,'$.event_type') END,'') NOT IN (
+    'conversation.started', 'conversation.indexed', 'conversation.read', 'conversation.synthesizing',
+    'conversation.completed', 'harness.activity', 'queue.changed')'''
 
 
 def _public_note(item: MemoryEntry) -> MemoryEntry:
@@ -258,8 +279,18 @@ class StateStore:
                               SELECT project_id,data FROM legacy_proposals ORDER BY rowid''')
                 db.execute('DROP TABLE legacy_proposals')
             db.execute('INSERT OR IGNORE INTO brief_revisions SELECT project_id,1,data FROM briefs')
+            # Legacy rows may lack an ID, duplicate an ID or contain non-JSON
+            # data. Building these lookup indexes must not block opening them.
+            db.execute('''CREATE INDEX IF NOT EXISTS messages_by_reference ON messages(
+                           project_id, json_extract(data,'$.message_id')) WHERE json_valid(data)''')
             db.execute(f'''CREATE INDEX IF NOT EXISTS attached_turns ON messages(
-                           project_id, json_extract(data,'$.message_id')) WHERE {_ATTACHED_TURN}''')
+                           project_id, json_extract(data,'$.message_id')) WHERE json_valid(data) AND {_ATTACHED_TURN}''')
+            db.execute(f'''CREATE INDEX IF NOT EXISTS public_messages_by_time ON messages(
+                           project_id, json_extract(data,'$.created_at') DESC, json_extract(data,'$.message_id'))
+                           WHERE json_valid(data) AND {_PUBLIC_MESSAGES}''')
+            db.execute('''CREATE INDEX IF NOT EXISTS memory_sources_by_time ON memory_sources(
+                           project_id, json_extract(data,'$.created_at') DESC, source_id)''')
+            db.execute(f'CREATE INDEX IF NOT EXISTS events_outside_chat ON events(project_id) WHERE {_OUTSIDE_CHAT}')
             for pid, data in db.execute('''SELECT project_id,data FROM workflows w
                     WHERE length(trim(json_extract(data,'$.follow_up'))) > 0
                     AND NOT EXISTS (SELECT 1 FROM memory_entries e WHERE e.project_id=w.project_id
@@ -322,14 +353,49 @@ class StateStore:
 
     def create_project(self, project_id: str, user_request: str, initial_snapshot: str, *,
                        mode: str = 'live', demo_scenario: str | None = None,
-                       workspace_path: str | None = None, harness_config: ProjectHarnessConfig | None = None) -> None:
+                       workspace_path: str | None = None, harness_config: ProjectHarnessConfig | None = None,
+                       primary_workspace: str | None = None) -> None:
         with self._transaction() as db:
+            if primary_workspace is not None:
+                if mode != 'live' or not primary_workspace or workspace_path != primary_workspace:
+                    raise OrchestratorError('只能在当前工作区直接建立主会话')
+                if self.primary_project_id(primary_workspace):
+                    raise OrchestratorError('已有主会话，请刷新后继续对话。本条消息尚未发送。')
             db.execute('INSERT INTO projects(project_id,user_request,current_snapshot) VALUES(?,?,?)',
                        (project_id, user_request, initial_snapshot))
             now = utc_now_iso()
             db.execute('''INSERT INTO project_meta(project_id,mode,demo_scenario,created_at,updated_at,workspace_path,harness_config)
                           VALUES(?,?,?,?,?,?,?)''', (project_id, mode, demo_scenario, now, now, workspace_path,
                                                      (harness_config or ProjectHarnessConfig()).model_dump_json()))
+            if primary_workspace is not None:
+                self._bind_primary(primary_workspace, project_id, now, primary_workspace)
+
+    def primary_session(self, workspace: str) -> tuple[str, str] | None:
+        """The shortcut never follows an archived, rebound or recreated project."""
+        rows = self._rows('''SELECT s.project_id,s.created_at FROM workspace_primary_sessions s
+            JOIN project_meta m ON m.project_id=s.project_id AND m.created_at=s.created_at
+            WHERE s.workspace=? AND m.mode='live' AND m.session_state='active' AND m.workspace_path=s.target''', workspace)
+        return (rows[0][0], rows[0][1]) if rows else None
+
+    def primary_project_id(self, workspace: str) -> str | None:
+        session = self.primary_session(workspace)
+        return session[0] if session else None
+
+    def _bind_primary(self, workspace: str, pid: str, created_at: str, target: str) -> None:
+        self._db.execute('''INSERT OR REPLACE INTO workspace_primary_sessions(workspace,project_id,created_at,target)
+                            VALUES (?,?,?,?)''', (workspace, pid, created_at, target))
+
+    def set_primary_session(self, workspace: str, pid: str, *, created_at: str, target: str, primary: bool) -> None:
+        with self._transaction() as db:
+            meta = self.get_project_meta(pid)
+            if (not workspace or not target or meta['workspace_path'] != target or meta['created_at'] != created_at
+                    or meta['session_state'] != 'active' or meta['mode'] != 'live'):
+                raise OrchestratorError('请在当前工作区选择有效的真实对话')
+            if primary:
+                self._bind_primary(workspace, pid, created_at, target)
+            elif not db.execute('''DELETE FROM workspace_primary_sessions
+                    WHERE workspace=? AND project_id=? AND created_at=?''', (workspace, pid, created_at)).rowcount:
+                raise OrchestratorError('主会话已变化，请刷新后重试')
 
     def set_project_meta(self, project_id: str, *, mode: str | None = None, demo_scenario: str | None = None,
                        workspace_path: str | None = None, harness_config: ProjectHarnessConfig | None = None) -> None:
@@ -424,6 +490,8 @@ class StateStore:
             }.get((state, action))
             if not target:
                 raise OrchestratorError('当前会话状态不支持此操作，请刷新后重试')
+            if target != 'active':
+                db.execute('DELETE FROM workspace_primary_sessions WHERE project_id=?', (project_id,))
             db.execute('UPDATE project_meta SET session_state=?, updated_at=? WHERE project_id=?',
                        (target, utc_now_iso(), project_id))
 
@@ -494,6 +562,14 @@ class StateStore:
             db.execute('DELETE FROM memory_versions WHERE project_id=? AND actor=?', (pid, actor))
             self._touch(pid)
 
+    def save_usage(self, pid: str, record: usage.UsageRecord) -> None:
+        with self._transaction() as db:
+            db.execute(usage.INSERT, record.model_dump(mode='json') | {'project_id': pid})
+
+    def usage_summary(self, pid: str, *, group_by: usage.GroupBy = 'actor', offset: int = 0, limit: int = 10) -> dict:
+        with self._transaction(read_only=True) as db:
+            return usage.summarize(db, pid, group_by, offset, limit)
+
     def memory_headers(self, pid: str) -> list[dict]:
         # Never expose summaries, bindings or session ids to the workbench or other agents.
         rows = self._rows('''SELECT m.actor, json_extract(m.data,'$.updated_at') AS updated_at,
@@ -509,8 +585,9 @@ class StateStore:
         versions = '' if history else _LATEST_VERSION
         priority = "" if history else "json_extract(data,'$.status') IN ('done','cancelled','withdrawn'),"
         rows = self._list(MemoryEntry, f'''WITH notes AS (
-            SELECT m.rowid AS seq, CASE WHEN json_extract(m.data,'$.source_id') IN (
-                SELECT json_extract(data,'$.message_id') FROM messages WHERE project_id=? AND {_ATTACHED_TURN}
+            SELECT m.rowid AS seq, CASE WHEN EXISTS (
+                SELECT 1 FROM messages WHERE project_id=m.project_id AND json_valid(data) AND {_ATTACHED_TURN}
+                  AND json_extract(data,'$.message_id')=json_extract(m.data,'$.source_id')
             ) THEN json_set(m.data,'$.source_id','') ELSE m.data END AS data
             FROM memory_entries m WHERE project_id=? {versions} AND (?='' OR json_extract(data,'$.kind')=?)
         ) SELECT data FROM notes WHERE ?='' OR EXISTS (
@@ -519,7 +596,7 @@ class StateStore:
                 UNION ALL SELECT value FROM json_each(notes.data,'$.dependencies')
                 UNION ALL SELECT value FROM json_each(notes.data,'$.applies_to')
             ) WHERE instr(lower(memory_redact(value)),lower(?))
-        ) ORDER BY {priority} seq DESC LIMIT ? OFFSET ?''', pid, pid, kind, kind, query, query, limit, offset)
+        ) ORDER BY {priority} seq DESC LIMIT ? OFFSET ?''', pid, kind, kind, query, query, limit, offset)
         return [_public_note(row) for row in rows]
 
     def memory_counts(self, pid: str) -> dict[str, int]:
@@ -547,32 +624,41 @@ class StateStore:
         # Apply the public filter before the window. Include the first row to
         # distinguish an attachment-only conversation from a brand new one.
         return self._list(ConversationMessage, f'''SELECT data FROM (
-                SELECT seq,data FROM (SELECT seq,data FROM messages WHERE project_id=? AND {_PUBLIC_MESSAGES}
+                SELECT seq,data FROM (SELECT seq,data FROM messages WHERE project_id=? AND json_valid(data) AND {_PUBLIC_MESSAGES}
                     ORDER BY seq DESC LIMIT 16)
-                UNION SELECT seq,data FROM messages WHERE project_id=? AND (seq=1 OR
-                    json_extract(data,'$.message_id') IN (SELECT value FROM json_each(?)))
-            ) ORDER BY seq''', pid, pid, json.dumps(source_ids))
+                UNION SELECT seq,data FROM messages WHERE project_id=? AND seq=1 AND json_valid(data)
+                UNION SELECT seq,data FROM messages WHERE project_id=? AND json_valid(data) AND
+                    json_extract(data,'$.message_id') IN (SELECT value FROM json_each(?))
+            ) ORDER BY seq''', pid, pid, pid, json.dumps(source_ids))
 
     def memory_sources(self, pid: str, *, query: str = '', source_id: str = '', limit: int = 10,
                        offset: int = 0) -> list[MemorySource]:
         # Recover exchanged text only. Exclude file excerpts, attachments, approvals and system messages.
-        rows = self._rows(f'''SELECT source_id,actor,memory_redact(raw_text) AS text,created_at,message_id FROM (
-            SELECT source_id, json_extract(data,'$.actor') AS actor, json_extract(data,'$.text') AS raw_text,
+        # SQLite otherwise prefers scanning the full time index for ORDER BY
+        # even for an exact reference. Source IDs need not be unique in old logs.
+        advice_filter = 'AND source_id=?' if source_id else ''
+        message_filter = "AND json_extract(data,'$.message_id')=?" if source_id else ''
+        message_index = 'INDEXED BY messages_by_reference' if source_id else ''
+        scope = (pid, source_id, query, query) if source_id else (pid, query, query)
+        rows = self._rows(f'''
+            SELECT source_id, json_extract(data,'$.actor') AS actor, memory_redact(json_extract(data,'$.text')) AS text,
                    json_extract(data,'$.created_at') AS created_at, json_extract(data,'$.message_id') AS message_id
-              FROM memory_sources WHERE project_id=?
+              FROM memory_sources WHERE project_id=? {advice_filter}
+               AND (?='' OR instr(lower(memory_redact(json_extract(data,'$.text'))),lower(?)))
             UNION ALL
-            SELECT json_extract(data,'$.message_id'), json_extract(data,'$.actor'), json_extract(data,'$.content'),
-                   json_extract(data,'$.created_at'), '' FROM messages WHERE project_id=?
-              AND {_PUBLIC_MESSAGES}
-            ) WHERE (?='' OR source_id=?) AND (?='' OR instr(lower(memory_redact(raw_text)),lower(?)))
+            SELECT json_extract(data,'$.message_id'), json_extract(data,'$.actor'), memory_redact(json_extract(data,'$.content')),
+                   json_extract(data,'$.created_at'), '' FROM messages {message_index} WHERE project_id=?
+              AND json_valid(data) {message_filter} AND {_PUBLIC_MESSAGES}
+              AND (?='' OR instr(lower(memory_redact(json_extract(data,'$.content'))),lower(?)))
               ORDER BY created_at DESC,source_id LIMIT ? OFFSET ?''',
-            pid, pid, source_id, source_id, query, query, limit, offset)
-        return [MemorySource(**dict(row)) for row in rows]
+            *scope, *scope, limit, offset)
+        return [MemorySource(**row) for row in rows]
 
-    def list_projects(self, *, include_inactive: bool = False) -> list[ProjectSummary]:
+    def list_projects(self, *, include_inactive: bool = False, workspace: str = '') -> list[ProjectSummary]:
         # Fetch the sidebar in one snapshot. Keep work orders separate so a
         # project with many orders doesn't repeat its metadata in every row.
         with self._transaction(read_only=True) as db:
+            primary = self.primary_project_id(workspace) if workspace else None
             rows = db.execute(f"""
                 SELECT m.*, p.user_request, p.status, p.current_snapshot, p.code_accepted, p.deployed_to_production,
                     (SELECT COALESCE(MAX(version),0) FROM specs WHERE project_id=p.project_id) AS current_spec_version,
@@ -608,15 +694,32 @@ class StateStore:
             else:
                 roles = [member['role_id'] for member in json.loads(members or '[]')]
                 roles.extend(order_roles[pid])
-            summaries.append(ProjectSummary(**data, active_roles=list(dict.fromkeys(roles)), work_order_counts=counts[pid]))
+            summaries.append(ProjectSummary(**data, is_primary=pid == primary,
+                                            active_roles=list(dict.fromkeys(roles)), work_order_counts=counts[pid]))
         return summaries
 
-    def get_project_detail(self, project_id: str, *, running: bool = False) -> ProjectDetailResponse:
+    def _history_page(self, pid: str, kind: Literal['messages', 'events'], limit: int, before_seq: int = 2**63 - 1):
+        """Read only one indexed page. Both sequences start at 1 and are append-only."""
+        table, model = ('messages', ConversationMessage) if kind == 'messages' else ('events', ProjectEvent)
+        rows = self._rows(f'''SELECT seq,data FROM {table} WHERE project_id=? AND seq<?
+                             ORDER BY seq DESC LIMIT ?''', pid, before_seq, limit)
+        return (rows[-1]['seq'] - 1 if rows else 0), [model.model_validate_json(row['data']) for row in reversed(rows)]
+
+    def read_history(self, pid: str, created_at: str, kind: Literal['messages', 'events'], before_seq: int, limit: int,
+                     *, mode: str, workspace_path: str | None):
+        with self._transaction(read_only=True):
+            meta = self.get_project_meta(pid)
+            # Recheck the binding resolved by the HTTP layer in the same snapshot as the page.
+            if (meta['created_at'] != created_at or meta['session_state'] != 'active'
+                    or meta['mode'] != mode or meta['workspace_path'] != workspace_path):
+                raise OrchestratorError('历史记录所属会话已变化，请刷新')
+            return self._history_page(pid, kind, limit, before_seq)
+
+    def get_project_detail(self, project_id: str, *, running: bool = False,
+                           history_limit: int | None = None) -> ProjectDetailResponse:
         with self._transaction(read_only=True):
             approvals = self.list_approval_requests(project_id)
             view = self._view(project_id, approvals)
-            events = self.list_events(project_id)
-            _, orders = view.current_batch(events)
             brief, specs = self.get_brief(project_id), self.list_specs(project_id)
             reviews = {str(s.version): [] for s in specs}
             for review in self._list(SpecReview, '''SELECT data FROM spec_reviews WHERE project_id=?
@@ -627,6 +730,21 @@ class StateStore:
             workflow = self.workflow(project_id)
             if meta['mode'] == 'demo' or view.status in {'waiting_approval', 'reconciling_operation'}:
                 workflow.mode = 'execute'
+            history = None
+            if history_limit is None:
+                messages = self.list_messages(project_id)
+            else:
+                history = HistoryWindow(limit=history_limit)
+                history.message_offset, messages = self._history_page(project_id, 'messages', history.limit)
+            # The partial index and both windows share this transaction's snapshot.
+            # Retain the complete log for every execution, milestone and approval.
+            if (history and not running and view.status in {'created', 'chat'} and workflow.mode == 'chat'
+                    and not (approvals or specs or view.work_orders or view.latest_review or view.code_accepted)
+                    and not self._rows(f'SELECT 1 FROM events WHERE project_id=? AND {_OUTSIDE_CHAT} LIMIT 1', project_id)):
+                history.event_offset, events = self._history_page(project_id, 'events', history.limit)
+            else:
+                events = self.list_events(project_id)
+            _, orders = view.current_batch(events)
             return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
                 created_at=meta['created_at'], pending_turns=self.pending_turns(project_id),
                 memory_counts=self.memory_counts(project_id),
@@ -645,7 +763,7 @@ class StateStore:
                 approval_requests=approvals, approval_decisions=self.list_approval_decisions(project_id),
                 external_operations=self.list_external_operations(project_id), events=events,
                 current_order_ids=[o.order_id for o in orders],
-                messages=self.list_messages(project_id), running=running, current_step=project_step(view, specs),
+                history=history, messages=messages, running=running, current_step=project_step(view, specs),
                 awaiting_input=awaiting_input(view, brief, specs[-1] if specs else None))
 
     def save_brief(self, brief: RequirementBrief) -> None:
@@ -881,9 +999,14 @@ class StateStore:
         events, _, status, step = self.read_stream_batch(project_id, after_seq, None)
         return events, status, step
 
-    def read_stream_batch(self, project_id: str, after_seq: int, after_message_seq: int | None):
+    def read_stream_batch(self, project_id: str, after_seq: int, after_message_seq: int | None,
+                          *, created_at: str | None = None):
         # An idle frame must never overtake the last message or event.
         with self._transaction(read_only=True) as db:
+            if created_at is not None:
+                meta = self.get_project_meta(project_id)
+                if meta['created_at'] != created_at or meta['session_state'] != 'active':
+                    raise ProjectNotFoundError(f'Inactive project: {project_id}')
             row = db.execute(f'SELECT p.status, {_STEP_FLAGS} FROM projects p WHERE project_id=?',
                              (project_id,)).fetchone()
             if not row:
@@ -906,6 +1029,15 @@ class StateStore:
         if meta['created_at'] != created_at or meta['session_state'] != 'active' or meta['mode'] != 'live':
             raise OrchestratorError('排队消息所属会话已变化')
 
+    def _hold_queued_turn(self, db: sqlite3.Connection, pid: str, item: QueuedTurn) -> bool:
+        # Check both on enqueue and on acknowledgement in the write transaction.
+        if item.mode == 'chat' or self.workflow(pid).mode != 'execute':
+            return False
+        if item.mode == 'plan':
+            return True
+        status = db.execute('SELECT status FROM projects WHERE project_id=?', (pid,)).fetchone()[0]
+        return status != 'completed'
+
     def queue_turn(self, pid: str, created_at: str, queued_id: str, item: QueuedTurn | None) -> None:
         with self._transaction() as db:
             self._check_queue_session(pid, created_at)
@@ -927,7 +1059,7 @@ class StateStore:
                     raise OrchestratorError('已有 100 条排队消息，请先处理现有队列')
                 # An add submitted on a planning tab can reach us after confirmation.
                 # Only fresh read-only chat can flow automatically during execution.
-                if item.mode == 'plan' and self.workflow(pid).mode == 'execute':
+                if self._hold_queued_turn(db, pid, item):
                     item = item.model_copy(update={'paused': True})
                 db.execute('INSERT INTO queued_turns VALUES(?,?,?)', (pid, queued_id, item.model_dump_json()))
             event = self._queue_event(db, pid, 'add' if item else 'cancel', queued_id)
@@ -960,8 +1092,8 @@ class StateStore:
                 if (message.role != 'user' or not queue or queue[0].queued_id != queued_id
                         or queue[0].text != message.content or queue[0].mode != message.metadata.get('mode')):
                     raise QueueChangedError('排队消息已处理、已取消或次序已变化')
-                if message.metadata.get('queue_automatic') and (queue[0].paused or
-                        queue[0].mode == 'plan' and self.workflow(message.project_id).mode == 'execute'):
+                if message.metadata.get('queue_automatic') and (
+                        queue[0].paused or self._hold_queued_turn(db, message.project_id, queue[0])):
                     raise QueueChangedError('排队消息已暂停，请手动继续')
                 db.execute('UPDATE queued_turns SET data=NULL WHERE project_id=? AND queued_id=?',
                            (message.project_id, queued_id))

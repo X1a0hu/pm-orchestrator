@@ -1,11 +1,40 @@
-import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ProjectEvent } from "../types/api";
+import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ProjectEvent, RoutingTier, WorkOrder } from "../types/api";
 
 const engines: Record<HarnessBackend, string> = {
   codex: "Codex", antigravity: "Antigravity", custom_api: "Custom API",
 };
 
+export const routingTierLabels: Record<RoutingTier, string> = {
+  fast: "快捷", balanced: "均衡", deep: "深入",
+};
+
+const routingSources: Record<string, string> = {
+  instance: "成员指定", role: "角色指定", tier: "任务档位", default: "会话默认", independent: "独立复核备选",
+};
+
+// Never infer a historical route from the current model settings.
+export function routedEvent(events: ProjectEvent[], order?: WorkOrder) {
+  return order?.attempt_id ? events.find(e => e.event_type === "work.routed" &&
+    e.payload.order_id === order.order_id && e.payload.attempt_id === order.attempt_id) : undefined;
+}
+
+export function routingSummary(event: ProjectEvent) {
+  return describeRoute(event.payload);
+}
+
+export function describeRoute(p: Record<string, unknown>) {
+  const tier = routingTierLabels[p.requested_tier as RoutingTier];
+  const source = routingSources[String(p.source)] || "派工记录";
+  const label = tier && p.source === "tier" ? tier + "档" : source;
+  const model = [engines[p.backend as HarnessBackend], p.model || "引擎默认模型", p.effort,
+    p.service_tier === "priority" ? "Fast" : ""].filter(Boolean).join(" · ");
+  const suggestion = tier && p.source !== "tier" ? "建议" + tier + "档，采用" + source : label;
+  return {label, model, suggestion, reason: typeof p.routing_reason === "string" ? p.routing_reason : ""};
+}
+
 export function engineLabel(config: ProjectHarnessConfig) {
-  return Object.values(config.role_bindings).some(b => b.backend !== config.default_backend)
+  return [...Object.values(config.role_bindings), ...Object.values(config.tier_bindings ?? {})]
+    .some(b => b.backend !== config.default_backend)
     ? "混合引擎" : engines[config.default_backend];
 }
 
@@ -16,14 +45,19 @@ export function defaultHarness(data: HarnessesResponse | null): ProjectHarnessCo
   };
 }
 
-export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "") {
-  const binding = config.role_bindings[instance] ?? config.role_bindings[role];
+export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "",
+                           routingTier?: RoutingTier | null) {
+  const binding = config.role_bindings[instance] ?? config.role_bindings[role] ??
+    (routingTier && config.tier_bindings?.[routingTier]);
   const backend = binding?.backend ?? config.default_backend;
   const engine = data?.harnesses.find(h => h.backend === backend);
   const model = (binding ? binding.model : config.default_model) || engine?.default_model;
   const effort = (binding ? binding.effort : config.default_effort) ?? engine?.default_effort;
+  const cap = backend === "codex" && !binding && config.default_effort && data?.codex_effort_caps?.[role];
+  const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+  const effortLabel = cap && effort && levels.indexOf(cap) < levels.indexOf(effort) ? "角色上限 " + cap : effort;
   const tier = (binding ? binding.service_tier : config.default_service_tier) ?? engine?.default_service_tier;
-  return [engines[backend], model, effort, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
+  return [engines[backend], model, effortLabel, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
 }
 
 const activity: Record<string, string> = {

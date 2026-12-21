@@ -1,5 +1,29 @@
-import { ApiError, getProject, subscribeProjectEvents, type StreamHandlers } from "./client";
-import type { ProjectDetailResponse, ProjectEvent } from "../types/api";
+import { ApiError, earlierHistory, getProject, subscribeProjectEvents, type StreamHandlers } from "./client";
+import type { HistoryKind, ProjectDetailResponse, ProjectEvent } from "../types/api";
+
+export function messageCursor(detail: ProjectDetailResponse) {
+  return (detail.history?.message_offset ?? 0) + (detail.messages?.length ?? 0);
+}
+
+// A new GET normally overlaps the previous tail. Preserve pages the reader opened,
+// and never splice disjoint windows together after an extended disconnect.
+function retainHistory(previous: ProjectDetailResponse, next: ProjectDetailResponse) {
+  const prev = previous.history;
+  if (!prev || !next.history) return next;
+  const history = {...next.history};
+  let {messages, events} = next;
+  if (prev.message_offset < history.message_offset && history.message_offset <= messageCursor(previous)) {
+    messages = previous.messages.slice(0, history.message_offset - prev.message_offset).concat(messages);
+    history.message_offset = prev.message_offset;
+  }
+  if (prev.event_offset < history.event_offset && history.event_offset <= (previous.events.at(-1)?.seq ?? 0)) {
+    // Older milestones in the new projection are already present in the previous one.
+    events = previous.events.filter(e => e.seq <= history.event_offset)
+      .concat(events.filter(e => e.seq > history.event_offset));
+    history.event_offset = prev.event_offset;
+  }
+  return {...next, history, messages, events};
+}
 
 function appendEvents(detail: ProjectDetailResponse, added: ProjectEvent[]) {
   const next = {...detail, events: detail.events.concat(added)};
@@ -55,7 +79,7 @@ interface ProjectHandlers {
   onListChange: () => void;
 }
 
-export function projectSync(id: string, handlers: ProjectHandlers) {
+export function projectSync(id: string, handlers: ProjectHandlers, createdAt?: string) {
   const controller = new AbortController();
   const { signal } = controller;
   let unsubscribe: (() => void) | undefined;
@@ -72,6 +96,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
   let reconnect = false;
   let firstState = true;
   let lastFrame = 0;
+  const loading: Partial<Record<HistoryKind, Promise<void>>> = {};
 
   function watchProgress() {
     if (signal.aborted) return;
@@ -103,8 +128,9 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
 
   function publish(next: ProjectDetailResponse, fromRead = false) {
     // A reused project ID must never inherit a previous session's message or queue cursors.
-    if (snapshot && ((snapshot.created_at && next.created_at && snapshot.created_at !== next.created_at) ||
-      (snapshot.workspace_path && next.workspace_path && snapshot.workspace_path !== next.workspace_path))) {
+    const expected = snapshot?.created_at || createdAt;
+    if ((expected && next.created_at && expected !== next.created_at) ||
+      (snapshot?.workspace_path && next.workspace_path && snapshot.workspace_path !== next.workspace_path)) {
       return fromRead ? stream.onClosed() : schedule();
     }
     function staleQueue() {
@@ -116,6 +142,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     // Activity may have arrived while the server was preparing this snapshot.
     const seq = next.events.at(-1)?.seq ?? 0;
     if (snapshot && (snapshot.events.at(-1)?.seq ?? 0) > seq) {
+      if (seq < (snapshot.history?.event_offset ?? 0)) return staleQueue();
       const newer = snapshot.events.filter(event => event.seq > seq);
       // An old response cannot recover a newly added turn from the text-free event,
       // and its activity flags could trigger another send of a paused or cancelled turn.
@@ -123,13 +150,15 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       next = appendEvents(next, newer);
     }
     // A slow GET or a 202 acknowledgement can predate a message already streamed.
-    if (snapshot && (snapshot.messages?.length ?? 0) > (next.messages?.length ?? 0)) {
-      if (snapshot.messages.slice(next.messages?.length ?? 0).some(m => m.role === "user" && m.metadata.queued_id)) {
+    if (snapshot && messageCursor(snapshot) > messageCursor(next)) {
+      const start = messageCursor(next) - (snapshot.history?.message_offset ?? 0);
+      if (start < 0 || snapshot.messages.slice(start).some(m => m.role === "user" && m.metadata.queued_id)) {
         return staleQueue();
       }
-      next = {...next, messages: snapshot.messages};
+      next = {...next, messages: next.messages.concat(snapshot.messages.slice(start))};
     }
     const prev = snapshot;
+    if (prev) next = retainHistory(prev, next);
     snapshot = next;
     revision++;
     failures = 0;
@@ -150,17 +179,19 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     const before = revision;
     reading = true;
     try {
-      const next = await getProject(id, signal);
+      const next = await getProject(id, signal, snapshot?.created_at || createdAt);
       if (signal.aborted) return;
       if (revision === before) publish(next, true);
       else schedule();
-      if (!signal.aborted && !unsubscribe && typeof EventSource !== "undefined") {
+      if (!signal.aborted && snapshot && !unsubscribe && typeof EventSource !== "undefined") {
         lastFrame = Date.now();
-        unsubscribe = subscribeProjectEvents(id, next.events.at(-1)?.seq ?? 0, next.messages?.length ?? 0, stream);
+        unsubscribe = subscribeProjectEvents(id, snapshot.events.at(-1)?.seq ?? 0, messageCursor(snapshot), stream,
+          snapshot.history ? snapshot.created_at : undefined);
       }
     } catch (err) {
       if (!signal.aborted && revision === before) {
-        if (err instanceof ApiError && err.status === 404) return stream.onClosed();
+        // A 409 on this read means that a different session now owns the ID.
+        if (err instanceof ApiError && [404, 409].includes(err.status)) return stream.onClosed();
         handlers.onError(err instanceof Error ? err.message : "加载项目详情失败");
         if (!(err instanceof ApiError) || err.status >= 500 || [408, 429].includes(err.status)) {
           failures++;
@@ -226,8 +257,9 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
       if (signal.aborted || !snapshot || message.project_id !== id) return;
       lastFrame = Date.now();
       const messages = snapshot.messages ?? [];
-      if (seq <= messages.length) return;
-      if (seq !== messages.length + 1 || messages.some(m => m.message_id === message.message_id)) {
+      const cursor = messageCursor(snapshot);
+      if (seq <= cursor) return;
+      if (seq !== cursor + 1 || messages.some(m => m.message_id === message.message_id)) {
         schedule();
         return;
       }
@@ -259,6 +291,7 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
         return schedule();
       }
       const incremental = event.event_type === "harness.activity" || event.event_type === "conversation.read" ||
+        event.event_type === "work.routed" ||
         (event.event_type === "delivery.progress" && event.payload?.status === "running" && snapshot.executing);
       schedule(!incremental);
     },
@@ -276,6 +309,35 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
 
   function catchUp() {
     if (!signal.aborted && !document.hidden) void refresh();
+  }
+
+  async function prepend(kind: HistoryKind) {
+    const current = snapshot;
+    if (signal.aborted || !current?.history) return;
+    const key = kind === "messages" ? "message_offset" : "event_offset";
+    const offset = current.history[key];
+    if (!offset) return;
+    const page = await earlierHistory(id, current, kind, offset + 1, signal);
+    if (signal.aborted || !snapshot?.history || offset !== snapshot.history[key]) return;
+    if (page.project_id !== id || page.created_at !== snapshot.created_at || page.workspace !== snapshot.workspace_path ||
+      page.kind !== kind || page.before_seq !== offset + 1 || !Number.isSafeInteger(page.offset) || page.offset < 0 ||
+      !page.rows.length || page.offset + page.rows.length !== offset || page.rows.some(row => row.project_id !== id)) {
+      throw new Error("历史记录与会话不一致，请刷新后重试");
+    }
+    const history = {...snapshot.history, [key]: page.offset};
+    if (page.kind === "messages") {
+      snapshot = {...snapshot, history, messages: page.rows.concat(snapshot.messages)};
+    } else {
+      if (page.rows.some((e, i) => e.seq !== page.offset + i + 1)) throw new Error("事件序号不连续，请刷新后重试");
+      // Do not replay queue changes, delivery events or any other historical side effects.
+      snapshot = {...snapshot, history, events: snapshot.events.filter(e => e.seq <= page.offset)
+        .concat(page.rows, snapshot.events.filter(e => e.seq > offset))};
+    }
+    handlers.onDetail(snapshot);
+  }
+
+  function loadEarlier(kind: HistoryKind) {
+    return loading[kind] ??= prepend(kind).finally(() => { delete loading[kind]; });
   }
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", catchUp);
@@ -312,5 +374,5 @@ export function projectSync(id: string, handlers: ProjectHandlers) {
     window.clearInterval(poll);
   }
 
-  return { refresh, update, close };
+  return { refresh, update, loadEarlier, close };
 }

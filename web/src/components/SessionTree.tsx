@@ -1,11 +1,12 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import {
   Archive, ChevronDown, Copy, Ellipsis, Folder, FolderOpen, Pencil,
-  Plus, RotateCcw, Trash2, X,
+  Pin, PinOff, Plus, RotateCcw, Trash2, X,
 } from "lucide-react";
 import type { ProjectSummary, SessionChange } from "../types/api";
 import { engineLabel, statusLabel } from "../utils/format";
 import { readPreference, savePreference } from "../utils/preferences";
+import { canBePrimary } from "../utils/primarySession";
 
 interface Props {
   projects: ProjectSummary[];
@@ -40,7 +41,7 @@ function More({ label, children }: { label: string; children: ReactNode }) {
         const box = event.currentTarget.getBoundingClientRect();
         const style = menu.current!.style;
         style.left = Math.max(8, box.right - 166) + "px";
-        const above = box.bottom + 160 > window.innerHeight;
+        const above = box.bottom + 180 > window.innerHeight;
         style.top = above ? "auto" : box.bottom + 3 + "px";
         style.bottom = above ? window.innerHeight - box.top + 3 + "px" : "auto";
       }}>
@@ -147,7 +148,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
     setCollapsed(value);
     savePreference("pm-orch-collapse-projects", value ? "1" : "0");
   }
-  async function move(p: ProjectSummary, action: "archive" | "restore") {
+  async function move(p: ProjectSummary, action: "archive" | "restore" | "primary" | "unprimary") {
     setBusy(true);
     setError("");
     try {
@@ -177,10 +178,14 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
         : <button type="button" className="session-select" onClick={() => onSelect(p.project_id)}
             aria-current={p.project_id === selectedId ? "true" : undefined} title={title + "\n" + subtitle}>
             <span>{title}</span>
+            {p.is_primary && <span className="session-pin" title="主会话" aria-label="主会话"><Pin size={13} aria-hidden /></span>}
             {p.pending_approval_count > 0 && <span className="unread-pill unread-pill--warn">{p.pending_approval_count}</span>}
             <time className="roster-time">{sessionTime(p.updated_at)}</time>
           </button>}
       <More label={"会话操作：" + title}>
+        {canBePrimary(p) && <button disabled={busy} onClick={() => void move(p, p.is_primary ? "unprimary" : "primary")}>
+          {p.is_primary ? <><PinOff size={15} />取消主会话</> : <><Pin size={15} />设为主会话</>}
+        </button>}
         {!trashed && <button onClick={() => setPrompt({ project: p, action: "rename" })}>
           <Pencil size={15} />重命名
         </button>}

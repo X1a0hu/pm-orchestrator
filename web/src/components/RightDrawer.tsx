@@ -15,11 +15,14 @@ import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
 import { CloseIcon } from "./Icons";
 import { ProjectMemory } from "./ProjectMemory";
+import { UsagePanel } from "./UsagePanel";
+import { EarlierHistory } from "./EarlierHistory";
 
 interface RightDrawerProps {
   workspace?: string;
   createdAt?: string;
   onMemoryChange: () => void;
+  onEarlier: () => Promise<void>;
   open: boolean;
   detail: ProjectDetailResponse | null;
   features?: FeatureSettings;
@@ -32,6 +35,7 @@ export function RightDrawer({
   workspace,
   createdAt,
   onMemoryChange,
+  onEarlier,
   open,
   detail,
   features,
@@ -87,18 +91,21 @@ export function RightDrawer({
                 aria-pressed={section === "timeline"}
                 onClick={() => setSection("timeline")}
               >
-                事件流 ({detail.events.length})
+                事件流 ({detail.events.at(-1)?.seq ?? 0})
               </button>
             </div>
 
             {detail.mode === "live" && workspace && createdAt && <ProjectMemory
               workspace={workspace} createdAt={createdAt} detail={detail} onChange={onMemoryChange} />}
 
+            {section === "overview" && detail.mode === "live" && workspace && createdAt && <UsagePanel
+              workspace={workspace} createdAt={createdAt} projectId={detail.view.project_id} running={detail.running} />}
+
             {section === "timeline" ? (
               <div className="drawer-card">
                 <span className="drawer-section-label">持久化审计事件流</span>
                 <ol className="audit-trail">
-                  {[...detail.events].reverse().map((ev) => (
+                  {detail.events.filter(ev => ev.seq > (detail.history?.event_offset ?? 0)).reverse().map((ev) => (
                     <li key={ev.seq} className="audit-item">
                       <div className="audit-head">
                         <span className="mono-xs">#{ev.seq}</span>
@@ -121,6 +128,7 @@ export function RightDrawer({
                     </li>
                   ))}
                 </ol>
+                <EarlierHistory label="加载更早的事件" remaining={detail.history?.event_offset ?? 0} onEarlier={onEarlier} />
               </div>
             ) : (
               <>

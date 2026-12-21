@@ -1,6 +1,7 @@
 import type { CommandExecutionRecord, ProjectDetailResponse } from "../types/api";
 import { formatTime, shortHash } from "../utils/format";
 import { grantLabel, modelSource } from "../utils/verification";
+import { RoutingFacts } from "./RoutingFacts";
 
 function checks(commands: CommandExecutionRecord[]) {
   return commands.map((command, i) => <details key={i} className="audit-row">
@@ -21,6 +22,8 @@ const scopes = (items: string[] | null, fallback: string) => items == null ? fal
 
 export function ExecutionLedger({detail}: {detail: ProjectDetailResponse}) {
   const retests = detail.events.filter(e => e.event_type === "work.retested");
+  const routes = new Map(detail.events.filter(e => e.event_type === "work.routed" && e.payload.attempt_id)
+    .map(e => [JSON.stringify([e.payload.order_id, e.payload.attempt_id]), e]));
   const grants = detail.grants ?? [];
   if (!grants.length && !detail.deliverables.length) return null;
   return <section className="panel-card panel-card-pad" aria-label="任务授权与检查记录">
@@ -50,6 +53,7 @@ export function ExecutionLedger({detail}: {detail: ProjectDetailResponse}) {
           {g.instance_id} · {g.phase} · {formatTime(g.issued_at)}</summary>
         <p className="mono-xs">{g.order_id} · {g.attempt_id}</p>
         <dl className="approval-detail-box">
+          <RoutingFacts event={routes.get(JSON.stringify([g.order_id, g.attempt_id]))}/>
           <div className="approval-kv"><dt>版本与快照</dt><dd>v{g.spec_version} · {shortHash(g.base_snapshot)}</dd></div>
           <div className="approval-kv"><dt>读取范围</dt><dd>{scopes(g.read_scope, "项目可见文件")}</dd></div>
           <div className="approval-kv"><dt>写入范围</dt><dd>{scopes(g.write_scope, "无")}</dd></div>

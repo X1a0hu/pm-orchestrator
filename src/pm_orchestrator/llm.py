@@ -10,18 +10,29 @@ from typing import Any
 
 import dotenv
 import openai
-
-from pm_orchestrator.cancellation import checkpoint
-from pm_orchestrator.cross_review import observe_model
 from pydantic import Field, ValidationError
 
-from pm_orchestrator.interfaces import LLMChatResponse, OrchestratorError, TModel, ToolCallRequest
+from pm_orchestrator import usage
+from pm_orchestrator.cancellation import checkpoint
+from pm_orchestrator.cross_review import observe_model
+from pm_orchestrator.interfaces import (
+    LLMChatResponse,
+    OrchestratorError,
+    TModel,
+    ToolCallRequest,
+)
 from pm_orchestrator.models import ReviewReport, StrictModel
 
 
 def output_schema(schema: type[TModel]) -> dict[str, Any]:
     """The model never supplies host attribution, completion or assurance labels."""
     result = schema.model_json_schema()
+    # Field names already carry these generated labels. Keep the schema family's
+    # title (used by local adapters), descriptions, constraints and defaults.
+    for node in (result, *result.get("$defs", {}).values()):
+        for name, prop in node.get("properties", {}).items():
+            if prop.get("title") == name.replace("_", " ").title():
+                del prop["title"]
     if issubclass(schema, ReviewReport):
         for field in ("author_models", "model_identity", "reviewed_attempts", "execution_complete"):
             result["properties"].pop(field, None)
@@ -108,6 +119,22 @@ def _message(response: Any) -> Any:
     return response.choices[0].message
 
 
+def _sdk_usage(response: Any) -> tuple[dict[str, int], dict[str, int]]:
+    """Preserve the tool client's existing counters and whitelist ledger fields separately."""
+    try:
+        raw = getattr(response, "usage", None)
+        dump = getattr(raw, "model_dump", None)
+        if callable(dump):
+            raw = dump()
+        fields = raw if isinstance(raw, dict) else getattr(raw, "__dict__", {})
+        ledger = usage.counters(raw)
+        client = {k: v for k, v in fields.items() if type(v) is int and v >= 0}
+        client.update({k: v for k, v in ledger.items() if k in {"cached_input_tokens", "reasoning_tokens"}})
+        return ledger, client
+    except Exception:  # noqa: BLE001 - optional SDK metadata must never invalidate a submitted call
+        return {}, {}
+
+
 class OpenAICompatibleClient:
     def __init__(self, config: OpenAIConfig, client: Any | None = None) -> None:
         self.config = config
@@ -125,12 +152,23 @@ class OpenAICompatibleClient:
             )
         self.client = client
 
+    def _create(self, *, messages, **options):
+        # Count actual SDK requests, including format negotiation and JSON repair,
+        # before response validation or a cancellation checkpoint can discard them.
+        model = usage.label(options.get("model"), self.config.api_key)
+        with usage.measure(messages, model, options.get("reasoning_effort")) as call:
+            call.submitted = True
+            response = self.client.chat.completions.create(messages=messages, **options)
+            call.runtime_model = usage.label(getattr(response, "model", None), self.config.api_key)
+            call.counts, counters = _sdk_usage(response)
+            return response, counters
+
     def complete_json(
         self, messages: list[dict[str, Any]], schema: type[TModel], *,
         model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
     ) -> TModel:
         instruction = "仅输出一个符合以下 JSON Schema 的 JSON 值：\n" + json.dumps(
-            output_schema(schema), ensure_ascii=False
+            output_schema(schema), ensure_ascii=False, separators=(",", ":")
         )
         history = list(messages)
         if history and history[0]["role"] == "system" and isinstance(history[0].get("content"), str):
@@ -145,12 +183,12 @@ class OpenAICompatibleClient:
         for attempt in range(2):
             checkpoint()
             try:
-                response = self.client.chat.completions.create(messages=history, **options)
+                response, _ = self._create(messages=history, **options)
             except openai.APIError as exc:
                 if "response_format" not in options or not _unsupported_response_format(exc):
                     raise
                 del options["response_format"]
-                response = self.client.chat.completions.create(messages=history, **options)
+                response, _ = self._create(messages=history, **options)
             checkpoint()
             observe_model(getattr(response, "model", None))
             content = _message(response).content or ""
@@ -169,7 +207,7 @@ class OpenAICompatibleClient:
         model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
     ) -> LLMChatResponse:
         checkpoint()
-        response = self.client.chat.completions.create(
+        response, counters = self._create(
             messages=messages, model=model or self.config.model,
             **({"reasoning_effort": reasoning_effort} if reasoning_effort else {"temperature": temperature}),
             **({"tools": tools} if tools else {}),
@@ -189,14 +227,7 @@ class OpenAICompatibleClient:
             if not isinstance(args, dict):
                 raise OrchestratorError(f"工具 {function.name} 的 arguments 必须是 JSON 对象。")
             calls.append(ToolCallRequest(id=call.id, name=function.name, arguments=args))
-        usage = getattr(response, "usage", None)
-        if usage is None:
-            counters = {}
-        elif hasattr(usage, "model_dump"):
-            counters = usage.model_dump()
-        else:
-            counters = usage if isinstance(usage, dict) else vars(usage)
         return LLMChatResponse(
             content=message.content or "", tool_calls=calls, model=getattr(response, "model", "") or "",
-            usage={key: value for key, value in counters.items() if type(value) is int},
+            usage=counters,
         )

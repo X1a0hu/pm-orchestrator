@@ -1,13 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { PathFields } from "./WorkspaceDialog";
 import type {
-  ChangeIntent, ConfigResponse, CreateProjectPayload, HarnessBackend, HarnessesResponse, ProjectHarnessConfig, RoleManifest,
+  ChangeIntent, ConfigResponse, CreateProjectPayload, HarnessBackend, HarnessesResponse, ProjectHarnessConfig,
+  RoleHarnessBinding, RoleManifest,
 } from "../types/api";
 import { CloseIcon } from "./Icons";
 import { Readiness } from "./HarnessSettingsDialog";
 import { ModelPicker } from "./ModelPicker";
-import { roleTargets, updateModel, useWorkspaceRoles } from "../utils/modelConfig";
-import { defaultHarness, modelLabel, roleLabel } from "../utils/format";
+import { roleTargets, routingTiers, updateModel, updateTier, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
+import { defaultHarness, modelLabel, roleLabel, routingTierLabels } from "../utils/format";
 import { automaticHint, creationOptions, deliveryHint, type ComposerMode } from "../utils/delivery";
 
 const backends = ["codex", "antigravity", "custom_api"] as const;
@@ -57,8 +58,9 @@ export function NewProjectDialog({
   const {default_backend: backend, role_bindings: bindings} = harness;
   const status = (key: HarnessBackend) => engines?.harnesses.find(h => h.backend === key);
   const roleCount = Object.keys(bindings).length;
+  const tiers = Object.values(harness.tier_bindings ?? {});
   const unready = backends.filter(key => key !== backend && !status(key)?.authenticated &&
-    Object.values(bindings).some(binding => binding.backend === key));
+    [...Object.values(bindings), ...tiers].some(binding => binding.backend === key));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
 
@@ -279,12 +281,13 @@ export function NewProjectDialog({
                 <span>{modelLabel(engines, harness)}</span>
                 <Readiness status={status(backend)} />
                 {roleCount > 0 && <span>{roleCount} 个角色单独配置</span>}
+                {tiers.length > 0 && <span>{tiers.length} 个任务档位</span>}
                 {intent !== "auto" && <span>{intents[intent][0]}</span>}
               </div>
               <button type="button" className="btn" onClick={onSettings}>引擎与 API</button>
             </div>
             {unready.length > 0 && <span role="status" className="field-helper field-helper--error">
-              部分角色使用的引擎尚未就绪，请检查{unready.map(key => labels[key]).join("、")}。
+              部分引擎尚未就绪，请检查{unready.map(key => labels[key]).join("、")}。
             </span>}
             <details className="new-project-advanced" open={advanced}
               onToggle={event => setAdvanced(event.currentTarget.open)}>
@@ -327,6 +330,24 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
   const {default_backend: backend, role_bindings: bindings} = harness;
   const available = useWorkspaceRoles(roles, workspace);
   const tuning = {effort: harness.default_effort, service_tier: harness.default_service_tier};
+
+  function bindingRow(id: string, title: string, binding: RoleHarnessBinding | undefined, empty: string,
+                      update: (key: HarnessBackend | "", model?: string, options?: ModelTuning) => ProjectHarnessConfig) {
+    return <div key={id} className="role-engine">
+      <label htmlFor={id} className="field-label">{title}</label>
+      <select id={id} className="select" value={binding?.backend ?? ""}
+        onChange={e => onChange(update(e.target.value as HarnessBackend | ""))}>
+        <option value="">{empty}</option>
+        {backends.map(k => <option key={k} value={k}>{labels[k]}</option>)}
+      </select>
+      <ModelPicker key={binding?.backend ?? "inherit"} label={title + "模型"} engines={engines}
+        disabled={!binding} backend={binding?.backend ?? backend}
+        placeholder={binding ? undefined : empty}
+        value={binding?.model ?? ""} tuning={binding ? {effort: binding.effort, service_tier: binding.service_tier} : tuning}
+        onChange={(v, options) => { if (binding) onChange(update(binding.backend, v, options)); }} />
+    </div>;
+  }
+
   return <div className="new-project-options">
     <div className="field">
       <span className="field-label">主执行引擎</span>
@@ -348,25 +369,17 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
         tuning={tuning} onChange={(id, options) => onChange(updateModel(harness, "", backend, id, options))} />
     </div>
     <details className="role-engines">
+      <summary className="field-label">按任务选模型（可选） · 已启用 {Object.keys(harness.tier_bindings ?? {}).length} 档</summary>
+      <p className="field-helper">让 PM 为简单、常规和复杂任务选择已配置的档位。成员和角色的指定模型优先。</p>
+      {routingTiers.map(tier => bindingRow("tier-" + tier, routingTierLabels[tier], harness.tier_bindings?.[tier], "未启用",
+        (key, model, options) => updateTier(harness, tier, key, model, options)))}
+    </details>
+    <details className="role-engines">
       <summary className="field-label">按角色混搭引擎（可选） · {Object.keys(bindings).length} 项覆盖</summary>
       {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
-      {roleTargets(available.roles, harness).map(role => {
-        const title = roleLabel(role);
-        const binding = bindings[role];
-        return <div key={role} className="role-engine">
-          <label htmlFor={`engine-${role}`} className="field-label">{title}</label>
-          <select id={`engine-${role}`} className="select" value={binding?.backend ?? ""}
-            onChange={e => onChange(updateModel(harness, role, e.target.value as HarnessBackend | ""))}>
-            <option value="">跟随项目默认</option>
-            {backends.map(k => <option key={k} value={k}>{labels[k]}</option>)}
-          </select>
-          <ModelPicker key={binding?.backend ?? "inherit"} label={title + "模型"} engines={engines}
-            disabled={!binding} backend={binding?.backend ?? backend}
-            placeholder={binding ? undefined : "跟随项目默认"}
-            value={binding?.model ?? ""} tuning={binding ? {effort: binding.effort, service_tier: binding.service_tier} : tuning}
-            onChange={(v, options) => onChange(updateModel(harness, role, binding.backend, v, options))} />
-        </div>;
-      })}
+      {roleTargets(available.roles, harness).map(role => bindingRow("engine-" + role, roleLabel(role), bindings[role],
+        harness.tier_bindings && !["pm", "review"].includes(role) ? "按档位或默认模型" : "跟随项目默认",
+        (key, model, options) => updateModel(harness, role, key, model, options)))}
     </details>
     <div className="field">
       <span className="field-label">变更意图</span>

@@ -296,6 +296,10 @@
 .folder-toggle small, .session-info small { color: var(--color-ink-tertiary); font-size: 11px; }
 .folder-toggle small { max-width: 45%; }
 .session-select .roster-time, .session-bin span { margin-left: auto; }
+.session-pin, .primary-link { color: var(--color-accent-text); }
+.session-pin { display: inline-flex; }
+.primary-link { font-size: inherit; padding-block: 4px; }
+.primary-link:hover { text-decoration: underline; }
 .session-bin { width: 100%; gap: 8px; padding-right: 10px; font-size: inherit; }
 .session-empty { display: block; padding: 6px 0 10px 32px; color: var(--color-ink-tertiary); font-size: 12px; }
 

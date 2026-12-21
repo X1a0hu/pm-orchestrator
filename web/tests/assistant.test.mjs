@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { createServer } from "vite";
+
+const vite = await createServer({
+  root: fileURLToPath(new URL("..", import.meta.url)), configFile: false,
+  server: {middlewareMode: true, hmr: false, ws: false, watch: null}, optimizeDeps: {noDiscovery: true},
+});
+const { canBePrimary, primarySession } = await vite.ssrLoadModule("/src/utils/primarySession.ts");
+const { creationOptions } = await vite.ssrLoadModule("/src/utils/delivery.ts");
+const { changeSession, createProject, sendDialog } = await vite.ssrLoadModule("/src/api/client.ts");
+const { ModelDialog } = await vite.ssrLoadModule("/src/components/ModelPicker.tsx");
+const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
+await vite.close();
+
+const project = {project_id: "main", mode: "live", workspace_path: "/repo", session_state: "active",
+  created_at: "today", user_request: "更新标题", is_primary: true};
+const config = {workspace: "/repo", llm: {configured: true}, demo_scenarios: [], primary_project_id: "main"};
+const defaults = {default_backend: "custom_api", role_bindings: {}, max_consultants: 0};
+const engines = {defaults, harnesses: []};
+const detail = {...project, harness_config: defaults, workflow: {mode: "chat", consultants: [], follow_up: ""},
+  view: {project_id: "main", status: "chat", current_snapshot: "abc", pending_approvals: [], work_orders: []},
+  messages: [], events: [], specs: [], proposals: [], spec_reviews: {}, deliverables: [], evidence: [], approval_requests: []};
+const render = (detail, primaryId) => renderToStaticMarkup(createElement(ChatStage, {
+  engines, config, detail, primaryId, activeBotId: "pm",
+}));
+const preview = {proposal: {summary: "调整标题", selected_members: [{instance_id: "writer", role_id: "implementer",
+  rationale: "调整按钮", write_scope: ["ui.ts"], read_scope: [], allowed_commands: ["npm test"],
+  allowed_tools: ["edit_file", "run_command"], deliverable_owner_for: ["c"], task_guidance: "<i>保留事件</i>",
+  routing_tier: "deep", routing_reason: "重点核对"}],
+  acceptance_criteria: [{id: "c", mandatory: true, description: "标题为保存", verifiable_by: "writer"}]},
+  routes: [{instance_id: "writer", source: "role", binding: {backend: "custom_api", model: "copy", effort: "low"}}],
+  context_key: "host", decision_refs: {}};
+const plan = {revision: 1, token: "once", snapshot: "abc", content: "修改按钮", write_scope: ["ui.ts"], dispatch_preview: preview};
+
+test("only an active live session explicitly chosen by the workspace can be opened as primary", () => {
+  for (const invalid of [{mode: "demo"}, {workspace_path: ""}, {created_at: ""}, {session_state: "archived"}, {session_state: "trashed"}]) {
+    assert.equal(canBePrimary({...project, ...invalid}), false);
+  }
+  const latest = {...project, project_id: "recent", is_primary: false};
+  assert.equal(primarySession([latest], config), undefined);
+  assert.equal(primarySession([latest, project], config), project);
+  assert.equal(primarySession([project], {...config, primary_project_id: "another"}), undefined);
+  assert.equal(primarySession([project], {...config, primary_project_id: null}), undefined);
+  assert.equal(primarySession([project], {...config, primary_created_at: "yesterday"}), undefined);
+});
+
+test("the main channel defaults to intelligent mode and suspends planning during execution", () => {
+  assert.match(render(null), /直接发消息即可建立主会话/);
+  assert.match(render(null), /aria-pressed="true"[^>]*>智能/);
+  assert.match(render(null, "main"), /继续主会话/);
+  assert.match(render(detail, "main"), /主会话 · .*aria-pressed="true"[^>]*>智能/s);
+  assert.match(render(detail, "other"), /aria-pressed="true"[^>]*>对话/);
+  for (const status of ["waiting_approval", "reconciling_operation", "execution", "blocked"]) {
+    const chat = render({...detail, executing: status === "execution", view: {...detail.view, status},
+      workflow: {...detail.workflow, mode: "execute", plan}}, "main");
+    assert.doesNotMatch(chat, />智能<|确认并开工/);
+  }
+});
+
+test("a checked dispatch displays the actual binding and limits, and keeps confirmation explicit", () => {
+  const html = render({...detail, view: {...detail.view, status: "plan"}, workflow: {...detail.workflow, mode: "plan", plan}}, "main");
+  assert.match(html, /派工预览.*Custom API · copy · low.*建议深入档，采用角色指定.*重点核对/s);
+  assert.match(html, /读取　无.*写入　ui.ts.*仅限隔离环境.*npm test/s);
+  assert.match(html, /标题为保存.*交付 writer.*核验 writer.*确认并开工/s);
+  assert.match(html, /&lt;i&gt;保留事件&lt;\/i&gt;/);
+  assert.doesNotMatch(html, /<i>保留事件/);
+});
+
+test("consultation can be disabled independently of the configured models", () => {
+  const html = renderToStaticMarkup(createElement(ModelDialog, {config: defaults, engines, roles: [], initialRole: "", session: true}));
+  assert.match(html, /每轮最多咨询.*value="0" selected="">仅 PM 回答.*3 位成员.*独立复核照常进行/s);
+});
+
+test("a stale preview leaves edit available but cannot be confirmed", () => {
+  const html = render({...detail, view: {...detail.view, status: "plan"}, workflow: {...detail.workflow, mode: "plan", plan},
+    dispatch_issue: "团队决策已变化，请更新计划"}, "main");
+  assert.match(html, /团队决策已变化，请更新计划/);
+  assert.doesNotMatch(html, /<details[^>]*>.*npm test|disabled="">编辑计划/s);
+  assert.match(html, /编辑计划.*disabled="">确认并开工/s);
+});
+
+test("pin, unpin, assistant messages and explicit confirmation use distinct request bodies", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.startsWith("/api/projects/")) assert.equal(init.headers["X-PM-Session-Created-At"], "today");
+    calls.push([url, init.method, JSON.parse(init.body), init.headers["X-PM-History-Limit"]]);
+    return Response.json({});
+  });
+  for (const action of ["primary", "unprimary"]) await changeSession("/repo", project, action);
+  const first = {mode: "live", primary_workspace: "/repo", user_request: "解释一下", ...creationOptions("assistant")};
+  await createProject(first);
+  const turn = {mode: "assistant", text: "修改标题", attachments: []};
+  await sendDialog("main", turn, project.created_at);
+  await sendDialog("main", {plan}, project.created_at);
+  assert.deepEqual(calls, [
+    ...[true, false].map(primary => ["/api/workspace/primary-session", "PUT",
+      {workspace: "/repo", project_id: "main", created_at: "today", primary}, undefined]),
+    ["/api/projects", "POST", {...first, workflow: "assistant"}, "80"],
+    ["/api/projects/main/turn", "POST", turn, "80"],
+    ["/api/projects/main/execute", "POST", {plan}, "80"],
+  ]);
+  assert.equal("auto_execute" in first, false);
+});

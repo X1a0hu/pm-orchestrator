@@ -4,7 +4,7 @@
 
 ## 引擎与凭据
 
-在 **引擎与 API** 检查本机引擎，在 **模型选择** 里设置默认模型或单独绑定角色。点击实测会调用模型。离线演练使用内置脚本，可以直接跳过引擎配置。
+在 **引擎与 API** 检查本机引擎，在 **模型选择** 里设置默认模型、[任务档位](routing.md)或单独绑定成员。点击实测会调用模型。离线演练使用内置脚本，可以直接跳过引擎配置。
 
 | 引擎 | 启动和回退方式 |
 | --- | --- |
@@ -41,6 +41,8 @@ pm-orchestrator serve --workspace ../pm-demo --env-file .env
 
 ## 执行模式
 
+工作台打开工作区时优先进入[主会话](assistant.md)。在「智能」模式提问，PM 可以直接回答。明确要求改动时，PM 可以起草计划，等你确认。选「对话」只讨论，选「规划」明确请求草稿。执行中可以继续讨论后续需求。自动交付需要单独配置和授权，详见 [Trip 自动交付](trip-delivery.md)。
+
 新建会话时可以选择 `auto`、`greenfield`、`modify` 或 `refactor`，分别用于自动判断、新建项目、修改代码和重构。重构任务可查看行为保留约定（`PreservationContract`）、基线测试（`BaselineRun`）和实际文件差异。
 
 默认启用 PM、开发、UI 和架构四个角色。轻量模式不进行独立 QA 签核或多轮返工，高危操作仍需人工审批。只有一个实现负责人时，测试文件随业务代码一起修改。多个独立模块并行时，单独负责测试文件的成员会等相关实现全部交付后再启动。隔离副本中的 Python 测试缓存不会写回工作区。
@@ -59,9 +61,11 @@ pm-orchestrator serve --workspace ../pm-demo --env-file .env
 | 多项独立变更 | 每个验收项有唯一负责人、各自写入范围明确且互不冲突时，可直接分派，支持隔离的引擎可并行执行 |
 | 涉及共享接口、权限、迁移、核心流程、发布、重构或有未决问题 | PM 整理规格，按需要安排定向签核、契约检查和重构基线。无法确认分工时也走此流程 |
 
-直接派工仍保存版本化规格和审计事件。实际文件变更会再次检查范围和风险，必要时补充专业复核。CLI 和离线演练保留原有立项流程。
+直接派工仍保存版本化规格和审计事件。计划卡显示[派工预览](assistant.md#确认前看什么)时，确认的成员、任务范围和模型配置会随计划一起校验。实际文件变更会再次检查范围和风险，必要时补充专业复核。CLI 和离线演练保留原有立项流程。
 
 ## 进度和智能看板
+
+工作台先显示最近 80 条消息。向上翻到顶部可[加载更早的消息](history.md)。项目检查器中的[模型用量](usage.md)按需查询调用次数、已上报的 Token 和缓存数据。在模型选择的「应用范围」切到「默认模型」，可将每轮咨询人数设为 0 到 3。
 
 PM 对话和成员记录在工作时显示最近三项进度和已用时间，点「查看全部」可回看本轮记录。工具活动只显示动作类别，测试结束不代表测试已通过。向上翻阅历史时，新进展会显示在输入区上方，点提示可回到最新位置。
 
@@ -121,6 +125,7 @@ pm-orchestrator demo --scenario full_team
 | 重构 | `pm-orchestrator start "拆分鉴权模块并保持接口兼容" --intent refactor --workspace ./my-app` |
 | 查看状态 | `pm-orchestrator status PROJECT_ID --workspace ./my-app` |
 | 查看方案 | `pm-orchestrator spec PROJECT_ID --workspace ./my-app` |
+| 查看工作区主会话 | `pm-orchestrator status --primary --workspace ./my-app` 或 `pm-orchestrator spec --primary --workspace ./my-app` |
 | 批准操作 | `pm-orchestrator approve PROJECT_ID APPROVAL_ID --workspace ./my-app` |
 | 仅重试独立复核 | `pm-orchestrator review PROJECT_ID --review-model reviewer-model --workspace ./my-app` |
 | 增量迭代 | `pm-orchestrator iterate PROJECT_ID "将筛选栏移到顶部并补回归测试" --workspace ./my-app` |
@@ -129,7 +134,7 @@ pm-orchestrator demo --scenario full_team
 
 ## Web API
 
-使用 `POST /api/projects` 创建会话。真实任务需要 `"mode": "live"` 和非空的 `user_request`。`workflow` 默认为 `plan`，仅讨论时使用 `chat`。下面的请求会创建一个离线演示。
+使用 `POST /api/projects` 创建会话。真实任务需要 `"mode": "live"` 和非空的 `user_request`。`workflow` 默认为 `plan`，仅讨论时使用 `chat`，智能判断使用 `assistant`。首次建立或切换主会话见[主助手接口](assistant.md#接口)。下面的请求会创建一个离线演示。
 
 ```bash
 curl -sS http://127.0.0.1:8765/api/projects \
@@ -142,7 +147,9 @@ curl -sS http://127.0.0.1:8765/api/projects \
 | 方法和路径 | 用途 |
 | --- | --- |
 | `GET /api/projects/{id}` | 查看 `executing` 和 `discussing`。`current_order_ids` 只含当前批次，`view.work_orders` 保留历史。 |
-| `POST /turn` | 提交 `text` 和 `mode`（`chat` 或 `plan`），继续讨论或制定计划。 |
+| `POST /turn` | 提交 `text` 和 `mode`（`assistant`、`chat` 或 `plan`），继续讨论或制定计划。 |
+| `POST /history` | 按序号读取[早期消息或事件](history.md)，可与 `X-PM-History-Limit` 配合使用。 |
+| `POST /usage` | 按成员、模型、阶段或执行轮次查询[用量](usage.md)。 |
 | `POST /queue` | 排队、暂停、取消或发送普通文字。传 `queue_action`（`add`、`pause`、`cancel`、`send`）、`workspace`、`created_at` 和 `queued_id`。新增时带 `text` 和 `mode`。 |
 | `POST /memory/search`、`POST /memory`、`POST /memory/forget` | [检索和管理项目记忆](memory.md#存储与接口)。 |
 | `POST /execute` | 提交 `plan` 字段，值为详情中完整的 `workflow.plan` 对象。 |

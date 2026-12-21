@@ -346,7 +346,7 @@ def _unstarted_repairs(detail, snapshot, active, batch):
             continue
         if order.status != m.WorkOrderStatus.BLOCKED or oid not in repairs:
             return []
-        if detail.harness_config.resolve(order.role_id, order.instance_id).backend not in {
+        if detail.harness_config.resolve(order.role_id, order.instance_id, order.routing_tier).backend not in {
                 m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
             return []
         attempt = [e for e in events if e.actor == order.instance_id]
@@ -424,7 +424,7 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
         if (not start or start.project_id != view.project_id or start.actor != order.instance_id
                 or start.payload.get("version") != spec.version):
             return []
-        backend = detail.harness_config.resolve(order.role_id, order.instance_id).backend
+        backend = detail.harness_config.resolve(order.role_id, order.instance_id, order.routing_tier).backend
         if backend not in {m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
             return []
         if order.status == m.WorkOrderStatus.PENDING:
@@ -606,7 +606,7 @@ def resume_backends(store, runner, detail, plan: ResumePlan) -> set[m.HarnessBac
         targets = repair.repairs.keys() | repair.rechecks | repair.reverify
         scheduled = [o for o in scheduled if o.order_id in targets]
     workers = [o for o in scheduled if o.phase != m.Phase.VERIFICATION or o.answer_for]
-    backends = {selected_backend(detail.harness_config.resolve(o.role_id, o.instance_id)) for o in workers}
+    backends = {selected_backend(detail.harness_config.resolve(o.role_id, o.instance_id, o.routing_tier)) for o in workers}
     if any(o.write_scope for o in workers):
         # A new delivery can change every eligible reviewer. The pinned route
         # is checked by the runner when the candidate actually exists.

@@ -655,7 +655,8 @@ def _matches_answer(answer, target, item, source):
             and answer.project_id == target.project_id == source.project_id == item.project_id
             and answer.spec_version == target.spec_version == source.spec_version == item.spec_version
             and answer.instance_id == target.instance_id == item.target_instance_id
-            and answer.role_id == target.role_id
+            and answer.role_id == target.role_id and answer.routing_tier == target.routing_tier
+            and not answer.task_guidance and not answer.routing_reason
             and answer.read_scope == _shared_read_scope(source.read_scope, target.read_scope)
             and answer.phase == target.phase and target.phase != m.Phase.RELEASE and not answer.write_scope
             and answer.goal == _answer_goal(item) and answer.criteria_ids == item.criteria_ids
@@ -691,6 +692,7 @@ def _answer_order(pm, spec, item, target):
         return None
     tools = [t for t in target.allowed_tools if t in READ_ONLY_TOOLS and t in source.allowed_tools]
     member = m.RoleAssignment(instance_id=target.instance_id, role_id=target.role_id, rationale=goal,
+                              routing_tier=target.routing_tier,
                               read_only=True, read_scope=_shared_read_scope(source.read_scope, target.read_scope),
                               allowed_tools=tools, allowed_commands=[], allowed_environments=[])
     answer = pm._order(spec, member, goal, item.criteria_ids, target.phase, [],

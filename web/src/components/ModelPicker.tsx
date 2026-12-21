@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RefreshCw, RotateCcw, X, Zap } from "lucide-react";
 import { getModels, type ModelCatalog } from "../api/client";
-import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ReasoningEffort, RoleManifest } from "../types/api";
-import { roleTargets, updateModel, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
-import { modelLabel, roleLabel } from "../utils/format";
+import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ReasoningEffort, RoleAssignment, RoleManifest, RoutingTier } from "../types/api";
+import { roleTargets, routingTiers, updateModel, updateTier, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
+import { modelLabel, roleLabel, routingTierLabels } from "../utils/format";
 
 // Pickers for the same engine share a pending request and update together.
 function createCatalog(backend: HarnessBackend) {
@@ -68,7 +68,7 @@ export function ModelPicker({ engines, backend, label, value, onChange, tuning, 
   const [manual, setManual] = useState(false);
   const status = engines?.harnesses.find(h => h.backend === backend);
   const store = engines && !disabled && status?.authenticated ? catalog(engines, backend) : idle;
-  const state = useSyncExternalStore(store.subscribe, store.read);
+  const state = useSyncExternalStore(store.subscribe, store.read, idle.read);
   useEffect(() => { store.refresh(); }, [store]);
   const data = state?.data;
   const stale = state?.failed || data?.stale;
@@ -152,6 +152,7 @@ interface DialogProps {
   engines: HarnessesResponse | null;
   config: ProjectHarnessConfig;
   roles: RoleManifest[];
+  members?: Pick<RoleAssignment, "role_id" | "instance_id" | "routing_tier">[];
   workspace?: string;
   initialRole: string;
   session: boolean;
@@ -160,29 +161,44 @@ interface DialogProps {
   onSave: (config: ProjectHarnessConfig | null) => Promise<void>;
 }
 
-export function ModelDialog({ engines, config, roles, workspace, initialRole, session, running, onSave, onClose }: DialogProps) {
+export function ModelDialog({ engines, config, roles, members = [], workspace, initialRole, session, running, onSave, onClose }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
-  const [target, setTarget] = useState(initialRole);
+  const [target, setTarget] = useState(initialRole ? "role:" + initialRole : "");
+  // Keep the two namespaces separate even for a custom role named “fast”.
+  const role = target.startsWith("role:") ? target.slice(5) : "";
+  const tier = target.startsWith("tier:") ? target.slice(5) as RoutingTier : null;
   const [edited, setDraft] = useState<ProjectHarnessConfig | null>(null);
   const draft = edited ?? config;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const binding = draft.role_bindings[target];
-  const backend = binding?.backend ?? draft.default_backend;
-  const model = (target ? binding?.model : draft.default_model) ?? "";
   const available = useWorkspaceRoles(roles, workspace);
-  const targets = roleTargets(available.roles, draft, initialRole);
+  const reserved = new Set(["pm", "review", ...available.roles.map(item => item.id)]);
+  const instances = new Map(members.filter(m => m.instance_id !== m.role_id && !reserved.has(m.instance_id))
+    .map(m => [m.instance_id, m]));
+  const targets = roleTargets(available.roles, draft, initialRole).filter(id => !instances.has(id));
+  const member = instances.get(role);
+  const binding = tier ? draft.tier_bindings?.[tier] : draft.role_bindings[role];
+  const fallback = member && (draft.role_bindings[member.role_id] ??
+    (member.routing_tier ? draft.tier_bindings?.[member.routing_tier] : undefined));
+  const inherited = tier ? "未启用此档位" : member
+    ? "沿用角色或任务配置 · " + modelLabel(engines, draft, member.role_id, "", member.routing_tier)
+    : role && !["pm", "review"].includes(role) && draft.tier_bindings
+      ? "按任务档位或默认模型" : "跟随默认 · " + modelLabel(engines, draft);
+  const backend = binding?.backend ?? fallback?.backend ?? draft.default_backend;
+  const inheritedModel = fallback ? fallback.model : draft.default_model;
+  const model = (target ? binding?.model : draft.default_model) ?? "";
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     return () => dialog.close();
   }, []);
 
-  const tuning = binding ? {effort: binding.effort, service_tier: binding.service_tier}
+  const selected = binding ?? fallback;
+  const tuning = selected ? {effort: selected.effort, service_tier: selected.service_tier}
     : {effort: draft.default_effort, service_tier: draft.default_service_tier};
 
   function update(engine: HarnessBackend | "", value = "", options: ModelTuning = {}) {
-    setDraft(updateModel(draft, target, engine, value, options));
+    setDraft(tier ? updateTier(draft, tier, engine, value, options) : updateModel(draft, role, engine, value, options));
   }
   async function save(next: ProjectHarnessConfig | null) {
     setBusy(true);
@@ -205,16 +221,38 @@ export function ModelDialog({ engines, config, roles, workspace, initialRole, se
         <label className="field field-label">应用范围
           <select className="select" value={target} disabled={!engines} onChange={e => setTarget(e.target.value)}>
             <option value="">默认模型</option>
-            {targets.map(id => <option key={id} value={id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
+            <optgroup label="按任务档位">
+              {routingTiers.map(id => <option key={id} value={"tier:" + id}>
+                {routingTierLabels[id]} · {id}{draft.tier_bindings?.[id] ? " · 已指定" : ""}
+              </option>)}
+            </optgroup>
+            {!!instances.size && <optgroup label="按会话成员">
+              {Array.from(instances, ([id, m]) => <option key={id} value={"role:" + id}>
+                {id} · {roleLabel(m.role_id)}{draft.role_bindings[id] ? " · 已指定" : ""}
+              </option>)}
+            </optgroup>}
+            <optgroup label="按角色或成员">
+              {targets.map(id => <option key={id} value={"role:" + id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
+            </optgroup>
           </select>
         </label>
-        <span className="field-helper">完整流程中，QA 和 PM 终审须独立于被审代码的作者。请为开发与审查分别指定模型，使用同一模型的其他引擎仍视为同一作者。</span>
-        {target === "review" && <span className="field-helper">代码终审可单独指定模型，项目经理仍可使用原模型讨论和规划。QA 与作者模型冲突时也可选用此模型。</span>}
+        {tier ? <span className="field-helper">选择引擎即可启用此档位。PM 可按任务选用已启用的档位，指定成员和角色的设置优先。档位不改变权限或验收要求。</span>
+          : <span className="field-helper">完整流程中，QA 和 PM 终审须独立于被审代码的作者。请为开发与审查分别指定模型，使用同一模型的其他引擎仍视为同一作者。</span>}
+        {role === "review" && <span className="field-helper">代码终审可单独指定模型，项目经理仍可使用原模型讨论和规划。QA 与作者模型冲突时也可选用此模型。</span>}
+        {member && <span className="field-helper">此设置仅用于当前会话中编号为 {role} 的成员，优先于角色和任务档位。更改后请更新待确认的派工预览。</span>}
+        {!target && <label className="field field-label">每轮最多咨询
+          <select className="select" value={draft.max_consultants ?? 3} disabled={busy || running}
+            onChange={e => setDraft({...draft, max_consultants: Number(e.target.value)})}>
+            <option value={0}>仅 PM 回答</option>
+            {[1, 2, 3].map(n => <option key={n} value={n}>{n} 位成员</option>)}
+          </select>
+          <span className="field-helper">仅限制讨论和规划时的咨询人数，施工与独立复核照常进行。</span>
+        </label>}
         {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
         <label className="field field-label">执行引擎
           <select className="select" disabled={running || !engines} value={target && !binding ? "" : backend}
             onChange={e => update(e.target.value as HarnessBackend | "")}>
-            {target && <option value="">跟随默认 · {modelLabel(engines, draft)}</option>}
+            {target && <option value="">{inherited}</option>}
             {engines?.harnesses.map(h => <option key={h.backend} value={h.backend}>
               {h.display_name}{h.authenticated ? "" : h.available ? " · 未就绪" : " · 未安装"}
             </option>)}
@@ -223,11 +261,11 @@ export function ModelDialog({ engines, config, roles, workspace, initialRole, se
         <div className="field">
           <span className="field-label">模型</span>
           <ModelPicker key={target + ":" + backend} engines={engines}
-            backend={backend} label="模型" value={model} disabled={running || !engines}
-            inheritedModel={target && !binding ? draft.default_model : undefined}
-            placeholder={target && !binding ? "跟随默认 · " + modelLabel(engines, draft) : undefined}
+            backend={backend} label="模型" value={model} disabled={running || !engines || (!!tier && !binding)}
+            inheritedModel={target && !binding ? inheritedModel : undefined}
+            placeholder={target && !binding ? inherited : undefined}
             tuning={tuning} onChange={(v, options) =>
-              update(backend, v || (target && !binding ? draft.default_model || "" : ""), options)} />
+              update(backend, v || (target && !binding ? inheritedModel || "" : ""), options)} />
         </div>
         {!engines && <span className="field-helper" role="status">正在检测引擎…</span>}
         {running && <span className="field-helper">会话执行中，结束后可更改模型。</span>}
@@ -235,7 +273,7 @@ export function ModelDialog({ engines, config, roles, workspace, initialRole, se
       </div>
       <div className="dialog-foot">
         {target ? <button type="button" className="btn" disabled={!binding || busy || running} onClick={() => update("")}>
-          <RotateCcw size={14}/>跟随默认
+          <RotateCcw size={14}/>{tier ? "停用档位" : "取消指定"}
         </button> : !session && engines?.defaults ? <button type="button" className="btn" disabled={busy}
           onClick={() => update(draft.default_backend)}>引擎默认</button> : null}
         <button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>

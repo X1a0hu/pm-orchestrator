@@ -11,6 +11,7 @@ import type {
 import { defaultHarness, engineLabel, formatTime, memberLabel, modelLabel, roleLabel } from "../utils/format";
 import { currentOrders } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
+import { primarySession } from "../utils/primarySession";
 import { SessionTree } from "./SessionTree";
 import { BotAvatar, type BotMood } from "./BotAvatar";
 import {
@@ -40,7 +41,7 @@ interface SidebarProps {
   detail: ProjectDetailResponse | null;
   activeView: ActiveView;
   activeBotId: string;
-  onSelectProject: (projectId: string) => void;
+  onSelectProject: (projectId: string, view?: "chat" | "board") => void;
   onGoHome: () => void;
   onSelectBot: (instanceId: string) => void;
   onSelectView: (view: ActiveView) => void;
@@ -109,6 +110,7 @@ export function Sidebar({
   }
 
   const needle = query.trim().toLowerCase();
+  const primary = primarySession(projects);
 
   const teamRoster = useMemo(() => {
     const orderStatusByInstance = new Map<string, string>();
@@ -259,7 +261,12 @@ export function Sidebar({
         {/* Pinned PM Channel */}
         <div className="roster-group">
           <div className="roster-group-head">
-            <span>主协调频道</span>
+            {primary && primary.project_id !== selectedProjectId ? (
+              <button type="button" className="primary-link" onClick={() => {
+                onSelectProject(primary.project_id, "chat");
+                onCloseMobile();
+              }}>回到主会话</button>
+            ) : <span>{primary ? "工作区主会话" : "主协调频道"}</span>}
             {detail?.workflow.mode === "execute" && (
               <span className="mono-xs">
                 {workOrdersEnabled || detail.mode === "demo" ? `步骤 ${detail.current_step}/5` : "轻量执行"}
@@ -274,6 +281,11 @@ export function Sidebar({
                 : "roster-item"
             }
             onClick={() => {
+              if (primary && !selectedProjectId) {
+                onSelectProject(primary.project_id, "chat");
+                onCloseMobile();
+                return;
+              }
               onSelectBot("pm");
               onSelectView("chat");
               onCloseMobile();
@@ -303,7 +315,7 @@ export function Sidebar({
                 <span className="roster-preview">
                   {detail
                     ? detail.title || detail.view.user_request
-                    : "直接发需求，唤醒多角色研发团队"}
+                    : primary?.title || primary?.user_request || "直接发需求，按需安排成员"}
                 </span>
                 {pmNeedsAttention ? (
                   <span className="unread-pill unread-pill--warn">待办</span>

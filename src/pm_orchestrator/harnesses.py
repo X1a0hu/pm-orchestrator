@@ -26,13 +26,16 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from pydantic import Field, ValidationError
 
-from pm_orchestrator import models as m
+from pm_orchestrator import models as m, usage
 from pm_orchestrator.cancellation import StagedExecutionStopped, Stopped, checkpoint
 from pm_orchestrator.agent_runner import (
     AgentRunner, _ExecutionReport, _REPORT_GUIDANCE, _json, _messages, _phase_for,
 )
 from pm_orchestrator.concurrency import ConcurrencyController
-from pm_orchestrator.cross_review import ReviewBlocked, ReviewSession, adopt_stage, current_binding, observe_model
+from pm_orchestrator.cross_review import (
+    ReviewBlocked, ReviewSession, adopt_stage, current_binding, observe_model, review_candidates,
+    using_alternate_reviewer,
+)
 from pm_orchestrator.harness_rpc import (
     HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, command_activity,
     is_rate_limit, run_primary,
@@ -722,6 +725,7 @@ def _stream(args, root, backend, prompt, timeout_seconds, on_line, *, deadline=N
 
 class _ExternalRunner(AgentRunner):
     concurrency: ConcurrencyController | None = None
+    usage_scope: usage.Scope | None = None
     pm_backend: str | None = None
     chat = False
     backend: HarnessBackend
@@ -807,7 +811,11 @@ class _ExternalRunner(AgentRunner):
                             total_timeout_seconds=self.total_timeout_seconds, **extra))
 
         try:
-            return self._run_turn(root, messages, schema, writable, deadline, activity, lease, images)
+            with usage.measure(messages, self.model, self.effort, scope=self.usage_scope) as call:
+                try:
+                    return self._run_turn(root, messages, schema, writable, deadline, activity, lease, images, call)
+                finally:
+                    call.submitted = deadline.submitted
         except HarnessTimeout as exc:
             activity("turn.timeout", timeout_kind=exc.kind, submitted=exc.submitted)
             raise
@@ -815,7 +823,7 @@ class _ExternalRunner(AgentRunner):
             activity("turn.rate_limited")
             raise
 
-    def _run_turn(self, root, messages, schema, writable, deadline, activity, lease, images):
+    def _run_turn(self, root, messages, schema, writable, deadline, activity, lease, images, call):
         result = None
 
         def receive(line):
@@ -831,7 +839,13 @@ class _ExternalRunner(AgentRunner):
                 # Only inspect the transport envelope, never structured model output.
                 meta = event.get(kind)
                 meta = meta if isinstance(meta, dict) else event
-                observe_model(meta.get("model") or meta.get("modelId") or event.get("model"))
+                observed = meta.get("model") or meta.get("modelId") or event.get("model")
+                call.runtime_model = usage.label(observed) or call.runtime_model
+                observe_model(observed)
+                if kind in {"turn.completed", "result"}:
+                    data = (meta.get("usage") or meta.get("usageMetadata") or meta.get("usage_metadata")
+                            or event.get("usage") or event.get("usageMetadata") or event.get("usage_metadata"))
+                    call.counts = usage.counters(data) or call.counts
             if kind in ("error", "turn.failed") and is_rate_limit(event):
                 raise HarnessRateLimit()
             if kind == "result":
@@ -869,7 +883,7 @@ class _ExternalRunner(AgentRunner):
             try:
                 raw = run_primary(self.backend, binary, _env(self.backend), root, writable, self.model,
                                   prompt, strict, deadline, _OUTPUT_LIMIT, activity, lease=lease, images=images,
-                                  effort=self.effort, service_tier=self.service_tier)
+                                  effort=self.effort, service_tier=self.service_tier, usage_call=call)
             except TransportUnavailable:
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
@@ -1089,10 +1103,11 @@ class AntigravityHarnessRunner(_ExternalRunner):
 
 
 class _ModelOverride:
-    def __init__(self, client, binding, concurrency, pm_backend, chat, activity):
+    def __init__(self, client, binding, concurrency, pm_backend, chat, activity, usage_scope):
         self.client = client
         self.concurrency, self.pm_backend, self.chat = concurrency, pm_backend, chat
         self.activity = activity
+        self.usage_scope = usage_scope
         self.options = {}
         if binding.model:
             self.options["model"] = binding.model
@@ -1103,7 +1118,8 @@ class _ModelOverride:
         with self.concurrency.slot("custom_api", chat=self.chat, pm_backend=self.pm_backend):
             self.activity("turn.started")
             try:
-                result = fn(*args, **(kwargs | self.options))
+                with usage.api_scope(self.usage_scope):
+                    result = fn(*args, **(kwargs | self.options))
             except Exception as exc:
                 if getattr(exc, "status_code", None) == 429:
                     self.concurrency.rate_limited("custom_api")
@@ -1120,6 +1136,9 @@ class _ModelOverride:
         return self._call(self.client.chat_with_tools, *args, **kwargs)
 
 
+CODEX_EFFORT_CAPS = {"implementer": "high", "qa": "high", "ui": "high", "devops": "high", "docs": "medium"}
+
+
 class RoutingAgentRunner:
     sessions = None
     _review_attachment: tuple[m.WorkOrder, str, ReviewEvidence] | None = None
@@ -1127,8 +1146,9 @@ class RoutingAgentRunner:
 
     def __init__(self, policy, workspace, harness_config: m.ProjectHarnessConfig, *, llm=None, config_root=None,
                  settings_file=None, pm_role=None, release_executor=None, event_sink=None, timeout_seconds=300,
-                 total_timeout_seconds=1800, concurrency=None):
+                 total_timeout_seconds=1800, concurrency=None, usage_sink=None):
         self.policy, self.workspace, self.harness_config = policy, workspace, harness_config
+        self.usage_sink = usage_sink
         self.concurrency = concurrency or ConcurrencyController()
         self.pm_backend = harness_config.resolve("pm").backend
         self.llm = llm
@@ -1174,13 +1194,21 @@ class RoutingAgentRunner:
         runner.handoff = self._handoff
         return runner
 
-    def _role_effort(self, binding, role_id, actor):
-        # Only cap inherited Codex settings. A role/instance binding is an explicit override.
-        bindings = self.harness_config.role_bindings
+    def effective_binding(
+        self, role_id: str, instance_id: str, routing_tier: m.RoutingTier | None = None,
+    ) -> m.RoleHarnessBinding:
+        """Use the same preset and inherited Codex limits in planning and execution."""
+        config = self.harness_config
+        binding = config.resolve(role_id, instance_id, routing_tier)
+        if config.route_source(role_id, instance_id, routing_tier) != "default":
+            return binding
+        return binding.model_copy(update={"effort": self._role_effort(binding, role_id)})
+
+    def _role_effort(self, binding, role_id):
         effort = binding.effort
-        if binding.backend != HarnessBackend.CODEX or not effort or role_id in bindings or actor in bindings:
+        if binding.backend != HarnessBackend.CODEX or not effort:
             return effort
-        cap = {"implementer": "high", "qa": "high", "ui": "high", "devops": "high", "docs": "medium"}.get(role_id)
+        cap = CODEX_EFFORT_CAPS.get(role_id)
         levels = get_args(m.ReasoningEffort)
         if not cap or levels.index(effort) <= levels.index(cap):
             return effort
@@ -1197,12 +1225,9 @@ class RoutingAgentRunner:
     def model_bindings(self, member=None, orders=(), *, attachment=False):
         """Yield pinned routes in order. Only configured reviewers may receive the diff."""
         config = self.harness_config
-        primary = (config.resolve(member.role_id, member.instance_id) if member else
-                   config.role_bindings.get("review") or config.resolve("pm"))
+        primary = self.effective_binding(member.role_id, member.instance_id, member.routing_tier) if member else None
         reviewers = [o for o in orders if o.phase == Phase.VERIFICATION and not o.answer_for]
-        alternates = ["review", *(o.role_id for o in reviewers), "pm", *(o.instance_id for o in reviewers)]
-        candidates = [primary, *(config.role_bindings[key] for key in alternates if key in config.role_bindings),
-                      config.default_binding()]
+        candidates = review_candidates(config, reviewers, primary)
         seen = set()
         for binding in candidates:
             if (attachment or self._review_attachment) and binding.backend != HarnessBackend.CODEX:
@@ -1218,7 +1243,11 @@ class RoutingAgentRunner:
                 model = _codex_settings(_codex_home())[0]
             if (binding.backend, model) not in seen:
                 seen.add((binding.backend, model))
-                yield binding.model_copy(update={"model": model or None})
+                # Only the last fallback inherits the project default. Keep explicit
+                # reviewer settings intact even when they happen to match it.
+                effort = (self._role_effort(binding, member.role_id)
+                          if member and binding is candidates[-1] else binding.effort)
+                yield binding.model_copy(update={"model": model or None, "effort": effort})
 
     def _api_client(self):
         with self._settings_lock:
@@ -1227,40 +1256,57 @@ class RoutingAgentRunner:
                 self._owns_llm = True
             return self.llm
 
-    def _runner(self, project_id, member=None, *, chat=False, review=False):
+    def _runner(self, project_id, member=None, *, chat=False, review=False, usage_phase=None):
         checkpoint()
         actor = member.instance_id if member else "pm"
         role_id = member.role_id if member else "pm"
         dedicated = self.harness_config.role_bindings.get("review") if review and member is None else None
-        binding = current_binding() or dedicated or self.harness_config.resolve(role_id, actor)
+        tier = getattr(member, "routing_tier", None)
+        binding = current_binding() or dedicated or self.effective_binding(role_id, actor, tier)
         if review:
             # A new delivery can change reviewer eligibility. Check the exact
             # route before staging files or handing the engine a prompt.
             check_review_sandbox({binding.backend})
 
+        phase = usage_phase or getattr(member, "phase", None)
+        if not phase:
+            phase = "review" if review else "execution" if isinstance(member, m.WorkOrder) else "planning"
+        scope = usage.Scope(self.usage_sink, project_id, actor, phase, binding.backend,
+                            getattr(member, "spec_version", None), getattr(member, "order_id", ""),
+                            getattr(member, "attempt_id", ""))
+
         def emit(kind, actor, payload):
             if self.event_sink:
                 self.event_sink(m.ProjectEvent(project_id=project_id, event_type=kind, actor=actor, payload=payload))
+
+        if isinstance(member, m.WorkOrder) and member.attempt_id and current_binding() is not None:
+            # Only a coordinator-pinned dispatch has an auditable project and attempt.
+            # A standalone host operation can use the runner without invoking a model.
+            source = "independent" if using_alternate_reviewer() else self.harness_config.route_source(role_id, actor, tier)
+            emit("work.routed", actor, dict(order_id=member.order_id, attempt_id=member.attempt_id,
+                requested_tier=tier, source=source, backend=binding.backend, model=usage.label(binding.model),
+                effort=binding.effort, service_tier=binding.service_tier, routing_reason=member.routing_reason))
 
         if binding.backend == HarnessBackend.CUSTOM_API:
             def activity(summary):
                 emit("harness.activity", actor, dict(backend="custom_api", summary=summary))
 
-            client = _ModelOverride(self._api_client(), binding, self.concurrency, self.pm_backend, chat, activity)
+            client = _ModelOverride(self._api_client(), binding, self.concurrency, self.pm_backend, chat, activity, scope)
             return AgentRunner(client, self.policy, self.workspace, **self.options)
         cls = CodexHarnessRunner if binding.backend == HarnessBackend.CODEX else AntigravityHarnessRunner
 
         runner = cls(self.policy, self.workspace, actor_name=actor, model=binding.model, event_sink=emit,
-                   effort=self._role_effort(binding, role_id, actor), service_tier=binding.service_tier,
+                   effort=binding.effort, service_tier=binding.service_tier,
                    timeout_seconds=self.timeout_seconds, total_timeout_seconds=self.total_timeout_seconds, **self.options)
         runner.concurrency, runner.pm_backend, runner.chat = self.concurrency, self.pm_backend, chat
+        runner.usage_scope = scope
         if member:
             runner.read_scope = _stage_scope(member)
         return runner
 
     def discussion(self, pid, role_id, actor, messages, schema, images, session_id):
         member = None if actor == "pm" else m.RoleAssignment(instance_id=actor, role_id=role_id, rationale="只读咨询")
-        runner = self._runner(pid, member, chat=actor == "pm")
+        runner = self._runner(pid, member, chat=actor == "pm", usage_phase="discussion" if actor == "pm" else "consult")
         if isinstance(runner, _ExternalRunner):
             key = (pid, actor, session_id, runner.backend, runner.model, runner.effort, runner.service_tier)
             lease = (self.sessions, key) if self.sessions else None
@@ -1272,7 +1318,8 @@ class RoutingAgentRunner:
         return runner.llm.complete_json(messages, schema)
 
     def run_pm_intake(self, **kwargs):
-        return self._runner(kwargs["project_id"]).run_pm_intake(**kwargs)
+        return self._runner(kwargs["project_id"], usage_phase="intake").run_pm_intake(
+            **kwargs, available_tiers=tuple(sorted(self.harness_config.tier_bindings)))
 
     def run_member_proposal(self, **kwargs):
         return self._runner(kwargs["brief"].project_id, kwargs["assignment"]).run_member_proposal(**kwargs)
@@ -1293,12 +1340,12 @@ class RoutingAgentRunner:
         return runner.run_member_spec_review
 
     def can_stage(self, order):
-        return self.harness_config.resolve(order.role_id, order.instance_id).backend in {
+        return self.harness_config.resolve(order.role_id, order.instance_id, order.routing_tier).backend in {
             HarnessBackend.CODEX, HarnessBackend.ANTIGRAVITY}
 
     def can_schedule(self, member, active):
         def backend(who):
-            return self.harness_config.resolve(who.role_id, who.instance_id).backend
+            return self.harness_config.resolve(who.role_id, who.instance_id, who.routing_tier).backend
 
         engine = backend(member)
         status = self.concurrency.status()
@@ -1335,7 +1382,8 @@ class RoutingAgentRunner:
         return runner.run_pm_review(changeset=changeset, base_files=base_files, **kwargs)
 
     def run_pm_incremental_analysis(self, **kwargs):
-        return self._runner(kwargs["brief"].project_id).run_pm_incremental_analysis(**kwargs)
+        return self._runner(kwargs["brief"].project_id).run_pm_incremental_analysis(
+            **kwargs, available_tiers=tuple(sorted(self.harness_config.tier_bindings)))
 
 
 class _ProbeResult(m.StrictModel):

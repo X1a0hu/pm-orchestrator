@@ -72,6 +72,7 @@ export function activityLog(detail: ProjectDetailResponse, member?: string) {
         break;
       case "consult.started": add("正在咨询" + name); break;
       case "consult.completed": add(name + "已回复"); break;
+      case "consult.limited": add(p.admitted === 0 ? "本轮仅由 PM 回答" : "按设置最多咨询 " + p.admitted + " 位成员"); break;
       case "consult.failed": add(name + "暂时不可用"); break;
       case "conversation.synthesizing": add("PM 正在汇总建议"); break;
       case "conversation.completed": add("PM 已回复"); break;
@@ -79,6 +80,7 @@ export function activityLog(detail: ProjectDetailResponse, member?: string) {
       case "conversation.stopped": add("已停止回复"); break;
       case "plan.confirmed": add("已确认计划" + (p.revision ? " v" + p.revision : "")); break;
       case "plan.dispatching": add("PM 正在拆分任务"); break;
+      case "plan.dispatch_reused": add("已沿用确认的分工"); break;
       case "project.started": add("PM 正在分析需求"); break;
       case "project.planning": case "iteration.planned": add("PM 正在整理方案"); break;
       case "project.resumed": add(p.phase === "review" ? "继续评审" : "已从断点恢复"); break;

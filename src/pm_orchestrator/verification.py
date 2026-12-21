@@ -36,10 +36,16 @@ def plan_warnings(detail, flags) -> list[str]:
         warnings.append("安全审查角色已关闭，建议在开工前开启。")
     config = detail.harness_config
     if flags.work_orders_enabled:
-        from pm_orchestrator.cross_review import model_key
-        identities = {model_key(b.model or '') for b in [config.default_binding(), *config.role_bindings.values()]}
-        if len(identities - {''}) < 2:
-            warnings.append("代码审查需要与作者不同的模型。建议先为开发、QA 和 PM 指定模型，身份重复或无法确认会暂停复核。")
+        from pm_orchestrator.cross_review import model_key, preview_has_reviewer
+
+        if (preview := plan.dispatch_preview) and not getattr(detail, 'dispatch_issue', ''):
+            if not preview_has_reviewer(config, preview):
+                warnings.append("派工预览中尚未找到独立于全部写入成员的终审模型。请核对作者模型，"
+                                "为 QA 或 PM 终审指定独立模型，并重新生成计划。")
+        else:
+            bindings = [config.default_binding(), *config.role_bindings.values(), *config.tier_bindings.values()]
+            if len({model_key(b.model or '') for b in bindings} - {''}) < 2:
+                warnings.append("代码审查需要与作者不同的模型。建议先为开发、QA 和 PM 指定模型，身份重复或无法确认会暂停复核。")
     return warnings
 
 

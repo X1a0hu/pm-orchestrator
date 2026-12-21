@@ -52,6 +52,14 @@ async function setup(t, initial = async () => project) {
     poll: async () => { interval?.(); await setImmediate(); }};
 }
 
+test("a session identity conflict on the initial read closes without a stream or message replay", async t => {
+  const {closed, stream, reads, detail} = await setup(t, async () => Response.json({detail: "会话已变更"}, {status: 409}));
+  assert.equal(reads.mock.callCount(), 1);
+  assert.equal(detail.mock.callCount(), 0);
+  assert.equal(closed.mock.callCount(), 1);
+  assert.equal(stream, undefined);
+});
+
 test("subscribe from the snapshot cursor and batch activity without fetching detail or list", async t => {
   const {stream, reads, detail, list, latest, flush} = await setup(t);
   assert.equal(stream.url, "/api/projects/demo/events/stream?after_seq=1&after_message_seq=0");
@@ -451,4 +459,96 @@ test("idle heartbeat does not reload detail, a silent connection is replaced fro
   assert.equal(first.readyState, EventSource.CLOSED);
   assert.notEqual(ctx.stream, first);
   assert.match(ctx.stream.url, /after_seq=1&after_message_seq=1$/);
+});
+
+const historySession = {project_id: "demo", created_at: "2026-12-19T15:00:00+00:00", workspace: "/work"};
+const milestone = event(198, "work.finished");
+const tail = {...done, created_at: historySession.created_at, workspace_path: historySession.workspace,
+  history: {message_offset: 98, event_offset: 199, limit: 2},
+  messages: [message(99).message, message(100).message], events: [milestone, event(200), event(201)]};
+const older = {...historySession, before_seq: 99, offset: 96, kind: "messages",
+  rows: [message(97).message, message(98).message]};
+
+test("limited snapshots and earlier pages use absolute SSE cursors even with a slow read and a live arrival", async t => {
+  const ctx = await setup(t, async () => tail);
+  assert.equal(globalThis.fetch.mock.calls[0].arguments[1].headers["X-PM-History-Limit"], "80");
+  const query = new URL(ctx.stream.url, "http://localhost").searchParams;
+  assert.equal(query.get("after_seq"), "201");
+  assert.equal(query.get("after_message_seq"), "100");
+  assert.equal(query.get("created_at"), historySession.created_at);
+  let respondPage, respondGet;
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(resolve => { respondPage = resolve; }));
+  const earlier = ctx.session.loadEarlier("messages");
+  assert.equal(ctx.session.loadEarlier("messages"), earlier);
+  const [url, init] = globalThis.fetch.mock.calls.at(-1).arguments;
+  assert.equal(url, "/api/projects/demo/history");
+  assert.deepEqual(JSON.parse(init.body), {workspace: "/work", created_at: historySession.created_at,
+    limit: 2, kind: "messages", before_seq: 99});
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(resolve => { respondGet = resolve; }));
+  const pending = ctx.session.refresh();
+  ctx.stream.project_message(message(101));
+  respondPage(older);
+  await earlier;
+  respondGet(tail);
+  await pending;
+  for (const seq of [97, 101, 102, 102]) ctx.stream.project_message(message(seq));
+  assert.deepEqual(ctx.latest().messages.map(row => row.message_id), [97, 98, 99, 100, 101, 102].map(i => "m" + i));
+  assert.equal(ctx.latest().history.message_offset, 96);
+  await ctx.flush();
+  assert.equal(ctx.reads.mock.callCount(), 3);
+  await ctx.session.update(async () => ({...tail, history: {...tail.history, message_offset: 100},
+    messages: [message(101).message, message(102).message]}));
+  assert.equal(ctx.latest().messages.length, 6);
+  assert.equal(ctx.latest().history.message_offset, 96);
+});
+
+test("earlier audit pages deduplicate retained milestones and never replay queue state", async t => {
+  const item = turn("t");
+  const seed = {...tail, pending_turns: [item]};
+  const ctx = await setup(t, async () => seed);
+  ctx.reads.mock.mockImplementationOnce(async () => ({...historySession, kind: "events", before_seq: 200,
+    offset: 197, rows: [milestone, queueChange(199, "cancel", item)]}));
+  await ctx.session.loadEarlier("events");
+  ctx.stream.project_event(event(202));
+  await ctx.flush();
+  await ctx.session.refresh();
+  assert.deepEqual(ctx.latest().events.map(e => e.seq), [198, 199, 200, 201, 202]);
+  assert.equal(ctx.latest().history.event_offset, 197);
+  assert.deepEqual(ctx.latest().pending_turns, [item]);
+  assert.ok(!ctx.latest().queueSyncing);
+});
+
+test("earlier pages are session-bound, contiguous and abandoned on navigation", async t => {
+  const ctx = await setup(t, async () => tail);
+  for (const patch of [{created_at: "stale"}, {workspace: "/other"}, {offset: 95}, {before_seq: 98},
+      {kind: "events"}, {rows: [{project_id: "other"}, older.rows[1]]}]) {
+    ctx.reads.mock.mockImplementationOnce(async () => ({...older, ...patch}));
+    await assert.rejects(ctx.session.loadEarlier("messages"), /历史记录与会话不一致/);
+  }
+  let finish;
+  ctx.reads.mock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const loading = ctx.session.loadEarlier("messages");
+  ctx.session.close();
+  finish(older);
+  await loading;
+  assert.deepEqual(ctx.latest(), tail);
+});
+
+test("a disjoint reconnect replaces the tail without splicing in stale pages or replaying a queued receipt", async t => {
+  const item = turn("a");
+  const old = {...tail, pending_turns: [item]};
+  const ctx = await setup(t, async () => old);
+  const fresh = {...tail, history: {limit: 2, message_offset: 200, event_offset: 400},
+    messages: [message(201).message, message(202).message], events: [milestone, event(401), event(402)], pending_turns: []};
+  ctx.reads.mock.mockImplementation(async () => fresh);
+  await ctx.session.refresh();
+  assert.deepEqual(ctx.latest(), fresh);
+  await ctx.session.update(async () => old);
+  assert.deepEqual(ctx.latest(), fresh);
+  const receipt = {...message(203).message, role: "user", metadata: {queued_id: item.queued_id}};
+  ctx.stream.project_message({seq: 203, message: receipt});
+  await ctx.session.update(async () => ({...fresh, pending_turns: [item]}));
+  assert.deepEqual(ctx.latest().pending_turns, []);
+  assert.equal(ctx.latest().messages.at(-1).message_id, "m203");
+  assert.equal(ctx.latest().queueSyncing, true);
 });

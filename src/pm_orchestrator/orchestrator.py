@@ -600,6 +600,7 @@ class PMOrchestrator:
         read_only = (read_only or member.read_only or bool(answer_for)
                      or (temporary and phase != m.Phase.RELEASE))
         order = m.WorkOrder(order_id=_id("work"), project_id=spec.project_id, instance_id=member.instance_id,
+            routing_tier=member.routing_tier, routing_reason=member.routing_reason, task_guidance=member.task_guidance,
             max_reworks=0 if self.features.lightweight_execution else self.store.workflow(spec.project_id).rework_limit,
             phase=phase, answer_for=answer_for, read_scope=member.read_scope,
             allowed_commands=member.allowed_commands,
@@ -1861,7 +1862,7 @@ def create_orchestrator(workspace_dir: Path | str, *, llm: LLMClientProtocol | N
     if harness_config is not None:
         runner = RoutingAgentRunner(policy, workspace, harness_config, llm=llm, config_root=config_root,
             settings_file=env_file, pm_role=registry.get("pm"), release_executor=release_executor,
-            event_sink=store.append_event)
+            event_sink=store.append_event, usage_sink=getattr(store, "save_usage", None))
     else:
         runner = AgentRunner(llm, policy, workspace, pm_role=registry.get("pm"), release_executor=release_executor)
     return PMOrchestrator(registry, store, policy, workspace, runner, features=active_features)

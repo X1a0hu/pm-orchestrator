@@ -28,6 +28,8 @@ import { HarnessSettingsDialog } from "./components/HarnessSettingsDialog";
 import { ModelDialog } from "./components/ModelPicker";
 import { defaultHarness } from "./utils/format";
 import { readPreference, savePreference } from "./utils/preferences";
+import { primarySession } from "./utils/primarySession";
+import { currentOrders } from "./utils/progress";
 import { RightDrawer } from "./components/RightDrawer";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
 import { SpecView } from "./components/SpecView";
@@ -136,11 +138,15 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const [config, setConfig] = useState<ConfigResponse | null>(null);
   const [roles, setRoles] = useState<RoleManifest[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const primary = primarySession(projects);
+  // Keep the first reply in intelligent mode while the sidebar catches up with creation.
+  const [createdPrimaryId, setCreatedPrimaryId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>("home");
   const [activeBotId, setActiveBotId] = useState<string>("pm");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
+  const selectedCreatedAt = detail?.created_at || projects.find(p => p.project_id === selectedProjectId)?.created_at;
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   useEffect(() => {
@@ -190,6 +196,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     const list = await listProjects();
     if (version === listVersion.current) {
       setProjects(list);
+      setCreatedPrimaryId(null);
       setListError("");
     }
     return list;
@@ -220,6 +227,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     if (!config) return;
     const version = generation.current;
     await changeSession(config.workspace, project, action, title);
+    if (action === "primary" || action === "unprimary") {
+      refreshList();
+      return;
+    }
     if (version === generation.current && selectedProjectId === project.project_id) {
       if (action === "rename") {
         void sync.current?.refresh();
@@ -234,7 +245,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     clearSessionUrlParams();
   }, []);
 
-  const loadWorkspaceMeta = useCallback(async () => {
+  const loadWorkspaceMeta = useCallback(async (openAssistant = false) => {
     const version = generation.current;
     const [cfg, roleList, projectList] = await Promise.all([
       getConfig(),
@@ -244,6 +255,11 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     if (version !== generation.current) return [];
     setConfig(cfg);
     setRoles(roleList);
+    if (openAssistant) {
+      setSelectedProjectId(primarySession(projectList, cfg)?.project_id ?? null);
+      setActiveView("chat");
+      setActiveBotId("pm");
+    }
     return projectList;
   }, [reloadProjects]);
 
@@ -254,7 +270,8 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       if (version !== generation.current) return;
       setErrorMessage("");
       if (!selectedProjectId) return;
-      if (list.some((p) => p.project_id === selectedProjectId && p.session_state === "active")) {
+      if (list.some((p) => p.project_id === selectedProjectId && p.session_state === "active" &&
+        (!selectedCreatedAt || p.created_at === selectedCreatedAt))) {
         await sync.current?.refresh();
       } else {
         selectProject(null);
@@ -267,12 +284,12 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           : "无法连接到 PM Orchestrator 后端服务，请确认已启动 pm-orchestrator serve。"
       );
     }
-  }, [loadWorkspaceMeta, selectedProjectId, selectProject]);
+  }, [loadWorkspaceMeta, selectedProjectId, selectedCreatedAt, selectProject]);
 
   useEffect(() => {
     let active = true;
     setBootLoading(true);
-    loadWorkspaceMeta()
+    loadWorkspaceMeta(true)
       .catch((err) => {
         if (!active) return;
         setErrorMessage(
@@ -300,14 +317,14 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         selectProject(null);
         refreshList();
       },
-    });
+    }, selectedCreatedAt);
     sync.current = session;
     void session.refresh();
     return () => {
       sync.current = null;
       session.close();
     };
-  }, [selectedProjectId, config?.workspace, selectProject, refreshList]);
+  }, [selectedProjectId, selectedCreatedAt, config?.workspace, selectProject, refreshList]);
 
   async function handleCreateProject(payload: CreateProjectPayload) {
     const version = generation.current;
@@ -315,6 +332,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     try {
       const created = await createProject(payload);
       if (version === generation.current) {
+        if (payload.primary_workspace) {
+          listVersion.current++;
+          setCreatedPrimaryId(created.view.project_id);
+        }
         selectProject(created.view.project_id);
         setDetail(created);
       }
@@ -338,7 +359,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   }
 
   function grantRework(extra_rework: ExtraRework) {
-    return updateProject(id => sendDialog(id, {resume: true, extra_rework}));
+    return updateProject(id => sendDialog(id, {resume: true, extra_rework}, selectedCreatedAt));
   }
 
   const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
@@ -383,7 +404,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         detail={detail}
         activeView={resolvedView}
         activeBotId={activeBotId}
-        onSelectProject={id => selectProject(id, resolvedView === "board" ? "board" : "chat")}
+        onSelectProject={(id, view) => selectProject(id, view ?? (resolvedView === "board" ? "board" : "chat"))}
         onGoHome={() => selectProject(null)}
         onSelectBot={(id) => {
           setActiveBotId(id);
@@ -422,16 +443,20 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         ) : showList ? (
           <div className="welcome-stage">
             {!errorMessage && <>
-              <span className="welcome-desc">选择已有会话，或向 PM 描述新需求</span>
-              <button type="button" className="btn btn--primary" onClick={() => openView("chat")}>打开 PM 主控室</button>
+              <span className="welcome-desc">{primary ? primary.title || primary.user_request : "选择已有会话，或向 PM 描述新需求"}</span>
+              <button type="button" className="btn btn--primary" onClick={() => primary ? selectProject(primary.project_id) : openView("chat")}>
+                {primary ? "继续主会话" : "打开 PM 主控室"}
+              </button>
             </>}
           </div>
         ) : resolvedView === "chat" || resolvedView === "board" ? (
           <>
             {(detail || resolvedView === "chat") && <ChatStage
               hidden={resolvedView === "board"}
+              primaryId={createdPrimaryId ?? primary?.project_id}
+              onOpenPrimary={() => selectProject(createdPrimaryId ?? primary?.project_id ?? null)}
               onOpenBoard={() => openView("board")}
-              key={JSON.stringify([detail?.workspace_path, detail?.created_at, selectedProjectId, activeBotId])}
+              key={JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId, activeBotId])}
               config={config}
               engines={engines}
               detail={detail}
@@ -447,12 +472,13 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
               onOpenNewDialog={() => setNewSession({})}
               onRefresh={() => void refreshAll()}
+              onEarlier={async () => { await sync.current?.loadEarlier("messages"); }}
               onSelectBot={(id) => setActiveBotId(id)}
               onQuickCreate={handleCreateProject}
-              onDialog={action => updateProject(id => sendDialog(id, action), false)}
-              onAnswer={answer => updateProject(id => submitAnswer(id, answer))}
-              onIterate={feedback => updateProject(id => submitIterate(id, feedback))}
-              onDecideApproval={(approvalId, payload) => updateProject(id => decideApproval(id, approvalId, payload))}
+              onDialog={action => updateProject(id => sendDialog(id, action, selectedCreatedAt), false)}
+              onAnswer={answer => updateProject(id => submitAnswer(id, answer, "user", selectedCreatedAt))}
+              onIterate={feedback => updateProject(id => submitIterate(id, feedback, selectedCreatedAt))}
+              onDecideApproval={(approvalId, payload) => updateProject(id => decideApproval(id, approvalId, payload, selectedCreatedAt))}
             />}
             {resolvedView === "board" && <CollaborationBoard
               onGrant={grantRework}
@@ -504,6 +530,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           workspace={config?.workspace}
           createdAt={detail.created_at}
           onMemoryChange={() => { void sync.current?.refresh(); refreshList(); }}
+          onEarlier={async () => { await sync.current?.loadEarlier("events"); }}
           open={drawerOpen}
           detail={detail}
           features={config?.features}
@@ -522,9 +549,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           listVersion.current++;
           setConfig(cfg);
           setProjects([]);
+          setCreatedPrimaryId(null);
           setRoles([]);
           selectProject(null);
-          await loadWorkspaceMeta();
+          await loadWorkspaceMeta(true);
           setErrorMessage("");
         }}
       />}
@@ -544,6 +572,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           engines={engines}
           config={modelTarget.projectId && detail ? detail.harness_config : defaultHarness(engines)}
           roles={roles}
+          members={modelTarget.projectId && detail ? [
+            ...(detail.brief?.selected_members ?? []), ...currentOrders(detail),
+            ...(detail.workflow.mode === "plan" ? detail.workflow.plan?.dispatch_preview?.proposal.selected_members ?? [] : []),
+          ] : []}
           workspace={modelTarget.projectId && detail?.workspace_path !== config.workspace ? detail?.workspace_path : undefined}
           initialRole={modelTarget.role}
           session={!!modelTarget.projectId}
@@ -552,7 +584,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           onSave={async next => {
             if (modelTarget.projectId) {
               const project = projects.find(p => p.project_id === modelTarget.projectId);
-              if (!project || !next) throw new Error("请刷新会话后重试");
+              if (!project || project.created_at !== selectedCreatedAt || !next) throw new Error("请刷新会话后重试");
               const session = sync.current;
               await saveModels(config.workspace, next, project);
               void session?.refresh();

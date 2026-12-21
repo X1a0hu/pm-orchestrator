@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock, Timer
 from pathlib import Path
 
+from pm_orchestrator import usage
 from pm_orchestrator.interfaces import OrchestratorError
 from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.cross_review import observe_model
@@ -173,6 +174,12 @@ class _RPC:
 _CLIENT = {"name": "pm_orchestrator", "version": "0.3.0"}
 
 
+def _runtime_model(rpc, model):
+    if model:
+        rpc.runtime_model = usage.label(model)
+    observe_model(model)
+
+
 def _start_codex(rpc, root, writable, model):
     rpc.call("initialize", {"clientInfo": _CLIENT, "capabilities": {}})
     rpc.send(method="initialized", params={})
@@ -183,7 +190,7 @@ def _start_codex(rpc, root, writable, model):
     # Leave modelProvider unset: the CLI must resolve its existing provider and credentials.
     thread = rpc.call("thread/start", options)
     thread_id = thread["thread"]["id"]
-    observe_model(thread.get("model") or thread["thread"].get("model"))
+    _runtime_model(rpc, thread.get("model") or thread["thread"].get("model"))
     expected = "workspaceWrite" if writable else "readOnly"
     if thread["sandbox"]["type"] != expected or thread["approvalPolicy"] != "never":
         raise OrchestratorError("Codex App Server 未应用指定的沙箱或审批策略")
@@ -213,17 +220,30 @@ def command_activity(item: dict) -> str:
     return "command_execution"
 
 
-def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier):
+def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier, call):
     thread_id = rpc.session = rpc.session or _start_codex(rpc, root, writable, model)
     final = None
     completed = None
+    updates = {}
 
     def event(method, params):
         nonlocal final, completed
         if params.get("threadId") != thread_id:
             return
         if method == "model/rerouted":
-            observe_model(params.get("toModel"))
+            _runtime_model(rpc, params.get("toModel"))
+        elif method == "thread/tokenUsage/updated":
+            # Several updates can arrive for a single turn, even before turn/start
+            # returns. Retain only counters for the final update of each turn.
+            payload = params.get("tokenUsage")
+            turn_id = params.get("turnId", "")
+            if isinstance(payload, dict) and isinstance(turn_id, str):
+                prior = updates.get(turn_id)
+                total, last = usage.counters(payload.get("total")), usage.counters(payload.get("last"))
+                # With several internal requests, last alone cannot represent a
+                # whole turn. A duplicated notification is still one sample.
+                multiple = prior is not None and (prior[2] or prior[:2] != (total, last))
+                updates[turn_id] = total, last, multiple
         elif method == "error" and is_rate_limit(params.get("error")):
             if params.get("willRetry"):
                 activity("turn.rate_limited")
@@ -257,6 +277,20 @@ def _codex(rpc, root, writable, model, prompt, schema, begin, activity, effort, 
     turn = rpc.call("turn/start", params, event)["turn"]
     while completed is None:
         rpc.dispatch(rpc.receive(), event)
+    # Codex reports a thread-wide cumulative total. On a reused session subtract
+    # only a known immediate predecessor. A missing baseline cannot be assumed zero.
+    total, last, multiple = updates.get(turn["id"], updates.get("", ({}, {}, False)))
+    # If a cumulative series loses its baseline, the last request alone does
+    # not prove whole-turn usage. Resume counting on the next comparable turn.
+    single_request = last if not total and not multiple else {}
+    previous = getattr(rpc, "usage_total", {})
+    rpc.usage_total = total
+    if call.session_reused:
+        total = {k: v - previous[k] for k, v in total.items() if k in previous and v >= previous[k]}
+        if total.get("cached_input_tokens", 0) > total.get("input_tokens", 0):
+            total.pop("cached_input_tokens", None)
+    if completed.get("id") == turn["id"]:
+        call.counts = usage.counters(completed.get("usage")) or total or single_request
     if is_rate_limit(completed.get("error")):
         raise HarnessRateLimit()
     if completed["id"] != turn["id"] or completed["status"] != "completed" or not final:
@@ -279,9 +313,9 @@ def _start_acp(rpc, root, writable, model, effort):
         rpc.call("session/set_mode", dict(sessionId=sid, modeId=mode))
     if model:
         chosen = rpc.call("session/set_model", dict(sessionId=sid, modelId=model)) or {}
-        observe_model(chosen.get("currentModelId") or chosen.get("modelId"))
+        _runtime_model(rpc, chosen.get("currentModelId") or chosen.get("modelId"))
     else:
-        observe_model((session.get("models") or {}).get("currentModelId"))
+        _runtime_model(rpc, (session.get("models") or {}).get("currentModelId"))
     if effort:
         option = next((o for o in session.get("configOptions") or []
                        if o.get("category") == "thought_level" or o.get("id") in
@@ -292,7 +326,7 @@ def _start_acp(rpc, root, writable, model, effort):
     return sid
 
 
-def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier):
+def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier, call):
     sid = rpc.session = rpc.session or _start_acp(rpc, root, writable, model, effort)
     chunks = []
 
@@ -302,7 +336,7 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
         update = params["update"]
         kind = update.get("sessionUpdate")
         if kind == "current_model_update":
-            observe_model(update.get("currentModelId"))
+            _runtime_model(rpc, update.get("currentModelId"))
         if kind in ("agent_message_chunk", "agent_thought_chunk") and update["content"]["type"] == "text":
             text = update["content"]["text"]
             if isinstance(text, str) and text:
@@ -317,6 +351,9 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
     begin("acp")
     inputs = [dict(type="text", text=text), *[dict(type="image", data=a.data, mimeType=a.mime) for a in rpc.images]]
     result = rpc.call("session/prompt", dict(sessionId=sid, prompt=inputs), event)
+    # A usage_update notification's used/size describe context occupancy, not
+    # billed tokens. Only the session/prompt result can attest this turn's usage.
+    call.counts = usage.counters(result.get("usage") or result.get("usageMetadata"))
     if result["stopReason"] != "end_turn" or not chunks:
         raise OrchestratorError("Antigravity ACP 未成功完成本次任务")
     return "".join(chunks)
@@ -405,8 +442,9 @@ def _connection(args, env, root, deadline, limit, lease):
 
 
 def run_primary(backend, binary, env, root, writable, model, prompt, schema, deadline, limit, activity,
-                *, lease=None, images=(), effort=None, service_tier=None):
+                *, lease=None, images=(), effort=None, service_tier=None, usage_call=None):
     codex = backend == "codex"
+    call = usage_call or usage.Call()
     args = (["app-server", "--stdio", "-c", "agents.enabled=false"] if codex else
             ["acp", "--stdio", "--sandbox"])
     if lease and codex:
@@ -420,7 +458,14 @@ def run_primary(backend, binary, env, root, writable, model, prompt, schema, dea
         with _connection([binary, *args], env, root, deadline, limit, lease) as rpc:
             rpc.images = images
             run = _codex if codex else _acp
-            output = run(rpc, rpc.root, writable, model, prompt, schema, begin, activity, effort, service_tier)
+            call.session_reused = rpc.session is not None
+            try:
+                output = run(rpc, rpc.root, writable, model, prompt, schema, begin, activity, effort, service_tier, call)
+            finally:
+                if deadline.submitted:
+                    call.runtime_model = getattr(rpc, "runtime_model", "")
+                else:
+                    call.session_reused = None
             activity("turn.completed", "")
             return output
     except (TransportUnavailable, EOFError, OSError, ValueError, TypeError, KeyError) as exc:

@@ -210,12 +210,15 @@ def test_late_answer_intersects_grants_and_isolates_earlier_notes(tmp_path, sour
         source, target = pm._active_orders("p")
         source.allowed_tools, source.read_scope = ["list_files"], source_scope
         target.status, target.read_scope = m.WorkOrderStatus.AWAITING_REVIEW, target_scope
+        source.routing_tier = "deep"
+        target.routing_tier, target.task_guidance, target.routing_reason = "fast", "prior task", "prior reason"
         pm.store.save_work_order(source)
         pm.store.save_work_order(target)
         h = request(source.model_dump())
         pm._support(spec, source, target.instance_id, QUESTION, review=False, blocking=True, request=h)
         _, answer = handoff.pending(pm, spec, pm._active_orders("p"))
         assert answer.answer_for == target.order_id and answer.instance_id == target.instance_id
+        assert answer.routing_tier == "fast" and not answer.task_guidance and not answer.routing_reason
         assert answer.read_scope == expected and answer.allowed_tools == ["list_files"]
         assert not answer.write_scope and answer.allowed_commands == answer.allowed_environments == []
         _, resumed = handoff.pending(pm, spec, pm._active_orders("p"))
@@ -239,7 +242,9 @@ def test_late_answer_intersects_grants_and_isolates_earlier_notes(tmp_path, sour
 
 
 @pytest.mark.parametrize("change", [{"allowed_tools": ["list_files", "read_file"]}, {"read_scope": None},
-                                     {"allowed_commands": None}, {"allowed_environments": None}])
+                                     {"allowed_commands": None}, {"allowed_environments": None},
+                                     {"routing_tier": "deep"}, {"task_guidance": "prior task"},
+                                     {"routing_reason": "prior reason"}])
 def test_answer_created_before_permission_change_is_not_replayed(tmp_path, change):
     pm, spec = batch(tmp_path)
     with pm.store:
