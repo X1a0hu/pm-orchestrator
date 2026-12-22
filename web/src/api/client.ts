@@ -1,6 +1,7 @@
 import type {
   AuthStatusResponse,
   WorkspaceBrowseResponse,
+  WorkspaceEntry,
   ConfigResponse,
   ConcurrencyResponse,
   ConcurrencySettings,
@@ -170,10 +171,18 @@ export function browseWorkspaces(path?: string) {
   return requestJson<WorkspaceBrowseResponse>("/api/workspaces/browse" + query);
 }
 
-export function switchWorkspace(workspace: string, createIfMissing = false) {
+export function listWorkspaces(options: {sessions?: boolean; workspace?: string; signal?: AbortSignal} = {}) {
+  const query = new URLSearchParams();
+  if (options.sessions) query.set("include_sessions", "true");
+  if (options.workspace) query.set("workspace", options.workspace);
+  return requestJson<{workspace: string; workspaces: WorkspaceEntry[]}>(
+    "/api/workspaces" + (query.size ? "?" + query : ""), {signal: options.signal, cache: "no-store"});
+}
+
+export function switchWorkspace(workspace: string, createIfMissing = false, existingOnly = false) {
   return requestJson<ConfigResponse>("/api/workspace", {
     method: "POST",
-    body: JSON.stringify({ workspace, create_if_missing: createIfMissing }),
+    body: JSON.stringify({ workspace, create_if_missing: createIfMissing, ...(existingOnly && {existing_only: true}) }),
   });
 }
 

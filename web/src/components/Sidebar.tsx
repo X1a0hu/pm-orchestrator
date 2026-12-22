@@ -12,6 +12,7 @@ import { currentOrders } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
 import { primarySession } from "../utils/primarySession";
 import { SessionTree } from "./SessionTree";
+import { WorkspaceList, type WorkspaceNavigation } from "./WorkspaceList";
 import { BotAvatar, type BotMood } from "./BotAvatar";
 
 export type ActiveView = "chat" | "board" | "tasks" | "spec" | "evidence";
@@ -24,6 +25,7 @@ interface SidebarProps {
   inactive?: boolean;
   skin: "midnight" | "daylight";
   config: ConfigResponse | null;
+  workspaceNavigation: WorkspaceNavigation;
   roles: RoleManifest[];
   projects: ProjectSummary[];
   selectedProjectId: string | null;
@@ -150,7 +152,7 @@ function RosterGroup({kind, roster, startOpen = true, needle, engines, detail, s
 }
 
 export function Sidebar({
-  engines = null, onSettings, onModels, open, inactive, skin, config, roles, projects, selectedProjectId,
+  engines = null, onSettings, onModels, open, inactive, skin, config, workspaceNavigation, roles, projects, selectedProjectId,
   detail, activeView, activeBotId, onSelectProject, onGoHome, onSelectBot, onSelectView,
   onOpenNewDialog, onSessionChange, onToggleSkin, onLogout, onOpenMobile, onCloseMobile,
 }: SidebarProps) {
@@ -242,8 +244,8 @@ export function Sidebar({
       <div className="sidebar-search-wrap">
         <div className="search-box">
           <Search size={15} aria-hidden/>
-          <input id="roster-search" ref={search} type="search" className="search-input" aria-label="搜索项目或团队成员"
-            aria-keyshortcuts="Control+k Meta+k" placeholder="搜索会话或成员" value={query}
+          <input id="roster-search" ref={search} type="search" className="search-input" aria-label="搜索工作区、会话或成员"
+            aria-keyshortcuts="Control+k Meta+k" placeholder="搜索工作区、会话或成员" value={query}
             onChange={event => setQuery(event.target.value)}/>
           {query ? <button type="button" className="icon-btn clear-search" aria-label="清空搜索" onClick={() => {
             setQuery(""); search.current?.focus();
@@ -268,6 +270,8 @@ export function Sidebar({
             onSelectProject(primary.project_id, "chat"); onCloseMobile();
           }}>回到主会话<ChevronRight size={13}/></button>}
         </div>
+        {config && workspaceNavigation && <WorkspaceList workspace={config.workspace} navigation={workspaceNavigation}
+          needle={needle} activeCount={projects.filter(p => p.session_state === "active").length}/>}
         {planned.length > 0 && <RosterGroup {...common} kind="plan" roster={planned}/>}
         {assigned && <RosterGroup {...common} kind="team" roster={team}/>}
         {!assigned && !preview && detail?.mode !== "demo" &&

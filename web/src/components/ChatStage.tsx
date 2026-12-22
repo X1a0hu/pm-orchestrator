@@ -84,6 +84,7 @@ interface ChatStageProps {
   busy: boolean;
   switchDisabled: boolean;
   onSwitchWorkspace: () => void;
+  onDraftChange?: (hasDraft: boolean) => void;
   onOpenSettings: (role: string) => void;
   onConfigureEngines: () => void;
   onOpenMobileSidebar: () => void;
@@ -128,6 +129,7 @@ export function ChatStage({
   busy,
   switchDisabled,
   onSwitchWorkspace,
+  onDraftChange,
   onOpenSettings,
   onConfigureEngines,
   onOpenMobileSidebar,
@@ -298,6 +300,10 @@ export function ChatStage({
   const composerEnabled = !busy && !submitting && !readingFiles && !stoppingDiscussion && isPmChannel &&
     (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
   const hasDraft = !!composerText.trim() || !!files.length;
+  useEffect(() => {
+    onDraftChange?.(hasDraft || editing);
+    return () => onDraftChange?.(false);
+  }, [hasDraft, editing, onDraftChange]);
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
   const canEditPlan = canManagePlan && !!plan && !hasDraft && !editing && mode !== "auto" && !detail?.workspace_busy;
   const canExecute = canEditPlan && !detail?.dispatch_issue;
@@ -492,6 +498,9 @@ export function ChatStage({
     onOpenSettings(activeMember || detail?.harness_config.role_bindings[activeBotId] ? activeBotId : "");
   };
   const activeWorkspacePath = detail?.workspace_path || config?.workspace || "";
+  const workspaceTitle = config?.workspace && activeWorkspacePath !== config.workspace
+    ? "项目目录 · " + activeWorkspacePath + "\n切换工作区 · " + config.workspace
+    : "切换工作区 · " + activeWorkspacePath;
 
   const modelScope = dispatchEvent ? "本轮派工模型" : detail ? "当前会话模型" : "新会话默认模型";
   const modelTitle = live ? modelScope + " · " + modelPillText : modelPillText + " · 新建任务";
@@ -892,7 +901,7 @@ export function ChatStage({
           </div>
           <div className="composer-context-bar" aria-label="工作区与计划操作">
             {activeWorkspacePath && <button type="button" className="composer-folder-pill" disabled={switchDisabled}
-              title={"切换工作区 · " + activeWorkspacePath} onClick={onSwitchWorkspace}>
+              title={workspaceTitle} onClick={onSwitchWorkspace}>
               <FolderOpen size={14}/><span className="composer-folder-name">{basename(activeWorkspacePath)}</span><ChevronDown size={12}/>
             </button>}
             {deliveryEnabled && !detecting && !needsSetup && !scopeLocked && !editing && <button type="button" className="auto-mode"

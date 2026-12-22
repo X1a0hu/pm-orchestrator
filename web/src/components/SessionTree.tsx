@@ -273,7 +273,7 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
         {open && groups.get(path)!.map(row)}
       </div>;
     })}
-    {!paths.length && (!collapsed || needle) && <span className="session-empty">{needle ? "没有匹配的会话" : "暂无会话"}</span>}
+    {!paths.length && (!collapsed || needle) && <span className="session-empty">{needle ? "当前工作区没有匹配的会话" : "暂无会话"}</span>}
     {!filtering && (["archived", "trashed"] as const).map(state => {
       const Icon = state === "archived" ? Archive : Trash2;
       const expanded = needle ? inactive[state].length > 0 : bin === state;

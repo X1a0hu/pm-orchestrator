@@ -6,8 +6,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
@@ -51,6 +53,11 @@ from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.state import QueueChangedError, StateStore
 from pm_orchestrator.verification import plan_warnings
 from pm_orchestrator.workspace import WorkspaceManager, _opaque_path
+from pm_orchestrator.workspace_catalog import has_database, list_workspaces
+from pm_orchestrator.workspace_history import load_selection, recent_with, resolve_saved, save_selection, valid_paths
+
+
+logger = logging.getLogger(__name__)
 
 
 class TokenLogin(m.StrictModel):
@@ -60,6 +67,7 @@ class TokenLogin(m.StrictModel):
 class SwitchWorkspace(m.StrictModel):
     workspace: str
     create_if_missing: bool = False
+    existing_only: bool = False
 
 
 class PrimarySession(m.StrictModel):
@@ -436,10 +444,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     guard = Lock()
     stores: dict[Path, tuple[Path, ProjectJobs]] = {}
     recent = [str(initial_root)]
-
-    def remember(root):
-        recent[:] = list(dict.fromkeys([str(root), *recent]))[:10]
-
+    known = [str(initial_root)]
+    restore_failed = False
     active: WorkspaceContext
 
     def workspace_roles(root, *, include_disabled: bool = False):
@@ -455,20 +461,53 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         except (OrchestratorError, OSError, RuntimeError, ValueError, yaml.YAMLError) as exc:
             raise HTTPException(400, '工作区角色配置无法读取，请检查角色定义') from exc
 
-    def activate(root):
-        nonlocal active
+    def activate(root: Path, *, persist: bool = False):
+        nonlocal active, restore_failed
         registry = workspace_roles(root)
         path = Path(db_path) if db_path is not None else root / '.pm-agent' / 'state.db'
-        with guard:
-            if path not in stores:
+        with guard, ExitStack() as cleanup:
+            if path in stores:
+                jobs = stores[path][1]
+            else:
                 store = StateStore(path, on_message=broker.notify)
+                cleanup.callback(store.close)
                 store.add_event_listener(broker.on_event)
-                stores[path] = (root, ProjectJobs(store, broker))
-            remember(root)
-            active = WorkspaceContext(root, registry, stores[path][1])
+                jobs = ProjectJobs(store, broker)
+                cleanup.callback(jobs.pool.shutdown)
+            if persist:
+                # Publish the new context only after the selection is durable.
+                updated = recent_with(root, recent)
+                opened = list(dict.fromkeys([str(root), *known]))
+                try:
+                    save_selection(initial_root, root, updated, opened)
+                except (OSError, ValueError) as exc:
+                    raise HTTPException(500, '无法保存工作区选择，仍在原工作区。请检查启动目录的写入权限。') from exc
+                recent[:] = updated
+                known[:] = opened
+                restore_failed = False
+            stores.setdefault(path, (root, jobs))
+            cleanup.pop_all()
+            active = WorkspaceContext(root, registry, jobs)
             return active, recent.copy()
 
     activate(initial_root)
+    try:
+        saved = load_selection(initial_root)
+        history = valid_paths(saved.recent_workspaces, paths)
+        # Older preference files only contained the last ten picker paths.
+        # A task-only directory must not acquire an empty history on upgrade.
+        opened = saved.workspaces or [str(p) for p in history if has_database(p)]
+        known[:] = list(dict.fromkeys([saved.workspace, *opened, str(initial_root)]))
+        selected = resolve_saved(saved.workspace, paths)
+        if selected != initial_root:
+            # A missing volume or a replaced folder must not create a blank database.
+            if db_path is None and not has_database(selected):
+                raise WorkspacePathError('原工作区数据库不可用')
+            activate(selected)
+        recent[:] = [str(p) for p in history] or [str(selected)]
+    except (OSError, ValueError, sqlite3.Error, OrchestratorError, HTTPException):
+        restore_failed = True
+        logger.warning('无法恢复上次的工作区，已打开启动工作区。')
     logins = HarnessLogins()
     sessions = DiscussionSessions()
 
@@ -745,10 +784,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     @app.get('/api/config')
     def config():
         with guard:
-            context, history = active, recent.copy()
-        return public_config(context, history)
+            context, history, fallback = active, recent.copy(), restore_failed
+        return public_config(context, history, fallback)
 
-    def public_config(context, history):
+    def public_config(context, history, fallback=False):
         root = context.root
         primary = context.jobs.store.primary_session(str(root))
         llm = {'configured': False, 'provider_mode': 'unconfigured', 'base_url': None, 'model': 'gpt-4.1-mini'}
@@ -760,6 +799,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         # The legacy environment-backed config endpoint exposes no key metadata.
         public_view = view if custom_api_store.path.exists() else view.model_dump(exclude={'masked_api_key'})
         return {'workspace': str(root), 'default_workspace': str(initial_root), 'custom_api': public_view,
+                'workspace_restore_failed': fallback,
                 'primary_project_id': primary[0] if primary else None,
                 'primary_created_at': primary[1] if primary else None,
                 'auto_delivery_enabled': delivery.enabled(delivery_config, root),
@@ -767,9 +807,19 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             {'id': key, 'title': title, 'request': DEMO_REQUESTS[key], 'description': text, 'supports_interactive': key == 'full_team'}
             for key, (title, text) in SCENARIOS.items()]}
 
+    @app.get('/api/workspaces')
+    def workspaces(response: Response, include_sessions: bool = False, workspace: str | None = None):
+        with guard:
+            root, opened = active.root, known.copy()
+        response.headers['Cache-Control'] = 'no-store'
+        entries = list_workspaces(root, opened, paths, fixed_db=Path(db_path) if db_path is not None else None,
+                                  include_sessions=include_sessions, workspace=workspace)
+        return {'workspace': str(root), 'workspaces': entries}
+
     @app.get('/api/workspaces/browse')
     def browse(path: str | None = None):
-        root = active.root
+        with guard:
+            root, history = active.root, recent.copy()
         target = paths.resolve(str(root) if path is None else path, root)
 
         def flags(folder):
@@ -792,12 +842,22 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         except OSError as exc:
             raise HTTPException(400, '无法读取目录') from exc
         return {'current_path': str(target), 'parent_path': str(target.parent) if target.parent != target else None,
-                'recent_workspaces': recent.copy(), 'entries': entries, **flags(target)}
+                'recent_workspaces': history, 'entries': entries, **flags(target)}
 
     @app.post('/api/workspace')
     def switch(body: SwitchWorkspace):
-        target = paths.resolve(body.workspace, active.root, body.create_if_missing)
-        return public_config(*activate(target))
+        if body.existing_only:
+            # A stale sidebar entry must neither follow a new link nor create a database.
+            target = resolve_saved(body.workspace, paths)
+            if db_path is None and not has_database(target):
+                raise HTTPException(409, '工作区已不可用，请刷新工作区列表。')
+        else:
+            target = paths.resolve(body.workspace, active.root, body.create_if_missing)
+        try:
+            context, history = activate(target, persist=True)
+        except (OSError, sqlite3.Error) as exc:
+            raise HTTPException(400, '无法打开工作区数据库，仍在原工作区。') from exc
+        return public_config(context, history)
 
     @app.put('/api/workspace/primary-session')
     def primary_session(body: PrimarySession):
@@ -981,7 +1041,15 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             except OrchestratorError as exc:
                 raise HTTPException(409, str(exc)) from exc
             with guard:
-                remember(root if body.mode == 'demo' else target)
+                # A project's target can differ from the workspace holding its history.
+                updated = recent_with(root if body.mode == 'demo' else target, recent)
+                if not restore_failed and updated != recent:
+                    try:
+                        save_selection(initial_root, active.root, updated, known)
+                    except (OSError, ValueError):
+                        # The project is already committed and must not be retried.
+                        logger.warning('最近工作区列表未保存，已创建的会话不受影响。')
+                recent[:] = updated
             return action
 
         response.status_code = 201 if body.sync else 202

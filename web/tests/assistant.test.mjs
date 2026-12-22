@@ -11,7 +11,9 @@ const vite = await createServer({
 });
 const { canBePrimary, primarySession } = await vite.ssrLoadModule("/src/utils/primarySession.ts");
 const { creationOptions } = await vite.ssrLoadModule("/src/utils/delivery.ts");
-const { changeSession, createProject, sendDialog } = await vite.ssrLoadModule("/src/api/client.ts");
+const { changeSession, createProject, sendDialog, listWorkspaces, switchWorkspace } = await vite.ssrLoadModule("/src/api/client.ts");
+const { previewedSession } = await vite.ssrLoadModule("/src/utils/workspaces.ts");
+const { PathFields } = await vite.ssrLoadModule("/src/components/WorkspaceDialog.tsx");
 const { ModelDialog } = await vite.ssrLoadModule("/src/components/ModelPicker.tsx");
 const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 await vite.close();
@@ -35,6 +37,48 @@ const preview = {proposal: {summary: "调整标题", selected_members: [{instanc
   routes: [{instance_id: "writer", source: "role", binding: {backend: "custom_api", model: "copy", effort: "low"}}],
   context_key: "host", decision_refs: {}};
 const plan = {revision: 1, token: "once", snapshot: "abc", content: "修改按钮", write_scope: ["ui.ts"], dispatch_preview: preview};
+
+test("workspace previews are read-only and opening a saved workspace never creates a directory", async t => {
+  const path = "/repo/p + m";
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([url, init.method ?? "GET", init.body ? JSON.parse(init.body) : init.cache]);
+    return Response.json({workspace: "/repo", workspaces: [{path, session_count: 2}]});
+  });
+  assert.equal((await listWorkspaces()).workspaces[0].session_count, 2);
+  await listWorkspaces({sessions: true, workspace: path});
+  await listWorkspaces({sessions: true});
+  await switchWorkspace(path, false, true);
+  await switchWorkspace("new", true);
+  assert.deepEqual(calls, [
+    ["/api/workspaces", "GET", "no-store"],
+    ["/api/workspaces?include_sessions=true&workspace=%2Frepo%2Fp+%2B+m", "GET", "no-store"],
+    ["/api/workspaces?include_sessions=true", "GET", "no-store"],
+    ["/api/workspace", "POST", {workspace: path, create_if_missing: false, existing_only: true}],
+    ["/api/workspace", "POST", {workspace: "new", create_if_missing: true}],
+  ]);
+});
+
+test("opening a preview requires the same active session, even when IDs or titles are reused", () => {
+  const requested = {project_id: project.project_id, created_at: project.created_at, title: "原名称"};
+  const renamed = {...project, title: "新名称", is_primary: false};
+  assert.equal(previewedSession([renamed], requested), renamed);
+  for (const fields of [{session_state: "archived"}, {session_state: "trashed"}, {created_at: "replacement"},
+    {project_id: "different"}]) {
+    assert.equal(previewedSession([{...project, ...fields}], requested), undefined);
+  }
+  assert.equal(previewedSession([{...project, created_at: ""}], {...requested, created_at: ""}), undefined);
+});
+
+test("the directory picker shows all known paths including empty workspaces and duplicate names", () => {
+  const workspaces = Array.from({length: 13}, (_, i) => ({path: "/work/" + i + "/same-name", session_count: i}));
+  workspaces.push({path: "/unavailable", session_count: null});
+  const html = renderToStaticMarkup(createElement(PathFields, {path: "/work", create: false, expanded: true,
+    workspaces, setPath() {}, setCreate() {}}));
+  assert.match(html, /aria-label="所有工作区"/);
+  assert.equal(html.match(/same-name<\/option>/g)?.length, 13);
+  assert.match(html, /value="\/unavailable" disabled=""/);
+});
 
 test("only an active live session explicitly chosen by the workspace can be opened as primary", () => {
   for (const invalid of [{mode: "demo"}, {workspace_path: ""}, {created_at: ""}, {session_state: "archived"}, {session_state: "trashed"}]) {

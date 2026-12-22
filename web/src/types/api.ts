@@ -56,6 +56,18 @@ export interface WorkspaceBrowseResponse {
   entries: WorkspaceBrowseEntry[];
 }
 
+export interface WorkspaceSession {
+  project_id: string;
+  created_at: string;
+  title: string;
+}
+
+export interface WorkspaceEntry {
+  path: string;
+  session_count: number | null;
+  sessions?: WorkspaceSession[];
+}
+
 export type Phase =
   | "intake"
   | "planning"
@@ -737,6 +749,7 @@ export interface ConfigResponse {
   auto_delivery_enabled?: boolean;
   custom_api: Omit<CustomAPIConfigView, "masked_api_key"> & { masked_api_key?: string };
   default_workspace: string;
+  workspace_restore_failed?: boolean;
   recent_workspaces: string[];
   workspace: string;
   features?: FeatureSettings;

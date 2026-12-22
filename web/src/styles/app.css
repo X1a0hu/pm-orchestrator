@@ -31,6 +31,13 @@
   gap: var(--space-sm);
 }
 
+.workspace-notice {
+  background: var(--color-warning-soft);
+  border-bottom-color: var(--color-edge);
+}
+
+.workspace-notice .btn { flex: none; }
+
 .audit-trail {
   list-style: none;
   margin: 0;

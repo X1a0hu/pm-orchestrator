@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { browseWorkspaces } from "../api/client";
-import type { WorkspaceBrowseResponse } from "../types/api";
+import { useWorkspaces } from "../utils/workspaces";
+import type { WorkspaceBrowseResponse, WorkspaceEntry } from "../types/api";
 import { CloseIcon } from "./Icons";
 
 interface PathFieldsProps {
@@ -9,13 +10,17 @@ interface PathFieldsProps {
   create: boolean;
   setCreate: (create: boolean) => void;
   expanded?: boolean;
+  workspaces?: WorkspaceEntry[];
 }
 
-export function PathFields({ path, setPath, create, setCreate, expanded = false }: PathFieldsProps) {
+export function PathFields({ path, setPath, create, setCreate, expanded = false, workspaces = [] }: PathFieldsProps) {
   const [open, setOpen] = useState(expanded);
   const [folder, setFolder] = useState<WorkspaceBrowseResponse>();
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const known = new Set(workspaces.map(item => item.path));
+  const recent = folder?.recent_workspaces.filter(item => !known.has(item)) ?? [];
+  const picker = workspaces.length ? "所有工作区" : "最近工作区";
 
   useEffect(() => {
     if (!open) return;
@@ -54,10 +59,15 @@ export function PathFields({ path, setPath, create, setCreate, expanded = false 
         </label>
       </div>
       {open && <>
-        {folder && <select className="select" aria-label="最近工作区" value=""
+        {(folder || workspaces.length > 0) && <select className="select" aria-label={picker} value=""
           onChange={e => setPath(e.target.value)}>
-          <option value="" disabled>最近工作区</option>
-          {folder.recent_workspaces.map(item => <option key={item}>{item}</option>)}
+          <option value="" disabled>{picker}</option>
+          {workspaces.map(item => <option key={item.path} value={item.path} disabled={item.session_count === null}>
+            {item.path}{item.session_count === null ? " · 暂不可用" : ""}
+          </option>)}
+          {recent.length > 0 && <optgroup label="最近目录">
+            {recent.map(item => <option key={item}>{item}</option>)}
+          </optgroup>}
         </select>}
         <div className="folder-list" aria-busy={loading}>
           {loading ? "正在读取…" : error ? <span role="status">{error}</span> : folder && <>
@@ -80,7 +90,7 @@ export function PathFields({ path, setPath, create, setCreate, expanded = false 
 
 interface WorkspaceDialogProps {
   workspace: string;
-  onSwitch: (path: string, create: boolean) => Promise<void>;
+  onSwitch: (path: string, create: boolean, existing: boolean) => Promise<void>;
   onClose: () => void;
 }
 
@@ -90,6 +100,7 @@ export function WorkspaceDialog({ workspace, onSwitch, onClose }: WorkspaceDialo
   const [create, setCreate] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const {entries: workspaces} = useWorkspaces(workspace);
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
@@ -103,7 +114,7 @@ export function WorkspaceDialog({ workspace, onSwitch, onClose }: WorkspaceDialo
         e.preventDefault();
         setBusy(true);
         try {
-          await onSwitch(path, create);
+          await onSwitch(path, create, !create && workspaces.some(item => item.path === path));
           onClose();
         } catch (err) {
           setError(err instanceof Error ? err.message : "切换失败");
@@ -117,7 +128,8 @@ export function WorkspaceDialog({ workspace, onSwitch, onClose }: WorkspaceDialo
           </button>
         </div>
         <div className="dialog-body">
-          <PathFields {...{ path, setPath, create, setCreate }} expanded />
+          <span className="field-helper">工作台重启后会自动打开所选目录。历史会话保留在各自的工作区里。</span>
+          <PathFields {...{ path, setPath, create, setCreate, workspaces }} expanded />
           {error && <span role="alert" className="field-helper field-helper--error">{error}</span>}
         </div>
         <div className="dialog-foot">

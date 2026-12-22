@@ -45,6 +45,14 @@ test("planned assignees and previous consultants keep independent actions and mo
   assert.doesNotMatch(sidebar({...detail, running: true}), /待确认/);
 });
 
+test("all workspaces and current sessions have distinct sidebar controls and one search field", () => {
+  const navigation = {disabled: false, switching: null, browse() {}, open() {}};
+  const html = render(Sidebar, {projects: [project], roles: [], detail, selectedProjectId: "main",
+    activeBotId: "pm", activeView: "chat", skin: "midnight", engines, config, workspaceNavigation: navigation});
+  assert.match(html, /搜索工作区、会话或成员.*所有工作区.*刷新工作区列表.*打开其他工作区.*项目会话/s);
+  assert.equal(html.match(/type="search"/g)?.length, 1);
+});
+
 test("the board offers explicit project selection when the current conversation is unsent", () => {
   const html = render(CollaborationBoard, {detail: null, projects: [project,
     {...project, title: "旧项目", project_id: "old", session_state: "archived"}]});

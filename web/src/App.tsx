@@ -29,6 +29,7 @@ import { ModelDialog } from "./components/ModelPicker";
 import { defaultHarness } from "./utils/format";
 import { readPreference, savePreference } from "./utils/preferences";
 import { primarySession } from "./utils/primarySession";
+import { previewedSession } from "./utils/workspaces";
 import { currentOrders } from "./utils/progress";
 import { RightDrawer } from "./components/RightDrawer";
 import { Sidebar, type ActiveView } from "./components/Sidebar";
@@ -44,6 +45,7 @@ import type {
   ProjectSummary,
   RoleManifest,
   SessionChange,
+  WorkspaceSession,
 } from "./types/api";
 
 function clearSessionUrlParams() {
@@ -204,6 +206,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   }, [config?.workspace, refreshEngines]);
 
   const [switchOpen, setSwitchOpen] = useState(false);
+  const [switching, setSwitching] = useState<string | null>(null);
+  const [hasDraft, setHasDraft] = useState(false);
+  const switchDisabled = actionBusy || bootLoading || switching !== null;
   const generation = useRef(0);
   const sync = useRef<ReturnType<typeof projectSync> | null>(null);
   const listVersion = useRef(0);
@@ -261,7 +266,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     clearSessionUrlParams();
   }, []);
 
-  const loadWorkspaceMeta = useCallback(async (openAssistant = false) => {
+  const loadWorkspaceMeta = useCallback(async (openAssistant = false, expected?: string, requested?: WorkspaceSession) => {
     const version = generation.current;
     const [cfg, roleList, projectList] = await Promise.all([
       getConfig(),
@@ -271,13 +276,50 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     if (version !== generation.current) return [];
     setConfig(cfg);
     setRoles(roleList);
-    if (openAssistant) {
+    if (expected && expected !== cfg.workspace) throw new Error("工作区已在别处切换，请刷新后重试。");
+    if (requested) {
+      // IDs are only unique inside one database. Never open a replacement
+      // session, or silently substitute the primary, after a stale preview.
+      const match = previewedSession(projectList, requested);
+      if (!match) throw new Error("这段会话已变更，请从当前工作区重新选择。");
+      setSelectedProjectId(match.project_id);
+    } else if (openAssistant) {
       setSelectedProjectId(primarySession(projectList, cfg)?.project_id ?? null);
       setActiveView("chat");
       setActiveBotId("pm");
     }
     return projectList;
   }, [reloadProjects]);
+
+  async function changeWorkspace(path: string, create: boolean, existing: boolean, session?: WorkspaceSession) {
+    if (switchDisabled) return;
+    if (hasDraft && !window.confirm("切换工作区会清空未发送的草稿和附件。继续切换吗？")) return;
+    setSwitching(path);
+    try {
+      const cfg = await switchWorkspace(path, create, existing);
+      generation.current++;
+      listVersion.current++;
+      selectProject(null);
+      setConfig(cfg);
+      setProjects([]);
+      setCreatedPrimaryId(null);
+      setRoles([]);
+      setDrawerOpen(false);
+      setBootLoading(true);
+      setErrorMessage("");
+      try {
+        await loadWorkspaceMeta(true, cfg.workspace, session);
+      } catch (err) {
+        // The switch has already committed. Show reload errors in the new
+        // workspace instead of suggesting that the user retry the switch.
+        setErrorMessage(err instanceof Error ? err.message : "工作区已切换，会话列表加载失败。");
+      } finally {
+        setBootLoading(false);
+      }
+    } finally {
+      setSwitching(null);
+    }
+  }
 
   const refreshAll = useCallback(async () => {
     const version = generation.current;
@@ -431,6 +473,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         onOpenMobile={openSidebar}
         skin={skin}
         config={config}
+        workspaceNavigation={{disabled: switchDisabled, switching,
+          open: (path, session) => changeWorkspace(path, false, true, session),
+          browse: () => { setMobileSidebarOpen(false); setSwitchOpen(true); }}}
         roles={roles}
         projects={projects}
         selectedProjectId={selectedProjectId}
@@ -463,6 +508,12 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               {errorMessage ? "重连" : "刷新列表"}
             </button>
           </div>
+        ) : config?.workspace_restore_failed ? (
+          <div className="error-strip workspace-notice" role="status">
+            <span>未能恢复上次的工作区，已打开启动目录。切回原工作区可查看历史会话。</span>
+            <button type="button" className="btn" disabled={switchDisabled}
+              onClick={() => setSwitchOpen(true)}>选择工作区</button>
+          </div>
         ) : null}
 
         {bootLoading || waitingForProject ? (
@@ -492,9 +543,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               activeBotId={activeBotId}
               drawerOpen={drawerOpen}
               streamConnected={streamConnected}
-              busy={actionBusy}
-              switchDisabled={actionBusy || bootLoading}
+              busy={actionBusy || switching !== null}
+              switchDisabled={switchDisabled}
               onSwitchWorkspace={() => setSwitchOpen(true)}
+              onDraftChange={setHasDraft}
               onOpenSettings={role => setModelTarget({role, projectId: detail?.view.project_id})}
               onConfigureEngines={() => setSettingsOpen(true)}
               onOpenMobileSidebar={openSidebar}
@@ -566,18 +618,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       {switchOpen && config && <WorkspaceDialog
         workspace={config.workspace}
         onClose={() => setSwitchOpen(false)}
-        onSwitch={async (path, create) => {
-          const cfg = await switchWorkspace(path, create);
-          generation.current++;
-          listVersion.current++;
-          setConfig(cfg);
-          setProjects([]);
-          setCreatedPrimaryId(null);
-          setRoles([]);
-          selectProject(null);
-          await loadWorkspaceMeta(true);
-          setErrorMessage("");
-        }}
+        onSwitch={changeWorkspace}
       />}
       <NewProjectDialog
         key={"new-project:" + config?.workspace}
