@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { ProjectDetailResponse } from "../types/api";
-import { statusLabel } from "../utils/format";
+import { memberLabel, statusLabel } from "../utils/format";
 import { MenuIcon } from "./Icons";
 
 interface SpecViewProps {
@@ -32,7 +32,7 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
     : [];
 
   return (
-    <section className="main-stage" aria-label="统一方案与跨角色接口契约">
+    <section className="main-stage review-page" aria-label="统一方案与跨角色接口契约">
       <header className="stage-header">
         <div className="stage-header-left">
           <button
@@ -47,7 +47,7 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
             <span className="stage-title">方案与契约</span>
             <span className="stage-subtitle">
               {activeSpec
-                ? `UnifiedSpec v${activeSpec.version} · ${statusLabel(activeSpec.status)}`
+                ? `统一方案 v${activeSpec.version} · ${statusLabel(activeSpec.status)}`
                 : "尚无统一规格方案"}
             </span>
           </div>
@@ -66,7 +66,7 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
             <div className="panel-card panel-card-pad">
               <h1 className="page-title">尚未生成统一规格方案</h1>
               <p className="page-desc">
-                完成需求澄清与成员提案汇总后，带版本的 UnifiedSpec、定向签核意见与正常/异常接口契约将在此呈现。
+                完成需求澄清与成员提案汇总后，这里会显示各版方案、评审意见和接口约定。
               </p>
             </div>
           ) : (
@@ -74,7 +74,7 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
               <div className="page-head">
                 <div>
                   <h1 className="page-title">
-                    UnifiedSpec v{activeSpec.version}
+                    统一方案 v{activeSpec.version}
                   </h1>
                   <p className="page-desc">{activeSpec.summary}</p>
                 </div>
@@ -128,30 +128,36 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
 
               <div className="panel-card">
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table record-table">
                     <thead>
                       <tr>
-                        <th>条款</th>
-                        <th>负责人</th>
-                        <th>定向评审者</th>
-                        <th>内容</th>
-                        <th>关联验收项</th>
+                        <th scope="col">条款</th>
+                        <th scope="col">负责人</th>
+                        <th scope="col">定向评审者</th>
+                        <th scope="col">内容</th>
+                        <th scope="col">关联验收项</th>
                       </tr>
                     </thead>
                     <tbody>
                       {activeSpec.clauses.map((clause) => (
                         <tr key={clause.clause_id}>
-                          <td className="mono">{clause.clause_id}</td>
-                          <td className="mono-xs">{clause.owner_instance_id}</td>
-                          <td className="mono-xs">
-                            {clause.required_reviewers.join(", ") || "无"}
+                          <td data-label="条款" className="mono"><div>{clause.clause_id}</div></td>
+                          <td data-label="负责人" className="mono-xs"><div>{clause.owner_instance_id}</div></td>
+                          <td data-label="定向评审者" className="mono-xs">
+                            <div>
+                              {clause.required_reviewers.join(", ") || "无"}
+                            </div>
                           </td>
-                          <td>
-                            <div>{clause.title}</div>
-                            <div className="stage-subtitle">{clause.details}</div>
+                          <td data-label="内容">
+                            <div>
+                              <div>{clause.title}</div>
+                              <div className="stage-subtitle">{clause.details}</div>
+                            </div>
                           </td>
-                          <td className="mono-xs">
-                            {clause.related_criteria_ids.join(", ") || "无"}
+                          <td data-label="关联验收项" className="mono-xs">
+                            <div>
+                              {clause.related_criteria_ids.join(", ") || "无"}
+                            </div>
                           </td>
                         </tr>
                       ))}
@@ -163,14 +169,14 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
               {reviews.length > 0 ? (
                 <div className="panel-card">
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>评审成员</th>
-                          <th>条款</th>
-                          <th>决定</th>
-                          <th>依据 / 冲突点</th>
-                          <th>解除条件</th>
+                          <th scope="col">评审成员</th>
+                          <th scope="col">条款</th>
+                          <th scope="col">决定</th>
+                          <th scope="col">依据 / 冲突点</th>
+                          <th scope="col">解除条件</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -184,37 +190,39 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
                                   : "row--minus"
                               }
                             >
-                              <td>
-                                <div className="mono-xs">
-                                  {review.reviewer_instance_id}
-                                </div>
-                                <div className="stage-subtitle">
-                                  {review.role_id}
+                              <td data-label="评审成员">
+                                <div>
+                                  {memberLabel(review.role_id, review.reviewer_instance_id)}
+                                  <div className="stage-subtitle mono-xs">{review.reviewer_instance_id}</div>
                                 </div>
                               </td>
-                              <td className="mono-xs">{fb.clause_id}</td>
-                              <td>
-                                <span
-                                  className={
-                                    fb.decision === "approve"
-                                      ? "chip chip--ok"
-                                      : "chip chip--bad"
-                                  }
-                                >
-                                  {fb.decision === "approve"
-                                    ? "同意签核"
-                                    : "提出异议"}
-                                </span>
+                              <td data-label="条款" className="mono-xs"><div>{fb.clause_id}</div></td>
+                              <td data-label="决定">
+                                <div>
+                                  <span
+                                    className={
+                                      fb.decision === "approve"
+                                        ? "chip chip--ok"
+                                        : "chip chip--bad"
+                                    }
+                                  >
+                                    {fb.decision === "approve"
+                                      ? "同意签核"
+                                      : "提出异议"}
+                                  </span>
+                                </div>
                               </td>
-                              <td>
-                                <div>{fb.basis_or_conflict}</div>
-                                {fb.consequence ? (
-                                  <div className="stage-subtitle">
-                                    后果：{fb.consequence}
-                                  </div>
-                                ) : null}
+                              <td data-label="依据 / 冲突点">
+                                <div>
+                                  <div>{fb.basis_or_conflict}</div>
+                                  {fb.consequence ? (
+                                    <div className="stage-subtitle">
+                                      后果：{fb.consequence}
+                                    </div>
+                                  ) : null}
+                                </div>
                               </td>
-                              <td>{fb.resolution_condition || "已满足"}</td>
+                              <td data-label="解除条件"><div>{fb.resolution_condition || "已满足"}</div></td>
                             </tr>
                           ))
                         )}
@@ -294,18 +302,18 @@ export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
               {sharedEntries.length > 0 ? (
                 <div className="panel-card">
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>共享文件路径</th>
-                          <th>唯一写入负责人</th>
+                          <th scope="col">共享文件路径</th>
+                          <th scope="col">唯一写入负责人</th>
                         </tr>
                       </thead>
                       <tbody>
                         {sharedEntries.map(([path, owner]) => (
                           <tr key={path}>
-                            <td className="mono-xs">{path}</td>
-                            <td className="mono-xs">{owner}</td>
+                            <td data-label="共享文件路径" className="mono-xs"><div>{path}</div></td>
+                            <td data-label="唯一写入负责人" className="mono-xs"><div>{owner}</div></td>
                           </tr>
                         ))}
                       </tbody>

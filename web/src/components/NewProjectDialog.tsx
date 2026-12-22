@@ -204,7 +204,11 @@ export function NewProjectDialog({
         </button>
       </div>
 
-      <form onSubmit={handleSubmit} aria-busy={submitting}>
+      <form onSubmit={handleSubmit} aria-busy={submitting} onKeyDown={event => {
+        // A path or model input can otherwise submit the delivery form implicitly.
+        if (workflow === "auto" && deliveryEnabled && event.key === "Enter" && event.target instanceof HTMLInputElement &&
+          !event.nativeEvent.isComposing) event.preventDefault();
+      }}>
         <div className="dialog-body" inert={submitting}>
           {open && mode === "live" && <PathFields {...{ path, setPath, create, setCreate }} />}
           {mode === "demo" ? (
@@ -268,7 +272,7 @@ export function NewProjectDialog({
               <div className="dialog-modes" role="group" aria-label="会话方式">
                 <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>先规划</button>
                 <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>只对话</button>
-                {deliveryEnabled && <button type="button" aria-pressed={workflow === "auto"}
+                {deliveryEnabled && <button type="button" className="auto-mode" aria-pressed={workflow === "auto"}
                   onClick={() => setWorkflow("auto")}>自动交付</button>}
               </div>
               <span className="field-helper">
@@ -306,7 +310,7 @@ export function NewProjectDialog({
           </button>
           <button
             type="submit"
-            className="btn btn--primary"
+            className={workflow === "auto" && deliveryEnabled ? "btn btn--delivery" : "btn btn--primary"}
             disabled={submitting}
           >
             {submitting ? "正在创建…" : mode === "demo" ? "启动演示" :

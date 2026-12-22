@@ -45,8 +45,8 @@ export function defaultHarness(data: HarnessesResponse | null): ProjectHarnessCo
   };
 }
 
-export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "",
-                           routingTier?: RoutingTier | null) {
+export function modelDisplay(data: HarnessesResponse | null, config: ProjectHarnessConfig, role = "", instance = "",
+                             routingTier?: RoutingTier | null) {
   const binding = config.role_bindings[instance] ?? config.role_bindings[role] ??
     (routingTier && config.tier_bindings?.[routingTier]);
   const backend = binding?.backend ?? config.default_backend;
@@ -57,7 +57,12 @@ export function modelLabel(data: HarnessesResponse | null, config: ProjectHarnes
   const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const effortLabel = cap && effort && levels.indexOf(cap) < levels.indexOf(effort) ? "角色上限 " + cap : effort;
   const tier = (binding ? binding.service_tier : config.default_service_tier) ?? engine?.default_service_tier;
-  return [engines[backend], model, effortLabel, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
+  const full = [engines[backend], model, effortLabel, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
+  return {full, short: model || engines[backend]};
+}
+
+export function modelLabel(...args: Parameters<typeof modelDisplay>) {
+  return modelDisplay(...args).full;
 }
 
 const activity: Record<string, string> = {
@@ -257,7 +262,7 @@ export const ROLE_LABELS: Record<string, string> = {
 };
 
 export function roleLabel(roleId: string): string {
-  return ROLE_LABELS[roleId] ?? roleId;
+  return Object.hasOwn(ROLE_LABELS, roleId) ? ROLE_LABELS[roleId] : roleId;
 }
 
 export function memberLabel(roleId: string, instanceId?: string): string {
@@ -274,7 +279,7 @@ export function memberLabel(roleId: string, instanceId?: string): string {
     "implementer-fullstack": "全栈开发",
   };
   const lowered = instanceId.toLowerCase();
-  if (aliases[lowered]) {
+  if (Object.hasOwn(aliases, lowered)) {
     return aliases[lowered];
   }
   if (instanceId.includes("@")) {
@@ -286,10 +291,10 @@ export function memberLabel(roleId: string, instanceId?: string): string {
     if (/^\d+$/.test(suffix)) {
       return suffix === "1" || suffix === "01" ? base : `${base} ${Number(suffix)}号`;
     }
-    if (aliases[suffix.toLowerCase()]) {
+    if (Object.hasOwn(aliases, suffix.toLowerCase())) {
       return aliases[suffix.toLowerCase()];
     }
     return `${base}（${suffix}）`;
   }
-  return ROLE_LABELS[lowered] ?? instanceId;
+  return Object.hasOwn(ROLE_LABELS, lowered) ? ROLE_LABELS[lowered] : instanceId;
 }

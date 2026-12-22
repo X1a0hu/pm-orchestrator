@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ProjectDetailResponse, WorkOrder } from "../types/api";
-import { shortHash, statusLabel } from "../utils/format";
+import { memberLabel, roleLabel, shortHash, statusLabel } from "../utils/format";
 import { TaskContent } from "./TaskContent";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon, PlusIcon } from "./Icons";
@@ -61,9 +61,21 @@ export function WorkOrdersView({
 
   const submissions = (detail?.deliverables ?? []).filter(d => d.order_id === activeOrder?.order_id).reverse();
   const latestDeliverable = submissions[0];
+  const detailPanel = useRef<HTMLDivElement>(null);
+
+  function inspect(id: string) {
+    setSelectedOrderId(id);
+    requestAnimationFrame(() => {
+      const panel = detailPanel.current;
+      if (panel && panel.getBoundingClientRect().top > window.innerHeight * .7) {
+        panel.scrollIntoView({block: "start"});
+        panel.focus({preventScroll: true});
+      }
+    });
+  }
 
   return (
-    <section className="main-stage" aria-label="工单与进度总览">
+    <section className="main-stage review-page orders-page" aria-label="工单与进度总览">
       <header className="stage-header">
         <div className="stage-header-left">
           <button
@@ -79,7 +91,7 @@ export function WorkOrdersView({
             <span className="stage-subtitle">
               {detail
                 ? `${detail.view.project_id} · 共 ${orders.length} 张工单`
-                : "选择或新建项目查看工单执行进度"}
+                : "选择会话查看工单执行进度"}
             </span>
           </div>
         </div>
@@ -90,7 +102,7 @@ export function WorkOrdersView({
             onClick={onOpenNewDialog}
           >
             <PlusIcon size={14} />
-            <span>新建项目</span>
+            <span>新建任务</span>
           </button>
         </div>
       </header>
@@ -99,11 +111,11 @@ export function WorkOrdersView({
         <div className="page-inner">
           <div className="page-head">
             <div>
-              <h1 className="page-title">工单执行面板</h1>
+              <h1 className="page-title">本次分工</h1>
               <p className="page-desc">
                 {detail
                   ? detail.brief?.summary ?? detail.view.user_request
-                  : "每个交付物分配唯一负责人，严格受 write_scope 与共享文件归属约束。"}
+                  : "在这里查看每项任务的负责人、写入范围和交付进度。"}
               </p>
             </div>
             <div className="segment-row" role="group" aria-label="按状态筛选">
@@ -133,7 +145,7 @@ export function WorkOrdersView({
             <div className="panel-card panel-card-pad">
               <p className="page-desc">
                 {!detail
-                  ? "当前暂无打开的项目，点击右上角“新建项目”即可启动。"
+                  ? "从侧栏选择会话，或点右上角的「新建任务」。"
                   : orders.length === 0
                   ? "方案尚未锁定，完成澄清与签核后会在此生成工单列表。"
                   : "当前状态下没有匹配工单。"}
@@ -142,11 +154,11 @@ export function WorkOrdersView({
           ) : (
             <div className="panel-card">
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table order-table">
                   <thead>
                     <tr>
-                      <th>成员实例</th>
-                      <th>角色</th>
+                      <th>任务成员</th>
+                      <th>工单编号</th>
                       <th>状态</th>
                       <th>验收项</th>
                       <th>返工</th>
@@ -164,34 +176,31 @@ export function WorkOrdersView({
                               ? "is-selectable is-selected"
                               : "is-selectable"
                           }
-                          onClick={() => setSelectedOrderId(order.order_id)}
+                          onClick={() => inspect(order.order_id)}
                         >
                           <td>
-                            <div className="activity-order-main">
-                              <BotAvatar
-                                roleId={order.role_id}
-                                instanceId={order.instance_id}
-                                size={22}
-                              />
-                              <div>
-                                <div className="mono">{order.instance_id}</div>
-                                <div className="mono-xs">{order.order_id}</div>
-                              </div>
-                            </div>
+                            <button type="button" className="order-member" title={order.order_id}
+                              aria-controls="order-detail" aria-pressed={selected}>
+                              <BotAvatar roleId={order.role_id} instanceId={order.instance_id} size={30}/>
+                              <span>
+                                <strong>{memberLabel(order.role_id, order.instance_id)}</strong>
+                                <small>{order.instance_id} · v{order.spec_version}</small>
+                              </span>
+                            </button>
                           </td>
-                          <td>{order.role_id}</td>
+                          <td title={order.order_id} className="mono-xs">{shortHash(order.order_id)}</td>
                           <td>
                             <span className={chipClass(order.status)}>
                               {statusLabel(order.status)}
                             </span>
                           </td>
-                          <td className="mono-xs">
+                          <td className="mono-xs" data-label="验收项">
                             {order.criteria_ids.join(", ") || "无"}
                           </td>
-                          <td className="mono">
+                          <td className="mono" data-label="返工">
                             {order.rework_count}/{order.max_reworks}
                           </td>
-                          <td className="mono-xs">
+                          <td className="mono-xs" data-label="写入范围">
                             {order.write_scope.length > 0
                               ? order.write_scope.join(", ")
                               : "只读"}
@@ -206,25 +215,33 @@ export function WorkOrdersView({
           )}
 
           {activeOrder ? (
-            <div className="panel-card panel-card-pad">
+            <div className="panel-card panel-card-pad" id="order-detail" tabIndex={-1} ref={detailPanel}>
               <div className="page-head">
                 <div>
                   <h2 className="ask-card-title">
-                    工单详情 · {activeOrder.instance_id}
+                    工单详情 · {memberLabel(activeOrder.role_id, activeOrder.instance_id)}
                   </h2>
-
+                  <span className="mono-xs">{activeOrder.order_id}</span>
                 </div>
                 <button
                   type="button"
                   className="btn"
                   onClick={() => onInspectBot(activeOrder.instance_id)}
                 >
-                  打开成员轨迹与档案
+                  查看成员记录
                 </button>
               </div>
 
               {detail && <TaskContent detail={detail} order={activeOrder}/>}
               <dl className="approval-detail-box">
+                <div className="approval-kv">
+                  <dt>执行成员与角色</dt>
+                  <dd>{activeOrder.instance_id} · {roleLabel(activeOrder.role_id)}</dd>
+                </div>
+                <div className="approval-kv">
+                  <dt>已返工 / 上限</dt>
+                  <dd>{activeOrder.rework_count} / {activeOrder.max_reworks}</dd>
+                </div>
                 <div className="approval-kv">
                   <dt>规格版本与基准快照</dt>
                   <dd className="mono-xs">

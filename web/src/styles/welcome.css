@@ -1,0 +1,72 @@
+.conversation-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.conversation-body.is-empty {
+  overflow-y: auto;
+  align-items: center;
+  justify-content: safe center;
+  gap: 22px;
+  padding: 30px var(--gutter) max(50px, 9dvh);
+}
+.is-empty > * { width: min(100%, 698px); flex: none; }
+.chat-intro {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 9px;
+}
+.chat-intro .team-portrait { margin-bottom: 9px; }
+.chat-intro h1 { font-size: clamp(23px, 4cqi, 29px); font-weight: 650; line-height: 1.4; letter-spacing: -.03em; }
+.chat-intro p { color: var(--color-ink-secondary); font-size: 14px; text-wrap: balance; line-height: 1.75; }
+.continue-chat, .starter-actions button, .starter-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  background: transparent;
+  color: var(--color-ink-secondary);
+  border-radius: 10px;
+  border: 1px solid var(--color-edge-strong);
+  cursor: pointer;
+  font-size: 13px;
+}
+.continue-chat { color: var(--color-accent-text); border: 0; padding: 6px 10px; }
+.starter-actions { display: flex; justify-content: center; flex-wrap: wrap; gap: 9px; }
+.starter-actions button { padding: 8px 13px; border-radius: 24px; }
+.starter-actions button > svg:first-child, .starter-card > svg:first-child { color: var(--color-accent-text); }
+.starter-actions button:disabled, .starter-card:disabled { opacity: .55; cursor: default; }
+.starter-actions button[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.starter-actions button[aria-expanded=true] { color: var(--color-accent-text); background: var(--color-accent-soft); }
+:is(.continue-chat,.starter-actions button,.starter-card):hover:not(:disabled) {
+  background: var(--color-raised);
+  color: var(--color-ink);
+}
+.starter-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
+.starter-actions + .starter-grid { margin-top: 16px; }
+.starter-card { gap: 12px; padding: 13px 15px; text-align: left; border-color: var(--color-edge); }
+.starter-card > span { display: grid; gap: 3px; color: var(--color-ink-secondary); font-size: 12px; }
+.starter-card > svg { flex: none; }
+.starter-card > svg:last-child { margin-left: auto; color: var(--color-ink-tertiary); }
+.starter-card strong { font-size: 14px; font-weight: 550; color: var(--color-ink); }
+@container (max-width: 540px) {
+  .conversation-body.is-empty { gap: 15px; padding-block: 16px max(28px, env(safe-area-inset-bottom)); }
+  .chat-intro { gap: 7px; }
+  .chat-intro p { font-size: 13px; }
+  .starter-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 334px; margin: auto; }
+  .starter-actions button { justify-content: center; padding: 10px 6px; }
+  .starter-grid { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+  .starter-card { padding: 9px 12px; }
+}
+@media (max-height: 630px) {
+  .conversation-body.is-empty { padding-block: 12px; gap: 14px; }
+  .chat-intro .team-portrait { display: none; }
+  .chat-intro h1 { font-size: 20px; }
+}
+@media (max-height: 460px) {
+  .conversation-body.is-empty { justify-content: flex-start; }
+  .conversation-body.is-empty .chat-intro:has(p) { display: none; }
+  .is-empty > .starters:has(.starter-grid:only-child) { order: 1; }
+}

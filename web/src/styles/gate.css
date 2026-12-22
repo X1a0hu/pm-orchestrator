@@ -1,0 +1,68 @@
+.token-page {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  place-items: center;
+  position: relative;
+  height: 100dvh;
+  overflow: auto;
+  padding: 84px 22px;
+  background: var(--color-app);
+  color: var(--color-ink);
+}
+.gate-top {
+  position: absolute;
+  inset: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px clamp(18px, 3vw, 36px);
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -.02em;
+}
+.gate-top .icon-btn { margin-left: auto; height: 38px; width: 38px; }
+.token-card {
+  min-width: 0;
+  position: relative;
+  isolation: isolate;
+  width: min(100%, 348px);
+  text-align: center;
+}
+.token-page::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(circle, var(--color-edge-strong) .8px, transparent 1px) center / 19px 19px;
+  mask-image: radial-gradient(ellipse 420px 210px at 50% calc(50% - 122px), #000 10%, transparent);
+}
+.token-card .team-portrait { margin: 0 auto 18px; }
+.token-card h1 { font-size: 28px; letter-spacing: -.035em; font-weight: 650; }
+.token-card p { margin: 7px 0 32px; color: var(--color-ink-secondary); }
+.token-card [role="alert"] { margin-top: 10px; color: var(--color-danger); overflow-wrap: anywhere; }
+.token-card .btn { width: 100%; height: 46px; gap: 10px; margin-top: 14px; font-size: 14px; font-weight: 600; }
+.token-field {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-left: 14px;
+  border: 1px solid var(--color-composer-ring);
+  border-radius: var(--radius-sm);
+  background: var(--color-composer);
+  color: var(--color-ink-tertiary);
+  box-shadow: var(--shadow-subtle);
+}
+.token-field:focus-within { border-color: var(--color-focus); box-shadow: 0 0 0 3px var(--color-accent-soft); }
+.token-field input {
+  flex: 1;
+  min-width: 0;
+  height: 46px;
+  font-size: 16px;
+  background: transparent;
+  color: var(--color-ink);
+  border: none;
+  outline: none;
+}
+.token-field input::placeholder { font-size: 14px; color: var(--color-ink-tertiary); }
+.token-field button { background: none; color: inherit; border: none; cursor: pointer; padding: 14px; }
+.token-field button:hover { color: var(--color-ink); }

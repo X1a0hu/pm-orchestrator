@@ -104,7 +104,8 @@ function FlowMap({data, member, workOrdersEnabled, onFocus}: {
               <strong>{name(center)}</strong>
               <small>{member ? "查看全部" : "项目经理"}</small>
             </button>
-            <svg className="flow-links" style={{height: ids.length * 64}} viewBox={`0 0 100 ${ids.length * 64}`} preserveAspectRatio="none" aria-hidden="true">
+            <svg className="flow-links" style={{height: `calc(${ids.length} * var(--flow-row-size))`}}
+              viewBox={`0 0 100 ${ids.length * 64}`} preserveAspectRatio="none" aria-hidden="true">
               {ids.map((id, i) => {
                 const y = 32 + 64 * i;
                 const mid = ids.length * 32;
@@ -253,7 +254,7 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
       <div><ListChecks size={16} />{workOrdersEnabled ? "本轮已提交" : "本轮已完成"}<strong>{done.size}<small> / {active.length}</small></strong></div>
       <div data-alert={!!needsAttention}><CircleAlert size={16} />{workOrdersEnabled ? (paused.length ? "待处理工单" : "受阻工单") : "异常任务"}<strong>{needsAttention}</strong></div>
     </div>
-    <aside className="board-insight" aria-label="当前协作状态">
+    <section className="board-insight" aria-label="当前协作状态">
       <div className="board-insight-title">
         <GitPullRequestArrow size={16} /><strong>{insight}</strong>
         <button className="board-link" onClick={showChat ? onApproval : onOrders}>
@@ -269,7 +270,7 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
       {workOrdersEnabled && waiting.map(({order, upstream}) => <p key={order.order_id}>{name(order.instance_id)} 等待 {
         upstream.filter(u => !u.submitted || u.awaitingReply).map(u => name(u.id) +
           (u.awaitingReply ? "答复求助" : "提交工单")).join("、")}</p>)}
-    </aside>
+    </section>
     <div className="board-grid">
       <FlowMap data={data} member={member} workOrdersEnabled={workOrdersEnabled} onFocus={(member, target) => setFocus({member, target})} />
       <ActivityFeed key={JSON.stringify([member, target])} data={data} member={member} target={target}
@@ -280,6 +281,7 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
 
 export function CollaborationBoard({detail, features, projects, connected, onMenu, onNew, onChat, onOrders, onApproval, onSelect, onGrant}: BoardProps) {
   const workOrdersEnabled = features?.work_orders_enabled ?? true;
+  const active = projects.filter(p => p.session_state === "active");
   return <section className="main-stage collaboration-board" aria-label="智能看板">
     <header className="stage-header">
       <div className="stage-header-left">
@@ -288,23 +290,24 @@ export function CollaborationBoard({detail, features, projects, connected, onMen
         {detail && <span role="status" className={connected ? "board-online" : "board-offline"}>
           <Radio size={14} />{connected ? "实时同步" : "实时连接中…"}</span>}
       </div>
-      {detail && <button className="btn" onClick={onChat}><ArrowLeft size={14} />返回对话</button>}
+      <button type="button" className="btn" onClick={onChat}><ArrowLeft size={14} />返回对话</button>
     </header>
     <div className="page-scroll">
       <div className="page-inner">
+        {(detail || active.length > 0) && <div className="board-session">
+          <select className="select" aria-label="切换看板会话" value={detail?.view.project_id ?? ""} onChange={e => onSelect(e.target.value)}>
+            {!detail && <option value="" disabled>选择会话</option>}
+            {active.map(p =>
+              <option key={p.project_id} value={p.project_id}>{p.title || p.user_request.slice(0, 72) || p.project_id} · {p.mode === "demo" ? "离线演示" : p.workspace_path.split("/").pop()}</option>)}
+          </select>
+          {detail && <span className="chip">{statusLabel(detail.view.status)}</span>}
+        </div>}
         {detail ? <>
-          <div className="board-session">
-            <select className="select" aria-label="切换看板会话" value={detail.view.project_id} onChange={e => onSelect(e.target.value)}>
-              {projects.filter(p => p.session_state === "active").map(p =>
-                <option key={p.project_id} value={p.project_id}>{p.title || p.user_request.slice(0, 72) || p.project_id} · {p.mode === "demo" ? "离线演示" : p.workspace_path.split("/").pop()}</option>)}
-            </select>
-            <span className="chip">{statusLabel(detail.view.status)}</span>
-          </div>
           {workOrdersEnabled && <ReworkCard detail={detail} onGrant={onGrant} />}
           <BoardContent detail={detail} workOrdersEnabled={workOrdersEnabled} onOrders={onOrders} onApproval={onApproval} />
         </> : <div className="board-empty">
-          <Network size={32} /><h2>还没有可查看的会话</h2>
-          <p>新建会话后，即可在这里追踪 PM 和各成员的协作。</p>
+          <Network size={32} /><h2>{active.length ? "选择要查看的会话" : "还没有可查看的会话"}</h2>
+          <p>{active.length ? "从上方选择会话，查看成员分工和交接记录。" : "新建会话后，即可在这里追踪 PM 和各成员的协作。"}</p>
           <button className="btn btn--primary" onClick={onNew}>新建会话</button>
         </div>}
       </div>

@@ -1,5 +1,6 @@
 import { criterionLabel, staleReview, verificationLabel } from "../utils/verification";
 import { useState } from "react";
+import { Activity, ClipboardCheck, PanelRightClose, PanelsTopLeft } from "lucide-react";
 import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import {
   activityLabel,
@@ -13,7 +14,6 @@ import { currentOrders } from "../utils/progress";
 import { deliveryInfo } from "../utils/delivery";
 import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
-import { CloseIcon } from "./Icons";
 import { ProjectMemory } from "./ProjectMemory";
 import { UsagePanel } from "./UsagePanel";
 import { EarlierHistory } from "./EarlierHistory";
@@ -53,14 +53,14 @@ export function RightDrawer({
   return (
     <aside className="right-drawer" aria-label="项目实时检查器抽屉">
       <div className="drawer-header">
-        <span className="drawer-title">项目实时检查器</span>
+        <span className="drawer-title"><PanelsTopLeft size={17} aria-hidden/>项目检查器</span>
         <button
           type="button"
           className="icon-btn"
           aria-label="关闭抽屉"
           onClick={onClose}
         >
-          <CloseIcon size={15} />
+          <PanelRightClose size={17} />
         </button>
       </div>
 
@@ -83,7 +83,7 @@ export function RightDrawer({
                 aria-pressed={section === "overview"}
                 onClick={() => setSection("overview")}
               >
-                {workOrdersEnabled ? "交付与工单" : "交付概览"}
+                <ClipboardCheck size={15}/>{workOrdersEnabled ? "交付与工单" : "交付概览"}
               </button>
               <button
                 type="button"
@@ -91,7 +91,7 @@ export function RightDrawer({
                 aria-pressed={section === "timeline"}
                 onClick={() => setSection("timeline")}
               >
-                事件流 ({detail.events.at(-1)?.seq ?? 0})
+                <Activity size={15}/>事件流 ({detail.events.at(-1)?.seq ?? 0})
               </button>
             </div>
 
@@ -103,7 +103,8 @@ export function RightDrawer({
 
             {section === "timeline" ? (
               <div className="drawer-card">
-                <span className="drawer-section-label">持久化审计事件流</span>
+                <span className="drawer-section-label">审计记录</span>
+                {!detail.events.length && <p className="field-helper">暂无事件</p>}
                 <ol className="audit-trail">
                   {detail.events.filter(ev => ev.seq > (detail.history?.event_offset ?? 0)).reverse().map((ev) => (
                     <li key={ev.seq} className="audit-item">

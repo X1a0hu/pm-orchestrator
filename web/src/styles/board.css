@@ -75,9 +75,12 @@
 .board-empty h2 { font-size: 17px; color: var(--color-ink); }
 
 .flow-canvas {
+  --flow-row-size: 64px;
+  --flow-inset: 14px;
   border-block: 1px solid var(--color-edge);
-  padding: 14px 18px;
-  max-height: max(300px, 55dvh);
+  padding: var(--flow-inset) 18px;
+  /* Keep the full seven-member demo in the page's normal scroll on narrow screens. */
+  max-height: max(calc(7 * var(--flow-row-size) + 2 * var(--flow-inset) + 2px), 55dvh);
   overflow-y: auto;
   background: radial-gradient(var(--color-edge-strong) 0.8px, transparent 1px) 0 0 / 15px 15px var(--color-panel);
 }
@@ -96,7 +99,7 @@
   stroke-width: 1.5;
   opacity: .65;
 }
-.flow-row { height: 64px; display: flex; align-items: center; }
+.flow-row { height: var(--flow-row-size); display: flex; align-items: center; }
 .flow-center, .flow-peer {
   width: 100%;
   padding: 6px 10px;
@@ -169,7 +172,6 @@
 @container (max-width: 879px) {
   .board-grid { grid-template-columns: 1fr; }
   .board-metrics > div { padding: 0 10px; gap: 6px; }
-  .flow-canvas { max-height: 350px; }
 }
 @container (max-width: 685px) {
   .collaboration-board .page-scroll { padding: 12px; }
@@ -180,9 +182,9 @@
   .board-metrics > div { font-size: 12px; }
   .board-insight { padding-inline: 10px; }
   .board-heading, .exchange, .feed-filters { padding-inline: 12px; }
-  .flow-canvas { padding: 10px; max-height: 290px; }
+  .flow-canvas { --flow-inset: 10px; --flow-row-size: 56px; padding-inline: 10px; }
   .flow-tree { grid-template-columns: minmax(70px, 24%) 12% minmax(0, 1fr); }
-  .flow-peer { padding-inline: 6px; gap: 5px; }
+  .flow-peer { padding: 4px 6px; gap: 5px; }
   .collaboration-board .stage-header { padding: 0 10px; gap: 4px; }
   .collaboration-board .stage-header-left { gap: 6px; }
   .collaboration-board .stage-header .btn { padding-inline: 9px; }

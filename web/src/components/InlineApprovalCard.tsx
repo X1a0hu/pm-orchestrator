@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { ApprovalRequest } from "../types/api";
 import { formatTime, shortHash } from "../utils/format";
 import { CheckIcon, ShieldIcon } from "./Icons";
@@ -20,6 +20,7 @@ export function InlineApprovalCard({
   const [reason, setReason] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const confirmation = useRef<HTMLDialogElement>(null);
 
   async function decide(approved: boolean) {
     if (approval.requires_principal && !token.trim()) {
@@ -43,23 +44,25 @@ export function InlineApprovalCard({
   }
 
   return (
-    <div className="ask-card" role="group" aria-label="高危操作人工审批卡片">
+    <div className="ask-card approval-card" role="group" aria-label="高危操作人工审批卡片">
       <div className="ask-card-kicker">
         <span className="ask-card-kicker-left">
           <ShieldIcon size={15} />
-          <span>受控高危操作门控</span>
+          <span>高危操作 · 待审批</span>
         </span>
         <span className="chip chip--warn">{approval.target_environment}</span>
       </div>
 
       <div>
-        <h3 className="ask-card-title">{approval.operation}</h3>
-        <p className="ask-card-subtitle">
-          由 {approval.requested_by} 发起，绑定当前代码快照，批准前不会执行任何生产动作。
-        </p>
+        <h2 className="ask-card-title">{approval.operation}</h2>
+        <p className="ask-card-subtitle">本次审批仅对当前快照有效，批准前不会执行生产操作。</p>
       </div>
 
       <dl className="approval-detail-box">
+        <div className="approval-kv approval-principal">
+          <dt>申请方</dt>
+          <dd className="mono-xs">{approval.requested_by}</dd>
+        </div>
         <div className="approval-kv">
           <dt>绑定制品版本</dt>
           <dd className="mono">{shortHash(approval.artifact_version)}</dd>
@@ -101,7 +104,7 @@ export function InlineApprovalCard({
       </div>
 
       {error ? (
-        <span className="field-helper field-helper--error">{error}</span>
+        <span className="field-helper field-helper--error" role="alert">{error}</span>
       ) : null}
 
       <div className="card-actions">
@@ -117,12 +120,30 @@ export function InlineApprovalCard({
           type="button"
           className="btn btn--primary"
           disabled={disabled || submitting}
-          onClick={() => void decide(true)}
+          onClick={() => {
+            if (approval.requires_principal) void decide(true);
+            else confirmation.current?.showModal();
+          }}
         >
           <CheckIcon size={14} />
           <span>{submitting ? "正在执行…" : "批准并恢复"}</span>
         </button>
       </div>
+      {!approval.requires_principal && <dialog ref={confirmation} aria-label="确认批准高危操作" className="app-dialog approval-confirm">
+        <div className="dialog-head"><strong>确认批准高危操作？</strong><ShieldIcon size={17}/></div>
+        <div className="dialog-body">
+          <strong>{approval.operation}</strong>
+          <p>批准后将恢复执行。请核对目标环境和制品版本。</p>
+          <p>{approval.target_environment} · <code>{shortHash(approval.artifact_version)}</code></p>
+        </div>
+        <div className="dialog-foot">
+          <button type="button" className="btn" onClick={() => confirmation.current?.close()}>取消</button>
+          <button type="button" className="btn btn--delivery" disabled={disabled || submitting} onClick={() => {
+            confirmation.current?.close();
+            void decide(true);
+          }}>确认批准</button>
+        </div>
+      </dialog>}
     </div>
   );
 }

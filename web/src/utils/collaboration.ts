@@ -21,6 +21,16 @@ const text = (value: unknown) => typeof value === "string" ? value : "";
 const list = (value: unknown) => Array.isArray(value) ? value.map(text).filter(Boolean) : [];
 const lines = (...parts: (string | undefined)[]) => parts.filter(Boolean).join("\n");
 const consultant = (id: string) => id.startsWith("consult:") ? id : "consult:" + id;
+
+// The board and the member view expose the same public excerpts. Raw failures and
+// model activity can contain private context and are never a fallback for a reply.
+export function consultationText(event: ProjectEvent) {
+  if (event.event_type === "consult.failed") return "未收到有效建议。";
+  if (event.event_type !== "consult.started" && event.event_type !== "consult.completed") return "";
+  if (event.payload.excerpt_omitted === "attachments") return "本轮含附件，未保存咨询摘录。";
+  return text(event.payload.excerpt) || "这条记录没有保存正文。";
+}
+
 const proposalKey = (id: string, iteration: unknown, round: unknown) => JSON.stringify([id, iteration ?? 1, round ?? 1]);
 const deliveryKey = (id: string, snapshot: unknown, attempt: unknown) => JSON.stringify([id, snapshot, text(attempt)]);
 const questionKey = (id: string, request: unknown) => JSON.stringify([id, text(request)]);
@@ -74,10 +84,8 @@ export function collaboration(detail: ProjectDetailResponse) {
         const failed = e.event_type === "consult.failed";
         if (start) busy.set(id, "咨询中");
         else busy.delete(id);
-        const excerpt = text(p.excerpt) || (p.excerpt_omitted === "attachments"
-          ? "本轮含附件，未保存咨询摘录。" : "这条记录没有保存正文。");
         add(e, start ? "pm" : id, start ? id : "pm", "咨询", start ? "发起咨询" : failed ? "咨询失败" : "回复建议",
-          failed ? "未收到有效建议。" : excerpt, failed);
+          consultationText(e), failed);
         break;
       }
       case "proposal.requested":

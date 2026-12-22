@@ -23,7 +23,7 @@ export function EvidenceView({
   const externalOps = detail?.external_operations ?? [];
 
   return (
-    <section className="main-stage" aria-label="验证证据与审批台账">
+    <section className="main-stage review-page" aria-label="验证证据与审批台账">
       <header className="stage-header">
         <div className="stage-header-left">
           <button
@@ -83,13 +83,13 @@ export function EvidenceView({
 
                 {review ? (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>验收项</th>
-                          <th>状态</th>
-                          <th>绑定证据</th>
-                          <th>说明</th>
+                          <th scope="col">验收项</th>
+                          <th scope="col">状态</th>
+                          <th scope="col">绑定证据</th>
+                          <th scope="col">说明</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -104,24 +104,28 @@ export function EvidenceView({
                                 : undefined
                             }
                           >
-                            <td className="mono">{item.criterion_id}</td>
-                            <td>
-                              <span
-                                className={
-                                  !stale && item.status === "verified"
-                                    ? "chip chip--ok"
-                                    : item.status === "failed"
-                                    ? "chip chip--bad"
-                                    : "chip"
-                                }
-                              >
-                                {stale ? "历史记录" : criterionLabel(item)}
-                              </span>
+                            <td data-label="验收项" className="mono"><div>{item.criterion_id}</div></td>
+                            <td data-label="状态">
+                              <div>
+                                <span
+                                  className={
+                                    !stale && item.status === "verified"
+                                      ? "chip chip--ok"
+                                      : item.status === "failed"
+                                      ? "chip chip--bad"
+                                      : "chip"
+                                  }
+                                >
+                                  {stale ? "历史记录" : criterionLabel(item)}
+                                </span>
+                              </div>
                             </td>
-                            <td className="mono-xs">
-                              {item.evidence_ids.join(", ") || "无"}
+                            <td data-label="绑定证据" className="mono-xs">
+                              <div>
+                                {item.evidence_ids.join(", ") || "无"}
+                              </div>
                             </td>
-                            <td>{item.notes || (item.status === "verified" ? "已记录检查结果" : "尚无通过依据")}</td>
+                            <td data-label="说明"><div>{item.notes || (item.status === "verified" ? "已记录检查结果" : "尚无通过依据")}</div></td>
                           </tr>
                         ))}
                       </tbody>
@@ -164,11 +168,13 @@ export function EvidenceView({
                         </span>
                         {patch.truncated && <span>补丁已截断</span>}
                       </div>
-                      <pre className="code-block diff-block">{patch.unified_diff.split("\n").map((line, i) => (
-                        <span key={i} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : ""}>
-                          {line}{"\n"}
-                        </span>
-                      ))}</pre>
+                      <pre className="code-block diff-block" tabIndex={0} role="region" aria-label={patch.path + " 的变更"}>
+                        {patch.unified_diff.split("\n").map((line, i) => (
+                          <span key={i} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : ""}>
+                            {line}{"\n"}
+                          </span>
+                        ))}
+                      </pre>
                     </div>
                   ))}
                   {detail.latest_changeset.truncated && <p className="field-helper">仅显示部分变更</p>}
@@ -187,15 +193,15 @@ export function EvidenceView({
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>证据编号</th>
-                          <th>验证角色</th>
-                          <th>绑定快照</th>
-                          <th>时效</th>
-                          <th>结果</th>
-                          <th>摘要</th>
+                          <th scope="col">证据编号</th>
+                          <th scope="col">验证角色</th>
+                          <th scope="col">绑定快照</th>
+                          <th scope="col">时效</th>
+                          <th scope="col">结果</th>
+                          <th scope="col">摘要</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -206,46 +212,56 @@ export function EvidenceView({
                               o.order_id === ev.order_id && detail.current_order_ids?.includes(o.order_id)));
                           return (
                             <tr key={ev.evidence_id}>
-                              <td className="mono-xs">{ev.evidence_id}<div className="field-helper">{ev.criteria_ids.join("、")}</div></td>
-                              <td>
-                                <div className="mono-xs">{ev.produced_by}</div>
-                                <div className="field-helper">{modelSource(ev.model_identity)}</div>
-                                {ev.attempt_id && <code className="mono-xs" title={ev.attempt_id}>{shortHash(ev.attempt_id)}</code>}
-                                <div className="stage-subtitle">
-                                  {ev.role_id}
-                                  <span className="chip">{ev.check_kind === "command_verification" ? "命令实测" : "静态检查"}</span>
+                              <td data-label="证据编号" className="mono-xs"><div>{ev.evidence_id}<div className="field-helper">{ev.criteria_ids.join("、")}</div></div></td>
+                              <td data-label="验证角色">
+                                <div>
+                                  <div className="mono-xs">{ev.produced_by}</div>
+                                  <div className="field-helper">{modelSource(ev.model_identity)}</div>
+                                  {ev.attempt_id && <code className="mono-xs" title={ev.attempt_id}>{shortHash(ev.attempt_id)}</code>}
+                                  <div className="stage-subtitle">
+                                    {ev.role_id}
+                                    <span className="chip">{ev.check_kind === "command_verification" ? "命令实测" : "静态检查"}</span>
+                                  </div>
                                 </div>
                               </td>
-                              <td className="mono-xs">
-                                {shortHash(ev.snapshot_hash)}
+                              <td data-label="绑定快照" className="mono-xs">
+                                <div>
+                                  {shortHash(ev.snapshot_hash)}
+                                </div>
                               </td>
-                              <td>
-                                <span
-                                  className={
-                                    fresh ? "chip chip--accent" : "chip"
-                                  }
-                                >
-                                  {fresh ? "当前记录" : "历史记录"}
-                                </span>
+                              <td data-label="时效">
+                                <div>
+                                  <span
+                                    className={
+                                      fresh ? "chip chip--accent" : "chip"
+                                    }
+                                  >
+                                    {fresh ? "当前记录" : "历史记录"}
+                                  </span>
+                                </div>
                               </td>
-                              <td>
-                                <span
-                                  className={
-                                    !fresh || ev.inconclusive ? "chip" : ev.passed
-                                      ? "chip chip--ok"
-                                      : "chip chip--bad"
-                                  }
-                                >
-                                  {ev.inconclusive ? "未验证" : ev.passed ? "通过" : "失败"}
-                                </span>
+                              <td data-label="结果">
+                                <div>
+                                  <span
+                                    className={
+                                      !fresh || ev.inconclusive ? "chip" : ev.passed
+                                        ? "chip chip--ok"
+                                        : "chip chip--bad"
+                                    }
+                                  >
+                                    {ev.inconclusive ? "未验证" : ev.passed ? "通过" : "失败"}
+                                  </span>
+                                </div>
                               </td>
-                              <td>
-                                <div>{ev.summary}</div>
-                                {ev.expected_vs_actual ? (
-                                  <div className="stage-subtitle">
-                                    {ev.expected_vs_actual}
-                                  </div>
-                                ) : null}
+                              <td data-label="摘要">
+                                <div>
+                                  <div>{ev.summary}</div>
+                                  {ev.expected_vs_actual ? (
+                                    <div className="stage-subtitle">
+                                      {ev.expected_vs_actual}
+                                    </div>
+                                  ) : null}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -270,14 +286,14 @@ export function EvidenceView({
                   </div>
                 ) : (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>审批编号</th>
-                          <th>命令与环境</th>
-                          <th>制品版本</th>
-                          <th>状态</th>
-                          <th>审批人及时间</th>
+                          <th scope="col">审批编号</th>
+                          <th scope="col">命令与环境</th>
+                          <th scope="col">制品版本</th>
+                          <th scope="col">状态</th>
+                          <th scope="col">审批人及时间</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -285,33 +301,41 @@ export function EvidenceView({
                           const decision = decisionsById.get(req.approval_id);
                           return (
                             <tr key={req.approval_id}>
-                              <td className="mono-xs">{req.approval_id}</td>
-                              <td>
-                                <div className="mono-xs">{req.operation}</div>
-                                <div className="stage-subtitle">
-                                  {req.target_environment}
+                              <td data-label="审批编号" className="mono-xs"><div>{req.approval_id}</div></td>
+                              <td data-label="命令与环境">
+                                <div>
+                                  <div className="mono-xs">{req.operation}</div>
+                                  <div className="stage-subtitle">
+                                    {req.target_environment}
+                                  </div>
                                 </div>
                               </td>
-                              <td className="mono-xs">
-                                {shortHash(req.artifact_version)}
+                              <td data-label="制品版本" className="mono-xs">
+                                <div>
+                                  {shortHash(req.artifact_version)}
+                                </div>
                               </td>
-                              <td>
-                                <span
-                                  className={
-                                    req.status === "approved"
-                                      ? "chip chip--ok"
-                                      : req.status === "pending"
-                                      ? "chip chip--warn"
-                                      : "chip chip--bad"
-                                  }
-                                >
-                                  {statusLabel(req.status)}
-                                </span>
+                              <td data-label="状态">
+                                <div>
+                                  <span
+                                    className={
+                                      req.status === "approved"
+                                        ? "chip chip--ok"
+                                        : req.status === "pending"
+                                        ? "chip chip--warn"
+                                        : "chip chip--bad"
+                                    }
+                                  >
+                                    {statusLabel(req.status)}
+                                  </span>
+                                </div>
                               </td>
-                              <td>
-                                {decision
-                                  ? `${decision.approver} (${formatTime(decision.decided_at)})`
-                                  : "等待人工审批"}
+                              <td data-label="审批人及时间">
+                                <div>
+                                  {decision
+                                    ? `${decision.approver} (${formatTime(decision.decided_at)})`
+                                    : "等待人工审批"}
+                                </div>
                               </td>
                             </tr>
                           );
@@ -323,35 +347,41 @@ export function EvidenceView({
 
                 {externalOps.length > 0 ? (
                   <div className="table-wrap">
-                    <table className="data-table">
+                    <table className="data-table record-table">
                       <thead>
                         <tr>
-                          <th>外部操作</th>
-                          <th>环境与命令</th>
-                          <th>状态</th>
-                          <th>回执引用</th>
+                          <th scope="col">外部操作</th>
+                          <th scope="col">环境与命令</th>
+                          <th scope="col">状态</th>
+                          <th scope="col">回执引用</th>
                         </tr>
                       </thead>
                       <tbody>
                         {externalOps.map((op) => (
                           <tr key={op.op_id}>
-                            <td className="mono-xs">{op.op_id}</td>
-                            <td className="mono-xs">
-                              {op.target_environment}: {op.operation}
+                            <td data-label="外部操作" className="mono-xs"><div>{op.op_id}</div></td>
+                            <td data-label="环境与命令" className="mono-xs">
+                              <div>
+                                {op.target_environment}: {op.operation}
+                              </div>
                             </td>
-                            <td>
-                              <span
-                                className={
-                                  op.status === "confirmed_succeeded"
-                                    ? "chip chip--ok"
-                                    : "chip chip--warn"
-                                }
-                              >
-                                {statusLabel(op.status)}
-                              </span>
+                            <td data-label="状态">
+                              <div>
+                                <span
+                                  className={
+                                    op.status === "confirmed_succeeded"
+                                      ? "chip chip--ok"
+                                      : "chip chip--warn"
+                                  }
+                                >
+                                  {statusLabel(op.status)}
+                                </span>
+                              </div>
                             </td>
-                            <td className="mono-xs">
-                              {op.external_ref || "待核对"}
+                            <td data-label="回执引用" className="mono-xs">
+                              <div>
+                                {op.external_ref || "待核对"}
+                              </div>
                             </td>
                           </tr>
                         ))}

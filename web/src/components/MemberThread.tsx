@@ -1,6 +1,8 @@
 import { ChevronDown, Terminal } from "lucide-react";
 import type { ProjectDetailResponse, RoleAssignment } from "../types/api";
-import { shortHash, statusLabel } from "../utils/format";
+import { memberLabel, shortHash, statusLabel } from "../utils/format";
+import { consultationText } from "../utils/collaboration";
+import { DayStamp, MessageByline } from "./MessageTools";
 import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
 import { FileList, TaskContent } from "./TaskContent";
@@ -12,6 +14,23 @@ export function MemberThread({ detail, activeBotId, activeMember, connected }: {
   connected: boolean;
   activeMember: { roleId: string; fromBrief?: RoleAssignment } | null;
 }) {
+  if (detail.workflow.mode !== "execute" && detail.workflow.consultants?.includes(activeBotId)) {
+    const exchanges = detail.events.filter(e => e.actor === activeBotId || e.actor === "consult:" + activeBotId)
+      .map(event => ({event, text: consultationText(event)})).filter(record => record.text);
+    return <div className="chat-column member-thread" aria-label="咨询记录">
+      <span className="consultation-heading">咨询记录 · 只读摘录</span>
+      {exchanges.length === 0 && <p className="field-helper">{detail.discussing ? "正在等待成员回复…" : "当前记录中没有可显示的咨询摘录。"}</p>}
+      {exchanges.map(({event, text}, index) => {
+        const speaker = event.event_type === "consult.started" ? "pm" : activeBotId;
+        return <article className="bubble-row bubble-row--bot" key={event.seq}>
+          <DayStamp date={event.created_at} previous={exchanges[index - 1]?.event.created_at}/>
+          <MessageByline actor={speaker} roleId={speaker} date={event.created_at} text={text}
+            name={speaker === "pm" ? "PM 主助手" : memberLabel(speaker)}/>
+          <p className={event.event_type === "consult.failed" ? "bubble bubble--error" : "bubble bubble--bot consult-text"}>{text}</p>
+        </article>;
+      })}
+    </div>;
+  }
   const orders = detail.view.work_orders.filter(o => o.instance_id === activeBotId).reverse();
   return (
     <div className="chat-column member-thread">
@@ -20,7 +39,7 @@ export function MemberThread({ detail, activeBotId, activeMember, connected }: {
         const result = [...detail.deliverables].reverse().find(d => d.order_id === order.order_id);
         return <article key={order.order_id} className="member-task">
           <header>
-            <span>任务说明 <small>v{order.spec_version}</small></span>
+            <h2>任务说明 <small>v{order.spec_version}</small></h2>
             <span className={order.status === "accepted" ? "chip chip--ok" :
               order.status === "blocked" ? "chip chip--bad" : "chip chip--accent"}>
               {statusLabel(order.status)}

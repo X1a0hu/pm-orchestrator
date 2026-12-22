@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   createProject,
   changeSession,
@@ -88,7 +88,7 @@ export function App() {
   const startup = useRef<ReturnType<typeof initializeAuth> | null>(null);
   const toggleSkin = () => setSkin(prev => prev === "midnight" ? "daylight" : "midnight");
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute("data-skin", skin);
     savePreference("pm-orch-skin", skin);
   }, [skin]);
@@ -126,7 +126,7 @@ export function App() {
   if (!auth) return <main className="token-page">
     {error ? <button onClick={() => window.location.reload()}>{error}，点击重试</button> : "正在连接…"}
   </main>;
-  if (!auth.authenticated) return <TokenGate initialError={error} onLogin={setAuth} onToggleSkin={toggleSkin} />;
+  if (!auth.authenticated) return <TokenGate initialError={error} onLogin={setAuth} onToggleSkin={toggleSkin} skin={skin} />;
   return <Dashboard skin={skin} onToggleSkin={toggleSkin} onLogout={auth.auth_required ? logout : undefined} />;
 }
 
@@ -142,20 +142,36 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   // Keep the first reply in intelligent mode while the sidebar catches up with creation.
   const [createdPrimaryId, setCreatedPrimaryId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<ActiveView>("home");
+  const [activeView, setActiveView] = useState<ActiveView>("chat");
   const [activeBotId, setActiveBotId] = useState<string>("pm");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const selectedCreatedAt = detail?.created_at || projects.find(p => p.project_id === selectedProjectId)?.created_at;
 
   const [drawerOpen, setDrawerOpen] = useState(false);
-  useEffect(() => {
-    const narrow = window.matchMedia("(max-width: 1219px)");
-    const close = () => { if (narrow.matches) setDrawerOpen(false); };
-    narrow.addEventListener("change", close);
-    return () => narrow.removeEventListener("change", close);
-  }, []);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 820px)").matches);
+  const [overlay, setOverlay] = useState(() => window.matchMedia("(max-width: 1219px)").matches);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 820px)");
+    const floating = window.matchMedia("(max-width: 1219px)");
+    const resize = () => {
+      setCompact(narrow.matches);
+      setOverlay(floating.matches);
+      if (!narrow.matches) setMobileSidebarOpen(false);
+      if (floating.matches) setDrawerOpen(false);
+    };
+    narrow.addEventListener("change", resize);
+    floating.addEventListener("change", resize);
+    return () => {
+      narrow.removeEventListener("change", resize);
+      floating.removeEventListener("change", resize);
+    };
+  }, []);
+  const openSidebar = useCallback(() => {
+    setDrawerOpen(false);
+    setMobileSidebarOpen(window.matchMedia("(max-width: 820px)").matches);
+  }, []);
   const [bootLoading, setBootLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState("");
   const [listError, setListError] = useState("");
@@ -219,7 +235,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       setErrorMessage("");
     }
     setActiveBotId("pm");
-    setActiveView(projectId === null ? "home" : view);
+    setActiveView(view);
     setMobileSidebarOpen(false);
   }, [selectedProjectId]);
 
@@ -364,38 +380,55 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
 
   const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
   const resolvedView: ActiveView =
-    !workOrdersEnabled && activeView === "tasks" ? (selectedProjectId ? "chat" : "home") : activeView;
+    !workOrdersEnabled && activeView === "tasks" ? "chat" : activeView;
 
   function openView(view: ActiveView) {
     if (!workOrdersEnabled && view === "tasks") {
-      setActiveView(selectedProjectId ? "chat" : "home");
+      setActiveView("chat");
       return;
-    }
-    if (view === "board" && !selectedProjectId) {
-      const first = projects.find(p => p.session_state === "active");
-      if (first) return selectProject(first.project_id, "board");
     }
     setActiveView(view);
   }
 
   const waitingForProject = selectedProjectId !== null && !detail;
-  const showList = resolvedView === "home" || (resolvedView === "chat" && waitingForProject);
+  const drawerFloating = overlay && drawerOpen && !!detail && resolvedView === "chat";
+  const sidebarFloating = compact && mobileSidebarOpen;
+  useEffect(() => {
+    if (!sidebarFloating && !drawerFloating) return;
+    const previous = document.activeElement;
+    const panel = document.querySelector(sidebarFloating ? ".sidebar" : ".right-drawer");
+    if (!panel?.contains(previous)) panel?.querySelector<HTMLElement>(sidebarFloating ? ".sidebar-dismiss" : ".icon-btn")?.focus();
+    function dismiss(event: KeyboardEvent) {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+      if (window.CSS?.supports("selector(:popover-open)") && document.querySelector(":popover-open")) return;
+      if (event.target instanceof HTMLInputElement && event.target.type === "search" && event.target.value) return;
+      if (sidebarFloating) setMobileSidebarOpen(false);
+      else setDrawerOpen(false);
+    }
+    window.addEventListener("keydown", dismiss);
+    return () => {
+      window.removeEventListener("keydown", dismiss);
+      if (document.querySelector("dialog[open]")) return;
+      const opener = previous instanceof HTMLElement && previous !== document.body && previous.getClientRects().length ? previous
+        : Array.from(document.querySelectorAll<HTMLElement>(sidebarFloating ? "main .mobile-menu-btn" : ".inspector-toggle"))
+          .find(button => button.getClientRects().length);
+      opener?.focus({preventScroll: true});
+    };
+  }, [sidebarFloating, drawerFloating]);
 
   return (
-    <div className={showList ? "grok-shell is-home" : "grok-shell"}>
-      {mobileSidebarOpen ? (
-        <div
-          className="drawer-backdrop"
-          onClick={() => setMobileSidebarOpen(false)}
-        />
-      ) : null}
+    <div className="workbench">
+      {(sidebarFloating || drawerFloating) && <div aria-hidden="true" className="drawer-backdrop"
+        onClick={() => sidebarFloating ? setMobileSidebarOpen(false) : setDrawerOpen(false)}/>}
 
       <Sidebar
         engines={engines}
         onSettings={() => setSettingsOpen(true)}
-        onModels={role => setModelTarget({role})}
+        onModels={(role, session) => setModelTarget({role, projectId: session ? detail?.view.project_id : undefined})}
         key={config?.workspace}
         open={mobileSidebarOpen}
+        inactive={drawerFloating || (compact && !mobileSidebarOpen)}
+        onOpenMobile={openSidebar}
         skin={skin}
         config={config}
         roles={roles}
@@ -418,7 +451,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
 
-      <div className="main-stage">
+      <main className="main-stage" inert={sidebarFloating || drawerFloating}>
         {errorMessage || listError ? (
           <div className="error-strip" role="alert">
             <span>{errorMessage || listError}</span>
@@ -432,33 +465,29 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           </div>
         ) : null}
 
-        {bootLoading || (waitingForProject && !errorMessage) ? (
-          <div className="welcome-stage" aria-label={bootLoading ? "正在加载工作台" : "正在加载会话"}>
-            <div className="skeleton-stack">
+        {bootLoading || waitingForProject ? (
+          <div className="welcome-stage" role="status">
+            {waitingForProject && <button type="button" className="btn mobile-menu-btn" onClick={openSidebar}>打开侧栏</button>}
+            {!errorMessage && <div className="skeleton-stack">
+              <span className="visually-hidden">{bootLoading ? "正在加载工作台" : "正在加载会话"}</span>
               <div className="skeleton-bar" style={{ width: "42%" }} />
               <div className="skeleton-bar" style={{ width: "78%" }} />
               <div className="skeleton-bar" style={{ width: "60%" }} />
-            </div>
+            </div>}
           </div>
-        ) : showList ? (
-          <div className="welcome-stage">
-            {!errorMessage && <>
-              <span className="welcome-desc">{primary ? primary.title || primary.user_request : "选择已有会话，或向 PM 描述新需求"}</span>
-              <button type="button" className="btn btn--primary" onClick={() => primary ? selectProject(primary.project_id) : openView("chat")}>
-                {primary ? "继续主会话" : "打开 PM 主控室"}
-              </button>
-            </>}
-          </div>
-        ) : resolvedView === "chat" || resolvedView === "board" ? (
+        ) : (
           <>
-            {(detail || resolvedView === "chat") && <ChatStage
-              hidden={resolvedView === "board"}
+            {/* Keep the PM draft and attachments only for the lifetime of this session. */}
+            <ChatStage
+              hidden={resolvedView !== "chat"}
+              backgroundQueue={resolvedView === "board"}
               primaryId={createdPrimaryId ?? primary?.project_id}
               onOpenPrimary={() => selectProject(createdPrimaryId ?? primary?.project_id ?? null)}
               onOpenBoard={() => openView("board")}
-              key={JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId, activeBotId])}
+              key={JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId])}
               config={config}
               engines={engines}
+              checkingEngines={!!config?.workspace && !engines && !probeError}
               detail={detail}
               activeBotId={activeBotId}
               drawerOpen={drawerOpen}
@@ -468,7 +497,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onSwitchWorkspace={() => setSwitchOpen(true)}
               onOpenSettings={role => setModelTarget({role, projectId: detail?.view.project_id})}
               onConfigureEngines={() => setSettingsOpen(true)}
-              onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
+              onOpenMobileSidebar={openSidebar}
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
               onOpenNewDialog={() => setNewSession({})}
               onRefresh={() => void refreshAll()}
@@ -479,7 +508,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onAnswer={answer => updateProject(id => submitAnswer(id, answer, "user", selectedCreatedAt))}
               onIterate={feedback => updateProject(id => submitIterate(id, feedback, selectedCreatedAt))}
               onDecideApproval={(approvalId, payload) => updateProject(id => decideApproval(id, approvalId, payload, selectedCreatedAt))}
-            />}
+            />
             {resolvedView === "board" && <CollaborationBoard
               onGrant={grantRework}
               features={config?.features}
@@ -488,41 +517,35 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               projects={projects}
               connected={streamConnected}
               onSelect={id => selectProject(id, "board")}
-              onMenu={() => setMobileSidebarOpen(true)}
+              onMenu={openSidebar}
               onNew={() => setNewSession({})}
               onChat={() => setActiveView("chat")}
               onOrders={() => { setStatusFilter("all"); openView("tasks"); }}
               onApproval={() => { setActiveBotId("pm"); setActiveView("chat"); }}
             />}
+            {resolvedView === "tasks" && <WorkOrdersView
+              onGrant={grantRework}
+              key={selectedProjectId ?? "empty"}
+              detail={detail}
+              statusFilter={statusFilter}
+              onStatusFilterChange={setStatusFilter}
+              onOpenMobileSidebar={openSidebar}
+              onOpenNewDialog={() => setNewSession({})}
+              onInspectBot={(id) => {
+                setActiveBotId(id);
+                setActiveView("chat");
+                setDrawerOpen(!overlay);
+              }}
+            />}
+            {resolvedView === "spec" && <SpecView
+              key={selectedProjectId ?? "empty"}
+              detail={detail}
+              onOpenMobileSidebar={openSidebar}
+            />}
+            {resolvedView === "evidence" && <EvidenceView detail={detail} onOpenMobileSidebar={openSidebar}/>}
           </>
-        ) : resolvedView === "tasks" ? (
-          <WorkOrdersView
-            onGrant={grantRework}
-            key={selectedProjectId ?? "empty"}
-            detail={detail}
-            statusFilter={statusFilter}
-            onStatusFilterChange={setStatusFilter}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-            onOpenNewDialog={() => setNewSession({})}
-            onInspectBot={(id) => {
-              setActiveBotId(id);
-              setActiveView("chat");
-              setDrawerOpen(true);
-            }}
-          />
-        ) : resolvedView === "spec" ? (
-          <SpecView
-            key={selectedProjectId ?? "empty"}
-            detail={detail}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-          />
-        ) : (
-          <EvidenceView
-            detail={detail}
-            onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
-          />
         )}
-      </div>
+      </main>
 
       {resolvedView === "chat" && detail ? (
         <RightDrawer
@@ -536,7 +559,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           features={config?.features}
           activeBotId={activeBotId}
           onClose={() => setDrawerOpen(false)}
-          onSelectBot={(id) => setActiveBotId(id)}
+          onSelectBot={(id) => { setActiveBotId(id); if (overlay) setDrawerOpen(false); }}
         />
       ) : null}
 
@@ -557,6 +580,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         }}
       />}
       <NewProjectDialog
+        key={"new-project:" + config?.workspace}
         roles={roles}
         engines={engines}
         onSettings={() => setSettingsOpen(true)}

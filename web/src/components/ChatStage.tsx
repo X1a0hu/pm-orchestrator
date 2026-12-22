@@ -1,5 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, CheckCircle2, ChevronDown, Network, Paperclip, Play, Square, X } from "lucide-react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown, ArrowLeft, ArrowUp, CheckCircle2, ChevronDown, ClipboardCheck, Cpu, FolderOpen,
+  LayoutDashboard, Menu, PanelRight, Paperclip, Play, Plus, RefreshCw, Rocket, Send, Square, X,
+} from "lucide-react";
+import { ChatWelcome, Starters } from "./ChatWelcome";
+import { DayStamp, MessageByline } from "./MessageTools";
+import { TurnQueue } from "./TurnQueue";
 import { verificationLabel } from "../utils/verification";
 import { stopProject } from "../api/client";
 import { messageCursor } from "../api/projectSync";
@@ -22,8 +28,7 @@ import type {
 import {
   STEP_LABELS,
   defaultHarness,
-  modelLabel,
-  formatTime,
+  modelDisplay,
   isHumanActor,
   memberLabel,
   routedEvent,
@@ -32,17 +37,6 @@ import {
   statusLabel,
 } from "../utils/format";
 import { BotAvatar, type BotMood } from "./BotAvatar";
-import {
-  ArrowUpIcon,
-  ChevronDownIcon,
-  FolderIcon,
-  MenuIcon,
-  PanelRightIcon,
-  PlusIcon,
-  RefreshIcon,
-  SparkIcon,
-} from "./Icons";
-
 const LIVE_STEPS = [
   {step: 3, title: "准备"},
   {step: 4, title: "执行"},
@@ -53,6 +47,7 @@ const LIGHTWEIGHT_STEPS = [
   {step: 4, title: "直接执行"},
   {step: 5, title: "完成"},
 ];
+const DEMO_SHORT_LABELS = ["需求", "选角", "协商", "执行", "审校"];
 
 function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
@@ -81,6 +76,7 @@ interface ChatStageProps {
   onOpenPrimary: () => void;
   config: ConfigResponse | null;
   engines: HarnessesResponse | null;
+  checkingEngines?: boolean;
   detail: ProjectDetailResponse | null;
   activeBotId: string;
   drawerOpen: boolean;
@@ -93,6 +89,7 @@ interface ChatStageProps {
   onOpenMobileSidebar: () => void;
   onOpenBoard: () => void;
   hidden: boolean;
+  backgroundQueue?: boolean;
   onToggleDrawer: () => void;
   onOpenNewDialog: () => void;
   onRefresh: () => void;
@@ -123,6 +120,7 @@ export function ChatStage({
   onOpenPrimary,
   config,
   engines,
+  checkingEngines,
   detail,
   activeBotId,
   drawerOpen,
@@ -135,6 +133,7 @@ export function ChatStage({
   onOpenMobileSidebar,
   onOpenBoard,
   hidden,
+  backgroundQueue = false,
   onToggleDrawer,
   onOpenNewDialog,
   onRefresh,
@@ -151,10 +150,27 @@ export function ChatStage({
   const [submitting, setSubmitting] = useState(false);
   const scrollRef = useRef<HTMLDivElement | null>(null);
 
+  const composer = useRef<HTMLTextAreaElement>(null);
+  function fillComposer(text: string) {
+    setComposerText(text);
+    setComposerError("");
+    composer.current?.focus();
+  }
+  useLayoutEffect(() => {
+    // field-sizing isn't supported on every browser. Grow on input and shrink after a send.
+    const input = composer.current;
+    if (!input || hidden || window.CSS?.supports("field-sizing", "content")) return;
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+  }, [composerText, hidden, activeBotId]);
+
   const isPmChannel = !detail || activeBotId === "pm";
 
   const activeMember = useMemo(() => {
     if (!detail || isPmChannel) return null;
+    if (detail.workflow.mode !== "execute" && detail.workflow.consultants?.includes(activeBotId)) {
+      return {roleId: activeBotId};
+    }
     const fromBrief = detail.brief?.selected_members.find(
       (m) => m.instance_id === activeBotId
     );
@@ -166,6 +182,7 @@ export function ChatStage({
   }, [detail, isPmChannel, activeBotId]);
 
   const followBottom = useRef(true);
+  const pmScrollTop = useRef(0);
   const anchor = useRef<{row: Element; top: number} | null>(null);
   const latestMessage = detail && messageCursor(detail);
   const [unread, setUnread] = useState(false);
@@ -194,18 +211,28 @@ export function ChatStage({
     }
   }, [detail?.messages[0]?.message_id]);
 
-  useEffect(() => {
-    if (hidden || !scrollRef.current) return;
-    if (isPmChannel) showLatest();
-    else scrollRef.current.scrollTop = 0;
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (hidden || !el) return;
+    if (!isPmChannel) {
+      el.scrollTop = 0;
+      return;
+    }
+    // Restore a reader's position on return. Follow new layout only at the
+    // end of the conversation, including delayed Markdown and composer growth.
+    el.scrollTop = followBottom.current ? el.scrollHeight : pmScrollTop.current;
+    const resize = new ResizeObserver(() => {
+      if (followBottom.current) el.scrollTop = el.scrollHeight;
+    });
+    resize.observe(el);
+    if (el.firstElementChild) resize.observe(el.firstElementChild);
+    return () => resize.disconnect();
   }, [activeBotId, hidden, isPmChannel, detail?.view.project_id]);
 
   useEffect(() => {
-    if (hidden || !isPmChannel) return;
-    if (followBottom.current) showLatest();
-    else setUnread(true);
+    if (!followBottom.current) setUnread(true);
   }, [latestMessage, detail?.view.pending_approvals.length, detail?.events.at(-1)?.seq,
-      detail?.view.status, detail?.delivery?.status, detail?.running, isPmChannel, hidden]);
+      detail?.view.status, detail?.delivery?.status, detail?.running]);
 
   const status = detail?.view.status ?? "empty";
   const canAnswer = status === "clarifying" || status === "waiting_user";
@@ -225,6 +252,8 @@ export function ChatStage({
     !workOrdersEnabled && "工单返工",
   ].filter(Boolean) as string[];
   const [selectedMode, setSelectedMode] = useState<ComposerMode | null>(null);
+  const [editingPlan, setEditingPlan] = useState(false);
+  const manualMode = useRef<ComposerMode | null>(null);
   const [reworkLimit, setReworkLimit] = useState(5);
   const executing = !!detail?.executing;
   const resumePhase = detail?.resume_available ? resumeLabel(detail) : "";
@@ -260,8 +289,9 @@ export function ChatStage({
     (selectedMode === "assistant" && !assistantAvailable) ? "chat" :
     selectedMode ?? (primaryChannel && assistantAvailable ? "assistant" : !detail || detail.workflow.mode === "plan" ? "plan" : "chat");
   useEffect(() => {
-    if (!autoAvailable && selectedMode === "auto") setSelectedMode(null);
-  }, [autoAvailable, selectedMode]);
+    if ((!autoAvailable || hidden || !isPmChannel) && selectedMode === "auto") setSelectedMode(null);
+  }, [autoAvailable, selectedMode, hidden, isPmChannel]);
+  const editing = editingPlan && mode === "plan";
   const [stoppingExecution, setStoppingExecution] = useState(false);
   const [stoppingDiscussion, setStoppingDiscussion] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -269,12 +299,12 @@ export function ChatStage({
     (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
   const hasDraft = !!composerText.trim() || !!files.length;
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
-  const canEditPlan = canManagePlan && !!plan && !hasDraft && !detail?.workspace_busy;
+  const canEditPlan = canManagePlan && !!plan && !hasDraft && !editing && mode !== "auto" && !detail?.workspace_busy;
   const canExecute = canEditPlan && !detail?.dispatch_issue;
   const canDeliver = canManagePlan && !!delivery?.action && !detail?.workspace_busy && !discussing;
   const queueFollowUp = detail?.workflow.mode === "execute" &&
     (firstQueued?.mode === "chat" || (firstQueued?.mode === "assistant" && !canIterate));
-  const queueReady = composerEnabled && live && detail?.session_state === "active" && !discussing &&
+  const queueReady = (!hidden || backgroundQueue) && composerEnabled && live && detail?.session_state === "active" && !discussing &&
     !detail.queueSyncing && (queueFollowUp || !(scopeLocked || detail.workspace_busy));
 
   useEffect(() => { if (!executing) setStoppingExecution(false); }, [executing]);
@@ -356,17 +386,20 @@ export function ChatStage({
 
   const defaults = defaultHarness(engines);
   const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
-  const needsSetup = !detail && (!engines || !canStartLive);
+  const detecting = !detail && !!checkingEngines;
+  const needsSetup = !detail && !detecting && (!engines || !canStartLive);
   const shouldQueue = discussing || queuePending;
 
-  const composerPlaceholder = needsSetup ? "输入需求，配置引擎后发送，或选择上方离线演练…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
+  const composerPlaceholder = detecting ? "可以先写下需求…" : needsSetup ? "输入需求，配置引擎后发送…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" :
-    shouldQueue ? "补充消息，排队发送…" : mode === "assistant" ? "直接提问或描述改动，计划确认后才开工…" : mode === "plan" ?
+    shouldQueue ? "补充消息，排队发送…" : plan && mode === "assistant" ? "继续追问，或选「规划」修改计划…" :
+    mode === "assistant" ? "向 PM 提问，或描述你想做的改动…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
 
   async function sendMessage(generatePlan = false) {
-    if (generatePlan && !canManagePlan) return;
+    if (detecting) return;
+    if (generatePlan && (!canManagePlan || hasDraft || plan)) return;
     if (mode === "auto" && (!autoAvailable || generatePlan || !composerText.trim())) return;
     const text = composerText.trim() || (generatePlan
       ? replan ? "请核对上次未完成的原因和当前文件，保留已完成的改动，重新规划剩余工作。"
@@ -421,6 +454,7 @@ export function ChatStage({
         await onIterate(text);
       }
       showLatest();
+      setEditingPlan(false);
       setComposerText("");
       setFiles([]);
     } catch (err) {
@@ -431,6 +465,7 @@ export function ChatStage({
   }
 
   const headerRoleId = isPmChannel ? "pm" : activeMember?.roleId ?? activeBotId;
+  const StageTitle = detail ? "h1" : "span";
   const headerMood: BotMood = !detail
     ? "idle"
     : detail.running
@@ -444,14 +479,13 @@ export function ChatStage({
     : "idle";
 
   const dispatchEvent = detail && routedEvent(detail.events, activeMember?.fromOrder);
-  const modelPillText =
-    detail?.mode === "demo"
-      ? `演示 · ${detail.demo_scenario ?? "demo"}`
-      : dispatchEvent ? routingSummary(dispatchEvent).model
-      : detail || canStartLive
-      ? modelLabel(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId,
-          activeMember?.fromOrder?.routing_tier ?? activeMember?.fromBrief?.routing_tier)
-      : "配置引擎";
+  const demoTitle = config?.demo_scenarios?.find(item => item.id === detail?.demo_scenario)?.title ?? detail?.demo_scenario ?? "离线演练";
+  const {full: modelPillText, short: shortModel} = !live ? {full: "演示 · " + demoTitle, short: demoTitle}
+    : dispatchEvent ? {
+      full: routingSummary(dispatchEvent).model,
+      short: String(dispatchEvent.payload.model || "引擎默认模型"),
+    } : modelDisplay(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId,
+      activeMember?.fromOrder?.routing_tier ?? activeMember?.fromBrief?.routing_tier);
   const chooseModel = () => {
     if (needsSetup) return onConfigureEngines();
     if (detail?.mode === "demo") return onOpenNewDialog();
@@ -459,99 +493,88 @@ export function ChatStage({
   };
   const activeWorkspacePath = detail?.workspace_path || config?.workspace || "";
 
-  const demoScenarios = config?.demo_scenarios ?? [];
+  const modelScope = dispatchEvent ? "本轮派工模型" : detail ? "当前会话模型" : "新会话默认模型";
+  const modelTitle = live ? modelScope + " · " + modelPillText : modelPillText + " · 新建任务";
+  const modelButton = !needsSetup && !detecting && <button type="button" className="composer-engine-pill"
+    aria-label={modelTitle} title={modelTitle} onClick={chooseModel}>
+    <Cpu className="engine-icon" size={17} aria-hidden/>
+    <span className="model-full">{modelPillText}</span><span className="model-short">{shortModel}</span><ChevronDown size={14}/>
+  </button>;
+  const modeLabel = mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话";
+  const stageStatus = planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) :
+    plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel;
+  const starters = !detail && mode !== "auto" && <Starters
+    scenarios={config?.demo_scenarios ?? []} offline={needsSetup} busy={busy}
+    canFill={composerEnabled && !hasDraft} onFill={(text, next) => {
+      setSelectedMode(next);
+      fillComposer(text);
+    }} onDemo={item => {
+      setComposerError("");
+      void onQuickCreate({
+        mode: "demo", demo_scenario: item.id, user_request: item.request,
+        interactive: item.supports_interactive, sync: false,
+      }).catch(err => setComposerError(err instanceof Error ? err.message : "启动演示失败"));
+    }}/>;
+  const authorRoles = useMemo(() => new Map([
+    ...(detail?.brief?.selected_members ?? []), ...(detail?.view.work_orders ?? []),
+  ].map(member => [member.instance_id, member.role_id])), [detail?.brief, detail?.view.work_orders]);
 
   return (
-    <section className={`main-stage chat-stage${isPmChannel ? "" : " is-member"}`} aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
-      {/* Grok Bot Top Bar */}
+    <section className={"main-stage chat-stage" + (isPmChannel ? "" : " is-member")} aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
       <header className="stage-header">
         <div className="stage-header-left">
           <button
             type="button"
             className="icon-btn mobile-menu-btn"
-            aria-label="打开团队花名册"
+            aria-label="打开侧栏"
             onClick={onOpenMobileSidebar}
           >
-            <MenuIcon size={16} />
+            <Menu size={19} />
           </button>
           <BotAvatar
             roleId={headerRoleId}
             instanceId={activeBotId}
-            size={28}
+            size={32}
             mood={headerMood}
           />
           <div className="stage-title-stack">
-            <span className="stage-title">
+            <StageTitle className="stage-title" title={isPmChannel ? detail?.title || detail?.view.user_request : activeBotId}>
               {isPmChannel
                 ? detail
                   ? detail.title || detail.view.user_request || "PM 主控室"
                   : primaryId || mode === "auto" ? "新会话" : "PM 主控室"
                 : memberLabel(activeMember?.roleId ?? activeBotId, activeBotId)}
-            </span>
+            </StageTitle>
             <span className="stage-subtitle">
               {isPmChannel && primaryId && primaryId === detail?.view.project_id && "主会话 · "}
-              {isPmChannel
-                ? detail
-                  ? planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) : mode === "auto" ? "自动交付" : plan || mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话"
-                  : mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话"
-                : detail?.title || detail?.view.user_request || "成员工作记录"}
+              {isPmChannel && detail?.mode === "demo" && "离线演练 · "}
+              {isPmChannel ? stageStatus : <>
+                <span className="member-session">{detail?.title || detail?.view.user_request || "成员工作记录"}</span>
+                <span className="member-model">{shortModel}</span>
+              </>}
             </span>
           </div>
         </div>
 
         <div className="stage-header-right">
-          {detail && <button type="button" className="icon-btn" aria-label="打开智能看板"
-            title="智能看板" onClick={onOpenBoard}><Network size={16} /></button>}
-          {!isPmChannel && detail ? (
-            <button
-              type="button"
-              className="header-pill back-to-pm" aria-label="回到 PM 对话"
-              onClick={() => onSelectBot("pm")}
-            >
-              <ArrowLeft size={14} aria-hidden/>PM
-            </button>
-          ) : null}
-
-          <button
-            type="button"
-            className="header-pill new-task" aria-label="新建任务"
-            onClick={onOpenNewDialog}
-          >
-            <PlusIcon size={13} />
-            <span>任务</span>
+          {!isPmChannel && detail && <>
+            <button type="button" className="header-pill back-to-pm" aria-label="回到 PM 对话"
+              onClick={() => onSelectBot("pm")}><ArrowLeft size={14} aria-hidden/>PM</button>
+            {modelButton}
+          </>}
+          {detail && <button type="button" className="icon-btn chat-board" aria-label="打开智能看板"
+            title="智能看板" onClick={onOpenBoard}><LayoutDashboard size={17}/></button>}
+          <button type="button" className="icon-btn chat-refresh" aria-label="刷新状态" title="刷新状态" onClick={onRefresh}>
+            <RefreshCw size={16}/>
           </button>
-
-          <button
-            type="button"
-            className="header-pill"
-            title={detail?.mode === "demo" ? "新建任务" : "选择模型"}
-            onClick={chooseModel}
-          >
-            <span>{modelPillText}</span>
+          <button type="button" className="header-pill new-task" aria-label="新建任务" title="新建任务" onClick={onOpenNewDialog}>
+            <Plus size={16}/><span>新建任务</span>
           </button>
-
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="刷新状态"
-            title="刷新状态"
-            onClick={onRefresh}
-          >
-            <RefreshIcon size={15} />
-          </button>
-
-          {detail ? (
-            <button
-              type="button"
-              className="icon-btn"
-              aria-label={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
-              aria-pressed={drawerOpen}
-              title={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"}
-              onClick={onToggleDrawer}
-            >
-              <PanelRightIcon size={16} />
-            </button>
-          ) : null}
+          {detail && <button type="button" className="icon-btn inspector-toggle"
+            aria-label={drawerOpen ? "收起右侧检查器" : "展开右侧检查器"} aria-pressed={drawerOpen}
+            title={drawerOpen ? "收起检查器" : "查看记忆、用量与进度"} onClick={onToggleDrawer}>
+            <PanelRight size={18}/>
+          </button>}
         </div>
       </header>
 
@@ -583,9 +606,10 @@ export function ChatStage({
                 ? "step-pill step-pill--done"
                 : "step-pill";
               return (
-                <li key={item.step} className={cls} aria-current={current ? "step" : undefined}>
-                  <span className="mono-xs">0{index + 1}</span>
-                  <span>{release ? "测试与发布" : item.title}</span>
+                <li key={item.step} className={cls} aria-current={current ? "step" : undefined} title={item.title}>
+                  <span className="step-mark" aria-hidden/>
+                  <span className={!live ? "demo-full-step" : undefined}>{release ? "测试与发布" : item.title}</span>
+                  {!live && <span className="demo-short-step" aria-hidden>{DEMO_SHORT_LABELS[index]}</span>}
                 </li>
               );
             })}
@@ -608,103 +632,52 @@ export function ChatStage({
                 生产部署：{detail.view.deployed_to_production ? "已发布" : "未部署"}
               </span>
             )}
-            <span className={streamConnected ? "chip chip--accent" : "chip"}>
+            <span className={streamConnected ? "sync-status is-connected" : "sync-status"}>
               {streamConnected ? "已同步" : "同步中"}
             </span>
           </div>
         </div>
       ) : null}
 
-      {/* Main Content Area: Welcome Screen OR Chat Stream */}
+      <div className={detail ? "conversation-body" : "conversation-body is-empty"}>
       {!detail ? (
-        <div className="welcome-stage">
-          <BotAvatar roleId="pm" size={62} mood="idle" />
-          <h1 className="welcome-title">想让项目经理帮你做什么？</h1>
-          {primaryId ? <button type="button" className="btn" onClick={onOpenPrimary}>继续主会话</button> :
-            mode !== "auto" && <span className="welcome-desc">直接发消息即可建立主会话，下次打开工作区会回到这里。离线演练单独保存。</span>}
-
-          <div className="starter-grid" aria-label="快捷离线体验场景">
-            {demoScenarios.map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                className="starter-card"
-                disabled={busy}
-                onClick={() => {
-                  setComposerError("");
-                  void onQuickCreate({
-                    mode: "demo",
-                    demo_scenario: item.id,
-                    user_request: item.request,
-                    interactive: item.supports_interactive,
-                    sync: false,
-                  }).catch(err => setComposerError(err instanceof Error ? err.message : "启动演示失败"));
-                }}
-              >
-                <div className="starter-card-head">
-                  <span>{item.title}</span>
-                  <span
-                    className={
-                      item.supports_interactive
-                        ? "chip chip--accent"
-                        : "chip"
-                    }
-                  >
-                    离线演练
-                  </span>
-                </div>
-                <span className="starter-card-desc">{item.description}</span>
-              </button>
-            ))}
-          </div>
-        </div>
+        <>
+          <ChatWelcome primaryId={primaryId} onOpenPrimary={onOpenPrimary} mode={mode} needsSetup={needsSetup}/>
+          {needsSetup && starters}
+        </>
       ) : isPmChannel ? (
         <div className="chat-scroll" ref={scrollRef} onScroll={event => {
           const el = event.currentTarget;
+          if (!el.clientHeight) return;
+          pmScrollTop.current = el.scrollTop;
           if (anchor.current) anchor.current.top = anchor.current.row.getBoundingClientRect().top;
           followBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
           if (followBottom.current) setUnread(false);
         }}>
           <div className="chat-column">
             <EarlierHistory label="加载更早的消息" remaining={detail.history?.message_offset ?? 0} onEarlier={earlierMessages} />
-            {detail.messages[0] ? (
-              <div className="chat-day-stamp">
-                {formatTime(detail.messages[0].created_at)}
-              </div>
-            ) : null}
-
             {detail.messages.map((msg, index) => {
               // Keep past notices in history when another turn moves the release card away.
               if (delivery && !planning && index === detail.messages.length - 1 && msg.role === "system" &&
                   ["status", "error"].includes(msg.kind) && msg.content === detail.delivery?.summary) return null;
               const human = isHumanActor(msg.actor, msg.role);
               const isError = msg.kind === "error";
+              const roleId = authorRoles.get(msg.actor) ?? msg.actor;
+              const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
               const questions = Array.isArray(msg.metadata?.questions)
                 ? (msg.metadata.questions as string[])
                 : [];
               return (
-                <div
-                  key={msg.message_id}
-                  className={
+                <Fragment key={msg.message_id}>
+                <DayStamp date={msg.created_at} previous={detail.messages[index - 1]?.created_at}/>
+                <div className={
                     human
                       ? "bubble-row bubble-row--user"
                       : "bubble-row bubble-row--bot"
                   }
                 >
-                  {!human ? (
-                    <div className="bubble-author-row">
-                      <BotAvatar
-                        roleId={msg.actor === "pm" ? "pm" : "implementer"}
-                        instanceId={msg.actor}
-                        size={16}
-                      />
-                      <span>{msg.actor === "pm" ? "PM" : msg.actor === "system" ? "系统" : msg.actor}</span>
-                      <span className="mono-xs">
-                        {formatTime(msg.created_at)}
-                      </span>
-                    </div>
-                  ) : null}
-
+                  {!human && <MessageByline actor={msg.actor} roleId={roleId} name={name}
+                    date={msg.created_at} text={msg.content || questions.join("\n")}/>}
                   <div
                     className={
                       isError
@@ -725,10 +698,12 @@ export function ChatStage({
                     {!discussing && msg === detail.messages[detail.messages.length - 1] &&
                       Array.isArray(msg.metadata.choices) && <div className="dialog-options">
                         {msg.metadata.choices.map((option: string) =>
-                          <button type="button" className="btn" key={option} onClick={() => setComposerText(option)}>{option}</button>)}
+                          <button type="button" className="btn" key={option} disabled={!composerEnabled || hasDraft || editing || mode === "auto"}
+                            onClick={() => fillComposer(option)}>{option}</button>)}
                       </div>}
                   </div>
                 </div>
+                </Fragment>
               );
             })}
 
@@ -754,7 +729,10 @@ export function ChatStage({
               <AgentMessage text={detail.workflow.follow_up} />
             </details>}
             {plan && !detail.running && <div key={plan.token} ref={confirmationRef} className="execution-confirm">
-              <strong>{planLabel} v{plan.revision} · 快照 {shortHash(plan.snapshot)}</strong>
+              <div className="confirmation-heading">
+                <ClipboardCheck size={17} aria-hidden/><h2>{planLabel} v{plan.revision} · 待确认</h2>
+                <span>快照 {shortHash(plan.snapshot)}</span>
+              </div>
               <div>允许写入：{plan.write_scope.join("、")}</div>
               {detail.dispatch_issue ? <div role="alert" className="delivery-note">{detail.dispatch_issue}</div> :
                 plan.dispatch_preview && <DispatchPreviewCard preview={plan.dispatch_preview} />}
@@ -773,9 +751,12 @@ export function ChatStage({
                   轻量直接执行模式（已停用{disabledModuleNames.join("、")}，确认后直接写入允许范围）。执行后按项核对开发自测，本轮不派发独立 QA。
                 </div>
               )}
+              {editing ? <p className="field-helper" role="status">正在编辑计划，按回车换行。提交修改后请重新核对计划。</p> :
+                mode === "auto" ? <p className="field-helper">关闭自动交付后，可编辑或确认此计划。</p> :
+                hasDraft && <p className="field-helper">先发送或清空输入内容，再编辑或确认计划。</p>}
               <div className="dialog-options">
                 <button type="button" className="btn" disabled={!canEditPlan} onClick={() => {
-                  setSelectedMode("plan"); setComposerText(plan.content);
+                  manualMode.current = selectedMode; setEditingPlan(true); setSelectedMode("plan"); fillComposer(plan.content);
                 }}>编辑计划</button>
                 <button type="button" className="btn btn--primary" disabled={!canExecute} onClick={confirmPlan}>确认并开工</button>
               </div>
@@ -803,40 +784,12 @@ export function ChatStage({
 
       {isPmChannel && <div className="composer-dock">
         {unread && <button type="button" className="jump-latest" onClick={showLatest}>
-          <ArrowDown size={14} aria-hidden/>有新进展，回到最新
+          <ArrowDown size={14} aria-hidden/>{detail?.view.pending_approvals.length ? "有待处理审批，前往查看" : "有新进展，回到最新"}
         </button>}
-        <form className="composer-shell" onSubmit={event => { event.preventDefault(); void sendMessage(); }}>
-          {activeWorkspacePath ? (
-            <div className="composer-context-bar" aria-label="当前工作区与引擎快捷切换">
-              <button
-                type="button"
-                className="composer-folder-pill"
-                disabled={switchDisabled}
-                title={`当前目录：${activeWorkspacePath}（点击切换本地路径）`}
-                onClick={onSwitchWorkspace}
-              >
-                <FolderIcon size={13} />
-                <span className="composer-folder-name">
-                  {basename(activeWorkspacePath)}
-                </span>
-                <span className="composer-folder-path mono-xs">
-                  {activeWorkspacePath}
-                </span>
-                <ChevronDownIcon size={12} />
-              </button>
-
-              <button
-                type="button"
-                className="composer-engine-pill"
-                title={detail?.mode === "demo" ? "新建任务" : "选择模型 · " + modelPillText}
-                onClick={chooseModel}
-              >
-                <SparkIcon size={12} />
-                <span>{modelPillText}</span>
-              </button>
-            </div>
-          ) : null}
-
+        <form className="composer-shell" onSubmit={event => {
+          event.preventDefault();
+          if (mode !== "auto") void sendMessage();
+        }}>
           {detail && scopeLocked && isPmChannel && <div className="execution-strip">
             {planning ? <strong>正在规划本次任务</strong> : delivering ? <strong>{delivery?.title}</strong> :
               executing ? <ExecutionProgress detail={detail} lightweight={lightweight}/> : <span>{statusLabel(status)}</span>}
@@ -853,30 +806,27 @@ export function ChatStage({
               <button type="button" className="resume-execution" disabled={!canManagePlan}
                 onClick={() => void resumeExecution()}><Play size={13} />继续{resumePhase}</button>
             </div>}
-          {queue.length > 0 && <div className="pending-turns">
-            {queue.map((item,i) => <div className="pending-turn" key={item.queued_id}>
-              <span>{item.paused || i === 0 && queueError ? "已暂停" : waitingForQueue.current === item.queued_id ? "处理中" :
-                i === 0 && held ? "等待送达确认" :
-                scopeLocked && item.mode !== "chat" ? "等待解除规划限制" : "排队中"} · {item.text}</span>
-              {i === 0 && !item.paused && <button type="button" className="btn" disabled={submitting || stoppingDiscussion}
-                onClick={() => void processQueue(item, "pause")}>暂停排队</button>}
-              {i === 0 && (item.paused || held && !discussing && !submitting) && <button type="button" className="btn"
-                disabled={!queueReady}
-                onClick={() => void processQueue(item, "send")}>{item.paused ? "继续发送" : "重试发送"}</button>}
-              <button type="button" className="icon-btn" title="取消排队" disabled={submitting}
-                onClick={() => void processQueue(item, "cancel")}><X size={14}/></button>
-            </div>)}
-          </div>}
+          {queue.length > 0 && <TurnQueue queue={queue} processing={waitingForQueue.current} pausedByError={!!queueError}
+            held={held} locked={scopeLocked} busy={submitting} stopping={stoppingDiscussion} ready={queueReady}
+            discussing={discussing} onAction={processQueue}/>}
           {queueError && <div role="alert" className="composer-hint composer-hint--error">排队已暂停，{queueError}</div>}
-          <div className="composer-pill">
+          <div className="composer-pill" data-mode={mode} data-editing={editing}>
             {mode === "auto" && <p className="delivery-note" role="status">{automaticHint}</p>}
-            {files.map((file,i) => <button type="button" className="btn" key={i}
-              onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>{file.name}<X size={14}/></button>)}
-            <label htmlFor="grok-composer" className="visually-hidden">
+            {plan && mode === "chat" && !scopeLocked && <p className="delivery-note" role="status">
+              发送对话会清除待确认计划。想保留这版计划，请用「智能」追问。
+            </p>}
+            {!!files.length && <div className="composer-files">
+              {files.map((file,i) => <button type="button" className="btn" key={i} aria-label={"移除附件 " + file.name}
+                onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>
+                <Paperclip size={14}/><span>{file.name}</span><X size={14}/>
+              </button>)}
+            </div>}
+            <label htmlFor="pm-composer" className="visually-hidden">
               给 PM 发消息
             </label>
             <textarea
-              id="grok-composer"
+              ref={composer}
+              id="pm-composer"
               rows={1}
               className="composer-textarea"
               placeholder={composerPlaceholder}
@@ -886,7 +836,7 @@ export function ChatStage({
                 if (composerError) setComposerError("");
               }}
               onKeyDown={(event) => {
-                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                if (mode !== "auto" && !editing && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
                 }
@@ -894,60 +844,80 @@ export function ChatStage({
               disabled={!composerEnabled}
             />
             <div className="composer-toolbar">
-            {live && isPmChannel && (detail || canStartLive) && <>
-              <input ref={fileRef} hidden type="file" multiple accept="image/png,image/jpeg,image/webp,text/*,.json,.md,.ts,.tsx,.py,.csv"
-                onChange={async e => {
-                  const added = Array.from(e.target.files ?? []);
-                  e.target.value = "";
-                  if (added.length + files.length > 3) return setComposerError("最多添加 3 个附件");
-                  setReadingFiles(true);
-                  try {
-                    const loaded = await Promise.all(added.map(attachment));
-                    setFiles(items => [...items, ...loaded]); setComposerError("");
-                  } catch (err) { setComposerError(String(err)); }
-                  finally { setReadingFiles(false); }
-                }}/>
-              <button type="button" className="icon-btn" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={16}/></button>
-              <div className="dialog-modes" role="group" aria-label="工作模式">
-                {scopeLocked ? <span className="next-discussion">讨论下一版</span> : <>
-                {assistantAvailable && <button type="button" aria-pressed={mode === "assistant"}
-                  title="由 PM 判断直接回答或起草计划，确认后才开工" onClick={() => setSelectedMode("assistant")}>智能</button>}
-                {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id}
-                  onClick={() => setSelectedMode(id)}>{id === "chat" ? "对话" : "规划"}</button>)}
-                {deliveryEnabled && <button type="button" className="auto-mode" aria-pressed={mode === "auto"}
-                  disabled={!autoAvailable || !composerEnabled}
-                  title={automaticHint} onClick={() => setSelectedMode("auto")}>自动交付</button>}
-                {detail && mode !== "auto" && !(mode === "plan" && hasDraft) && (plan && !hasDraft ? (
-                  <button type="button" disabled={!canEditPlan}
-                    onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>查看计划</button>
-                ) : (
-                  <button type="button" disabled={!canManagePlan} onClick={() => void sendMessage(true)}>
-                    {plan ? "更新计划" : replan ? "重新规划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}
-                  </button>
-                ))}
-                </>}
-              </div>
-            </>}
-            <div className="toolbar-spacer"/>
-            {discussing && live && <button type="button" className="icon-btn" title="停止回复并暂停排队，保留待发消息"
-              aria-label="停止回复" disabled={stoppingDiscussion} onClick={() => void stop("discussion")}>
-              <Square size={15} fill="currentColor"/>
-            </button>}
-            {needsSetup ? (
-              <button type="button" className="btn btn--primary" onClick={onConfigureEngines}>配置引擎</button>
-            ) : <button
-              type="submit"
-              className="send-circle-btn"
-              aria-label={mode === "auto" ? "发送并自动交付" : shouldQueue ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}
-              disabled={!composerEnabled || !hasDraft || (mode === "auto" && !composerText.trim())}
-            >
-              <ArrowUpIcon size={16} />
-            </button>}
+              {live && !detecting && !needsSetup && <>
+                <input ref={fileRef} hidden type="file" multiple accept="image/png,image/jpeg,image/webp,text/*,.json,.md,.ts,.tsx,.py,.csv"
+                  onChange={async e => {
+                    const added = Array.from(e.target.files ?? []);
+                    e.target.value = "";
+                    if (added.length + files.length > 3) return setComposerError("最多添加 3 个附件");
+                    setReadingFiles(true);
+                    try {
+                      const loaded = await Promise.all(added.map(attachment));
+                      setFiles(items => [...items, ...loaded]); setComposerError("");
+                    } catch (err) { setComposerError(String(err)); }
+                    finally { setReadingFiles(false); }
+                  }}/>
+                <button type="button" className="icon-btn add-file" aria-label="添加图片或文本文件" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={17}/></button>
+                {editing ? <button type="button" className="btn cancel-edit" disabled={!composerEnabled} onClick={() => {
+                  setEditingPlan(false); setSelectedMode(manualMode.current); fillComposer("");
+                }}>取消编辑</button> : mode !== "auto" && <div className="dialog-modes" role="group" aria-label="工作模式">
+                  {scopeLocked ? <span className="next-discussion">讨论下一版</span> : <>
+                    {assistantAvailable && <button type="button" aria-pressed={mode === "assistant"}
+                      title="由 PM 判断直接回答或起草计划，确认后才开工" onClick={() => setSelectedMode("assistant")}>智能</button>}
+                    {(["chat", "plan"] as const).map(id => <button key={id} type="button" aria-pressed={mode === id}
+                      onClick={() => setSelectedMode(id)}>{id === "chat" ? "对话" : "规划"}</button>)}
+                  </>}
+                </div>}
+              </>}
+              <div className="toolbar-spacer"/>
+              {modelButton}
+              {discussing && live && <button type="button" className="icon-btn" title="停止回复并暂停排队，保留待发消息"
+                aria-label="停止回复" disabled={stoppingDiscussion} onClick={() => void stop("discussion")}>
+                <Square size={15} fill="currentColor"/>
+              </button>}
+              {detecting ? <span className="field-helper" role="status">正在检测引擎…</span> : needsSetup ? (
+                <button type="button" className="btn btn--primary" onClick={onConfigureEngines}>配置引擎</button>
+              ) : mode === "auto" ? (
+                <button type="button" className="btn btn--delivery" disabled={!composerEnabled || !composerText.trim()}
+                  onClick={() => void sendMessage()}><Rocket size={15}/>发送并自动交付</button>
+              ) : editing ? (
+                <button type="submit" className="btn btn--primary" disabled={!composerEnabled || !composerText.trim()}>
+                  {shouldQueue ? "排队提交" : "提交修改"}
+                </button>
+              ) : <button type="submit" className="send-circle-btn" disabled={!composerEnabled || !hasDraft}
+                aria-label={shouldQueue ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}>
+                <ArrowUp size={19} strokeWidth={2.4}/>
+              </button>}
             </div>
+          </div>
+          <div className="composer-context-bar" aria-label="工作区与计划操作">
+            {activeWorkspacePath && <button type="button" className="composer-folder-pill" disabled={switchDisabled}
+              title={"切换工作区 · " + activeWorkspacePath} onClick={onSwitchWorkspace}>
+              <FolderOpen size={14}/><span className="composer-folder-name">{basename(activeWorkspacePath)}</span><ChevronDown size={12}/>
+            </button>}
+            {deliveryEnabled && !detecting && !needsSetup && !scopeLocked && !editing && <button type="button" className="auto-mode"
+              aria-pressed={mode === "auto"} disabled={!autoAvailable || !composerEnabled}
+              title={automaticHint} onClick={() => {
+                if (mode === "auto") setSelectedMode(manualMode.current);
+                else { manualMode.current = selectedMode; setSelectedMode("auto"); }
+              }}><Rocket size={14}/>{mode === "auto" ? "关闭自动交付" : "自动交付"}</button>}
+            {plan && !detail?.running && <button type="button" className="plan-action"
+              onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>
+              <ClipboardCheck size={14}/>查看计划
+            </button>}
+            {live && detail && !scopeLocked && mode !== "auto" && !plan && !hasDraft && !editing && (
+              <button type="button" className="plan-action create-plan" disabled={!canManagePlan || !!detail.workspace_busy}
+                title="请 PM 根据已有讨论生成计划" onClick={() => void sendMessage(true)}>
+                <Send size={13}/>{replan ? "重新规划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}
+              </button>
+            )}
+            {!detail && !detecting && !needsSetup && <span className="key-hint">{mode === "auto" ? "Enter 换行，点击按钮发送" : "Enter 发送 · Shift + Enter 换行"}</span>}
           </div>
           {composerError && <div role="alert" className="composer-hint composer-hint--error">{composerError}</div>}
         </form>
       </div>}
+      {!needsSetup && starters}
+      </div>
     </section>
   );
 }

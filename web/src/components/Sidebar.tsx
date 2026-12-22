@@ -1,38 +1,27 @@
-import { useMemo, useState } from "react";
-import { Network, SlidersHorizontal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown, ChevronRight, FileText, LayoutDashboard, ListChecks, LockKeyhole, MessagesSquare,
+  Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, ShieldCheck, SlidersHorizontal,
+  SquarePen, Sun, X, type LucideIcon,
+} from "lucide-react";
 import type {
-  ConfigResponse,
-  HarnessesResponse,
-  ProjectDetailResponse,
-  ProjectSummary,
-  SessionChange,
-  RoleManifest,
+  ConfigResponse, HarnessesResponse, ProjectDetailResponse, ProjectSummary, RoleManifest, RoutingTier, SessionChange,
 } from "../types/api";
-import { defaultHarness, engineLabel, formatTime, memberLabel, modelLabel, roleLabel } from "../utils/format";
+import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { currentOrders } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
 import { primarySession } from "../utils/primarySession";
 import { SessionTree } from "./SessionTree";
 import { BotAvatar, type BotMood } from "./BotAvatar";
-import {
-  ChevronDownIcon,
-  PlusIcon,
-  SearchIcon,
-  ShieldIcon,
-  SparkIcon,
-  SpecIcon,
-  SunMoonIcon,
-  TasksIcon,
-} from "./Icons";
 
-export type ActiveView = "home" | "chat" | "board" | "tasks" | "spec" | "evidence";
-
+export type ActiveView = "chat" | "board" | "tasks" | "spec" | "evidence";
 
 interface SidebarProps {
   engines?: HarnessesResponse | null;
   onSettings: () => void;
-  onModels: (role: string) => void;
+  onModels: (role: string, session?: boolean) => void;
   open: boolean;
+  inactive?: boolean;
   skin: "midnight" | "daylight";
   config: ConfigResponse | null;
   roles: RoleManifest[];
@@ -49,449 +38,251 @@ interface SidebarProps {
   onSessionChange: SessionChange;
   onToggleSkin: () => void;
   onLogout?: () => void;
+  onOpenMobile: () => void;
   onCloseMobile: () => void;
 }
 
 function moodForStatus(status: string, running = false): BotMood {
-  if (running || status === "in_progress" || status === "planning" || status === "execution") {
-    return "working";
-  }
-  if (status === "clarifying" || status === "waiting_user" || status === "waiting_approval" || status === "rework") {
-    return "waiting";
-  }
-  if (status === "blocked" || status === "reconciling_operation") {
-    return "alert";
-  }
-  return "idle";
+  if (["blocked", "failed", "reconciling_operation"].includes(status)) return "alert";
+  if (["clarifying", "waiting_user", "waiting_approval", "awaiting_review"].includes(status)) return "waiting";
+  if (running || ["in_progress", "execution", "planning", "rework"].includes(status)) return "working";
+  return ["accepted", "completed"].includes(status) ? "ok" : "idle";
 }
 
-function shortClock(iso: string): string {
-  if (!iso) return "";
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return "";
-  return date.toLocaleTimeString("zh-CN", {
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-  });
+function closeSessionMenu() {
+  if (window.CSS?.supports("selector(:popover-open)")) {
+    document.querySelector<HTMLElement>(".session-menu:popover-open")?.hidePopover();
+  }
+}
+
+type Member = {instanceId: string; roleId: string; status: string; subtitle: string; tier?: RoutingTier | null};
+
+function participants(detail: ProjectDetailResponse | null): Member[] {
+  if (!detail) return [];
+  if (detail.workflow.mode !== "execute") {
+    return (detail.workflow.consultants ?? []).map(id => ({
+      instanceId: id, roleId: id, status: detail.running ? "in_progress" : "idle",
+      subtitle: detail.running ? "参与讨论" : "查看咨询记录",
+    }));
+  }
+  const team = new Map<string, Member>();
+  for (const m of detail.brief?.selected_members ?? []) {
+    team.set(m.instance_id, {instanceId: m.instance_id, roleId: m.role_id, status: "pending", subtitle: m.rationale});
+  }
+  // Support orders can introduce a member after the brief has been accepted.
+  for (const order of currentOrders(detail)) {
+    const id = order.instance_id;
+    team.set(id, {instanceId: id, roleId: order.role_id, status: order.status,
+      subtitle: order.blocked_reason || team.get(id)?.subtitle || order.goal});
+  }
+  return [...team.values()];
+}
+
+interface RailButtonProps {
+  label: string;
+  icon: LucideIcon;
+  selected?: boolean;
+  count?: number;
+  onClick: () => void;
+}
+
+function RailButton({label, icon: Icon, selected, count, onClick}: RailButtonProps) {
+  return <button type="button" className="rail-button" aria-current={selected ? "page" : undefined}
+    title={label} aria-label={label} onClick={onClick}>
+    <Icon size={19} aria-hidden/>
+    <span>{label === "智能看板" ? "看板" : label.split("与")[0]}</span>
+    {!!count && <b aria-label={count + " 条"}>{count > 99 ? "99+" : count}</b>}
+  </button>;
+}
+
+function RosterGroup({kind, roster, startOpen = true, needle, engines, detail, selected: active, onModels, onSelectBot, onCloseMobile}: {
+  kind: "available" | "plan" | "team"; roster: Member[]; startOpen?: boolean; needle: string;
+  engines: HarnessesResponse | null; detail: ProjectDetailResponse | null; selected: string | null;
+} & Pick<SidebarProps, "onModels" | "onSelectBot" | "onCloseMobile">) {
+  const assigned = kind === "team";
+  const key = "pm-orch-collapse-" + (assigned ? "roster" : kind);
+  const [choice, setChoice] = useState(() => readPreference(key));
+  const matches = roster.filter(m => !needle || [m.roleId, m.instanceId, memberLabel(m.roleId, m.instanceId)]
+    .some(s => s.toLowerCase().includes(needle)));
+  if (!matches.length) return null;
+  const expanded = !!needle || (choice === null ? startOpen : choice === "0");
+  const session = detail?.mode === "live";
+  const heading = assigned ? detail?.workflow.mode === "execute" ? "协作成员" : "咨询成员"
+    : kind === "plan" ? "计划成员" : "可用助手";
+  return <div className="roster-group team-list">
+    <button type="button" className="roster-group-head roster-group-toggle team-heading" aria-expanded={expanded}
+      disabled={!!needle} onClick={() => {
+        setChoice(expanded ? "1" : "0");
+        savePreference(key, expanded ? "1" : "0");
+      }}>
+      <span className="roster-group-title">
+        <ChevronDown size={14} className={expanded ? "group-chevron" : "group-chevron is-collapsed"}/>
+        {heading}
+      </span>
+      {!expanded && <span className="team-stack">{matches.slice(0, 4).map(m =>
+        <BotAvatar key={m.instanceId} roleId={m.roleId} instanceId={m.instanceId} size={20}/>)}</span>}
+      <span className="group-count">{matches.length}</span>
+    </button>
+    {expanded && matches.map(m => {
+      const name = memberLabel(m.roleId, m.instanceId);
+      const binding = modelLabel(engines, session ? detail.harness_config : defaultHarness(engines), m.roleId, m.instanceId, m.tier);
+      const purpose = assigned ? "查看成员记录" : session ? "设置当前会话模型" : "设置新会话默认模型";
+      const selected = assigned && active === m.instanceId;
+      return <button key={m.instanceId} type="button" className="roster-item" aria-current={selected ? "page" : undefined}
+        aria-label={name + " · " + purpose + (assigned && m.status !== "idle" ? " · " + statusLabel(m.status) : "")}
+        title={purpose + " · " + name + " · " + (assigned ? m.subtitle : binding)}
+        onClick={() => {
+          if (assigned) onSelectBot(m.instanceId);
+          else onModels(m.instanceId, session);
+          onCloseMobile();
+        }}>
+        <BotAvatar roleId={m.roleId} instanceId={m.instanceId} size={34} mood={moodForStatus(m.status)}/>
+        <span className="roster-item-body">
+          <span className="roster-item-top"><span className="roster-name">{name}</span>
+            {assigned && m.status !== "idle" && <small data-tone={moodForStatus(m.status)}>{statusLabel(m.status)}</small>}
+          </span>
+          <span className="roster-preview">{m.subtitle}</span>
+        </span>
+        {!assigned && <SlidersHorizontal className="member-action" size={14} aria-hidden/>}
+      </button>;
+    })}
+  </div>;
 }
 
 export function Sidebar({
-  engines,
-  onSettings,
-  onModels,
-  open,
-  skin,
-  config,
-  roles,
-  projects,
-  selectedProjectId,
-  detail,
-  activeView,
-  activeBotId,
-  onSelectProject,
-  onGoHome,
-  onSelectBot,
-  onSelectView,
-  onOpenNewDialog,
-  onSessionChange,
-  onToggleSkin,
-  onLogout,
-  onCloseMobile,
+  engines = null, onSettings, onModels, open, inactive, skin, config, roles, projects, selectedProjectId,
+  detail, activeView, activeBotId, onSelectProject, onGoHome, onSelectBot, onSelectView,
+  onOpenNewDialog, onSessionChange, onToggleSkin, onLogout, onOpenMobile, onCloseMobile,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
-  const [rosterCollapsed, setRosterCollapsed] = useState<boolean>(
-    () => readPreference("pm-orch-collapse-roster") === "1"
-  );
-
-  function toggleRoster() {
-    setRosterCollapsed(!rosterCollapsed);
-    savePreference("pm-orch-collapse-roster", rosterCollapsed ? "0" : "1");
-  }
-
-  const needle = query.trim().toLowerCase();
+  const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-sidebar") === "compact");
+  const search = useRef<HTMLInputElement>(null);
   const primary = primarySession(projects);
+  const team = useMemo(() => participants(detail), [detail]);
+  const preview = detail?.workflow.mode === "plan" && !detail.dispatch_issue && detail.workflow.plan?.dispatch_preview;
+  const assigned = team.length > 0;
+  const available = roles.filter(r => r.id !== "pm").map(r => ({
+    instanceId: r.id, roleId: r.id, status: "idle", subtitle: r.responsibilities?.[0]?.split(/[，。、；]/)[0] || "选择模型",
+  }));
+  const planned = preview ? preview.proposal.selected_members.map(m => ({
+    instanceId: m.instance_id, roleId: m.role_id, status: "idle", subtitle: m.rationale, tier: m.routing_tier,
+  })) : [];
+  const needle = query.trim().toLowerCase();
+  const theme = skin === "midnight" ? "切换浅色模式" : "切换深色模式";
+  const defaults = defaultHarness(engines);
+  const provider = engines?.defaults || engines?.harnesses.some(h => h.authenticated)
+    ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
+  const last = detail?.messages.at(-1);
+  const pmStatus = detail?.view.status ?? "idle";
+  const pmMood = moodForStatus(pmStatus, detail?.running);
+  const pmSelected = activeView === "chat" && activeBotId === "pm";
+  const pmCaption = detail?.title || detail?.view.user_request || (primary ? "新会话" : "提问、规划与协作");
 
-  const teamRoster = useMemo(() => {
-    const orderStatusByInstance = new Map<string, string>();
-    if (detail) {
-      if (detail.workflow.mode !== "execute") {
-        return detail.workflow.consultants.map(roleId => ({
-          instanceId: roleId, roleId, label: roleLabel(roleId), status: detail.running ? "in_progress" : "idle"
-        }));
-      }
-      const orders = currentOrders(detail);
-      for (const order of orders) {
-        orderStatusByInstance.set(order.instance_id, order.status);
-      }
-      const members = detail.brief?.selected_members ?? [];
-      const seen = new Set<string>();
-      const rows: Array<{
-        instanceId: string;
-        roleId: string;
-        label: string;
-        status: string;
-      }> = [];
-
-      for (const member of members) {
-        seen.add(member.instance_id);
-        const orderStatus = orderStatusByInstance.get(member.instance_id) ?? "pending";
-        rows.push({
-          instanceId: member.instance_id,
-          roleId: member.role_id,
-          label: memberLabel(member.role_id, member.instance_id),
-          status: orderStatus,
-        });
-      }
-
-      // Include dynamically added support orders (e.g., mid-run DevOps or Security review)
-      for (const order of orders) {
-        if (seen.has(order.instance_id)) continue;
-        seen.add(order.instance_id);
-        rows.push({
-          instanceId: order.instance_id,
-          roleId: order.role_id,
-          label: memberLabel(order.role_id, order.instance_id),
-          status: order.status,
-        });
-      }
-      return rows;
+  function collapse(next: boolean) {
+    setCollapsed(next);
+    savePreference("pm-orch-sidebar", next ? "compact" : "expanded");
+  }
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.isComposing ||
+        event.key.toLowerCase() !== "k" || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      closeSessionMenu();
+      const mobile = window.matchMedia("(max-width: 820px)").matches;
+      if (mobile || inactive) onOpenMobile();
+      if (!mobile) collapse(false);
+      requestAnimationFrame(() => { search.current?.focus(); search.current?.select(); });
     }
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [onOpenMobile, inactive]);
 
-    return roles
-      .filter((r) => r.id !== "pm")
-      .map((role) => ({
-        instanceId: role.id,
-        roleId: role.id,
-        label: roleLabel(role.id),
-        status: "idle",
-      }));
-  }, [detail, roles]);
+  function go(view: ActiveView) {
+    if (view === "chat") onSelectBot("pm");
+    else onSelectView(view);
+    onCloseMobile();
+  }
+  const common = {needle, engines, detail, selected: activeView === "chat" ? activeBotId : null,
+    onSelectBot, onModels, onCloseMobile};
 
-  const filteredRoster = useMemo(() => {
-    if (!needle) return teamRoster;
-    return teamRoster.filter(
-      (item) =>
-        item.label.toLowerCase().includes(needle) ||
-        item.instanceId.toLowerCase().includes(needle) ||
-        item.roleId.toLowerCase().includes(needle)
-    );
-  }, [teamRoster, needle]);
-
-
-  const workOrdersEnabled = config?.features?.work_orders_enabled ?? true;
-  const pmNeedsAttention =
-    detail?.workflow.mode === "execute" &&
-    (detail.view.status === "clarifying" ||
-      detail.view.status === "waiting_user" ||
-      detail.view.status === "waiting_approval");
-
-  const readyLocal = engines?.harnesses.find(
-    (h) => h.backend !== "custom_api" && h.authenticated
-  );
-  const providerCaption = engines?.defaults ? modelLabel(engines, engines.defaults) : readyLocal
-    ? `${readyLocal.display_name}${readyLocal.default_model ? ` · ${readyLocal.default_model}` : ""}`
-    : config?.llm.provider_mode === "openai_official"
-    ? `OpenAI · ${config.llm.model}`
-    : config?.llm.provider_mode === "openai_compatible"
-    ? `兼容 API · ${config.llm.model}`
-    : "离线演示模式";
-
-  return (
-    <aside
-      className={open ? "sidebar is-open" : "sidebar"}
-      aria-label="团队联系人与项目侧边栏"
-    >
+  return <aside className={"sidebar" + (open ? " is-open" : "") + (collapsed ? " is-compact" : "")}
+    aria-label="团队联系人与项目侧边栏" inert={inactive}>
+    <nav className="workspace-rail" aria-label="视图切换">
+      <button type="button" className="icon-btn sidebar-fold" aria-expanded={!collapsed} aria-controls="workspace-roster"
+        title={collapsed ? "展开侧栏" : "收起侧栏"} aria-label={collapsed ? "展开侧栏" : "收起侧栏"}
+        onClick={() => collapse(!collapsed)}>
+        {collapsed ? <PanelLeftOpen size={18}/> : <PanelLeftClose size={18}/>}
+      </button>
+      <button type="button" className="icon-btn mobile-menu-btn sidebar-dismiss" aria-label="关闭侧栏" onClick={onCloseMobile}><X size={18}/></button>
+      <RailButton label="对话" icon={MessagesSquare} selected={activeView === "chat"} onClick={() => go("chat")}/>
+      <RailButton label="智能看板" icon={LayoutDashboard} selected={activeView === "board"} onClick={() => go("board")}/>
+      {config?.features?.work_orders_enabled !== false && <RailButton label="工单与进度" icon={ListChecks}
+        selected={activeView === "tasks"} count={detail?.view.work_orders.length} onClick={() => go("tasks")}/>}
+      <RailButton label="方案与契约" icon={FileText} selected={activeView === "spec"} onClick={() => go("spec")}/>
+      <RailButton label="证据与审批" icon={ShieldCheck} selected={activeView === "evidence"}
+        count={detail?.view.pending_approvals.length} onClick={() => go("evidence")}/>
+      <div className="rail-spacer"/>
+      <button type="button" className="icon-btn rail-models" title="新会话默认模型" aria-label="新会话默认模型" onClick={() => onModels("")}><SlidersHorizontal size={18}/></button>
+      {onLogout && <button type="button" className="icon-btn rail-models" title="锁定退出" aria-label="锁定退出" onClick={onLogout}><LockKeyhole size={17}/></button>}
+      <button type="button" className="icon-btn" title={theme} aria-label={theme} onClick={onToggleSkin}>
+        {skin === "midnight" ? <Sun size={18}/> : <Moon size={18}/>}
+      </button>
+      <button type="button" className="icon-btn" title="引擎与 API" aria-label="引擎与 API" onClick={onSettings}><Settings2 size={19}/></button>
+    </nav>
+    <div className="workspace-roster" id="workspace-roster">
       <div className="sidebar-top">
-        <button
-          type="button"
-          className="sidebar-brand"
-          title="返回首页"
-          onClick={() => {
-            onGoHome();
-            onCloseMobile();
-          }}
-        >
-          <img src="/icon.svg?v=306ff00b7d" width="24" height="24" alt="" />
-          <span>PM Orchestrator</span>
+        <button type="button" className="sidebar-brand" title="返回首页" onClick={() => { onGoHome(); onCloseMobile(); }}>
+          <img src="/icon.svg?v=306ff00b7d" width="21" height="21" alt=""/>PM Orchestrator
         </button>
-        <div className="sidebar-top-actions">
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label={skin === "midnight" ? "切换浅色皮肤" : "切换暗黑皮肤"}
-            title={skin === "midnight" ? "切换 Daylight 浅色" : "切换 Midnight 暗黑"}
-            onClick={onToggleSkin}
-          >
-            <SunMoonIcon size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            aria-label="新建协作项目"
-            title="新建协作项目"
-            onClick={() => {
-              onOpenNewDialog();
-              onCloseMobile();
-            }}
-          >
-            <PlusIcon size={16} />
-          </button>
-        </div>
+        <button type="button" className="icon-btn" aria-label="新建会话" title="新建会话"
+          onClick={() => { onOpenNewDialog(); onCloseMobile(); }}>
+          <SquarePen size={17}/>
+        </button>
       </div>
-
       <div className="sidebar-search-wrap">
         <div className="search-box">
-          <SearchIcon size={14} />
-          <label htmlFor="roster-search" className="visually-hidden">
-            搜索项目或团队成员
-          </label>
-          <input
-            id="roster-search"
-            type="search"
-            className="search-input"
-            placeholder="搜索项目或成员…"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-          />
+          <Search size={15} aria-hidden/>
+          <input id="roster-search" ref={search} type="search" className="search-input" aria-label="搜索项目或团队成员"
+            aria-keyshortcuts="Control+k Meta+k" placeholder="搜索会话或成员" value={query}
+            onChange={event => setQuery(event.target.value)}/>
+          {query ? <button type="button" className="icon-btn clear-search" aria-label="清空搜索" onClick={() => {
+            setQuery(""); search.current?.focus();
+          }}><X size={14}/></button> : <kbd aria-hidden="true">{typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>}
         </div>
       </div>
-
-      <div className="sidebar-scroll">
-        {/* Pinned PM Channel */}
-        <div className="roster-group">
-          <div className="roster-group-head">
-            {primary && primary.project_id !== selectedProjectId ? (
-              <button type="button" className="primary-link" onClick={() => {
-                onSelectProject(primary.project_id, "chat");
-                onCloseMobile();
-              }}>回到主会话</button>
-            ) : <span>{primary ? "工作区主会话" : "主协调频道"}</span>}
-            {detail?.workflow.mode === "execute" && (
-              <span className="mono-xs">
-                {workOrdersEnabled || detail.mode === "demo" ? `步骤 ${detail.current_step}/5` : "轻量执行"}
+      <div className="sidebar-scroll" onScroll={closeSessionMenu}>
+        <div className="roster-group pm-roster">
+          <button type="button" className="roster-item" aria-current={pmSelected ? "page" : undefined}
+            title={pmCaption} onClick={() => go("chat")}>
+            <BotAvatar roleId="pm" size={39} mood={pmMood}/>
+            <span className="roster-item-body">
+              <span className="roster-item-top">
+                <span className="roster-name">PM 主助手</span>
+                {pmMood !== "idle" ? <small data-tone={pmMood}>{pmMood === "working" ? "工作中" : statusLabel(pmStatus)}</small> :
+                  last && <time className="roster-time">{new Date(last.created_at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit"})}</time>}
               </span>
-            )}
-          </div>
-          <button
-            type="button"
-            className={
-              activeView === "chat" && activeBotId === "pm"
-                ? "roster-item is-active"
-                : "roster-item"
-            }
-            onClick={() => {
-              if (primary && !selectedProjectId) {
-                onSelectProject(primary.project_id, "chat");
-                onCloseMobile();
-                return;
-              }
-              onSelectBot("pm");
-              onSelectView("chat");
-              onCloseMobile();
-            }}
-          >
-            <BotAvatar
-              roleId="pm"
-              size={38}
-              mood={
-                detail
-                  ? moodForStatus(detail.view.status, detail.running)
-                  : "idle"
-              }
-            />
-            <div className="roster-item-body">
-              <div className="roster-item-top">
-                <span className="roster-name">PM 主控室</span>
-                <span className="roster-time">
-                  {detail?.messages[detail.messages.length - 1]
-                    ? shortClock(
-                        detail.messages[detail.messages.length - 1].created_at
-                      )
-                    : ""}
-                </span>
-              </div>
-              <div className="roster-item-bottom">
-                <span className="roster-preview">
-                  {detail
-                    ? detail.title || detail.view.user_request
-                    : primary?.title || primary?.user_request || "直接发需求，按需安排成员"}
-                </span>
-                {pmNeedsAttention ? (
-                  <span className="unread-pill unread-pill--warn">待办</span>
-                ) : detail?.running ? (
-                  <span className="unread-pill">运行</span>
-                ) : null}
-              </div>
-            </div>
-          </button>
-        </div>
-
-        {/* Team Member Bots Roster */}
-        <div className="roster-group">
-          <button
-            type="button"
-            className="roster-group-head roster-group-toggle"
-            aria-expanded={!rosterCollapsed}
-            onClick={toggleRoster}
-          >
-            <span className="roster-group-title">
-              <ChevronDownIcon
-                size={12}
-                className={
-                  rosterCollapsed ? "group-chevron is-collapsed" : "group-chevron"
-                }
-              />
-              <span>{detail ? "本项目团队成员" : "内置角色花名册"}</span>
-            </span>
-            <span className="mono-xs">{filteredRoster.length}</span>
-          </button>
-          {!rosterCollapsed &&
-            filteredRoster.map((member) => {
-              const selected =
-                Boolean(detail) &&
-                activeView === "chat" &&
-                activeBotId === member.instanceId;
-              const badge =
-                member.status === "blocked" ? (
-                  <span className="unread-pill unread-pill--bad">!</span>
-                ) : member.status === "accepted" ? (
-                  <span className="unread-pill unread-pill--ok">✓</span>
-                ) : null;
-
-              if (!detail) {
-                return (
-                  <button key={member.instanceId} className="roster-item role-model-btn" type="button"
-                    title={`选择模型 · ${modelLabel(engines ?? null, defaultHarness(engines ?? null), member.roleId)}`}
-                    onClick={() => onModels(member.roleId)}>
-                    <BotAvatar
-                      roleId={member.roleId}
-                      instanceId={member.instanceId}
-                      size={28}
-                      mood="idle"
-                    />
-                    <div className="roster-item-body">
-                      <div className="roster-item-top">
-                        <span className="roster-name">{member.label}</span>
-                      </div>
-                    </div>
-                    <ChevronDownIcon size={13} />
-                  </button>
-                );
-              }
-
-              return (
-                <button
-                  key={member.instanceId}
-                  type="button"
-                  className={selected ? "roster-item is-active" : "roster-item"}
-                  onClick={() => {
-                    onSelectBot(member.instanceId);
-                    onSelectView("chat");
-                    onCloseMobile();
-                  }}
-                >
-                  <BotAvatar
-                    roleId={member.roleId}
-                    instanceId={member.instanceId}
-                    size={28}
-                    mood={moodForStatus(member.status)}
-                  />
-                  <div className="roster-item-body">
-                    <div className="roster-item-top">
-                      <span className="roster-name">{member.label}</span>
-                      {badge}
-                    </div>
-                  </div>
-                </button>
-              );
-            })}
-        </div>
-
-        <SessionTree
-          projects={projects}
-          workspace={config?.workspace ?? ""}
-          selectedId={selectedProjectId}
-          needle={needle}
-          onSelect={onSelectProject}
-          onNew={(path, demo) => {
-            onOpenNewDialog(path, demo);
-            onCloseMobile();
-          }}
-          onChange={onSessionChange}
-        />
-      </div>
-
-      <nav className="sidebar-nav" aria-label="视图切换">
-        <button type="button" className="nav-row" onClick={() => onModels("")}>
-          <SlidersHorizontal size={15} /><span>模型选择</span>
-        </button>
-        <button type="button" className="nav-row" onClick={onSettings}>
-          <SparkIcon size={15} /><span>引擎与 API</span>
-        </button>
-        <button type="button" className={activeView === "board" ? "nav-row is-active" : "nav-row"}
-          aria-current={activeView === "board" ? "page" : undefined}
-          onClick={() => { onSelectView("board"); onCloseMobile(); }}>
-          <Network size={15} /><span>智能看板</span>
-        </button>
-        {workOrdersEnabled && (
-          <button
-            type="button"
-            className={activeView === "tasks" ? "nav-row is-active" : "nav-row"}
-            onClick={() => {
-              onSelectView("tasks");
-              onCloseMobile();
-            }}
-          >
-            <TasksIcon size={15} />
-            <span>工单与进度</span>
-            <span className="nav-row-badge">
-              {detail?.view.work_orders.length ?? 0}
+              <span className="roster-preview">{pmCaption}</span>
             </span>
           </button>
-        )}
-
-        <button
-          type="button"
-          className={activeView === "spec" ? "nav-row is-active" : "nav-row"}
-          onClick={() => {
-            onSelectView("spec");
-            onCloseMobile();
-          }}
-        >
-          <SpecIcon size={15} />
-          <span>方案与契约</span>
-          <span className="nav-row-badge">
-            {detail?.specs.length ? `v${detail.view.current_spec_version}` : "0"}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          className={activeView === "evidence" ? "nav-row is-active" : "nav-row"}
-          onClick={() => {
-            onSelectView("evidence");
-            onCloseMobile();
-          }}
-        >
-          <ShieldIcon size={15} />
-          <span>证据与审批</span>
-          <span className="nav-row-badge">
-            {(detail?.evidence.length ?? 0) +
-              (detail?.approval_requests.length ?? 0)}
-          </span>
-        </button>
-      </nav>
-
-      <div className="sidebar-footer" title={config?.workspace ?? ""}>
-        <div className="user-pill">
-          <span className="user-initial">PM</span>
-          <span className="user-pill-label">{detail?.mode === "live" ? engineLabel(detail.harness_config) : providerCaption}</span>
+          {primary && primary.project_id !== selectedProjectId && <button type="button" className="primary-link" onClick={() => {
+            onSelectProject(primary.project_id, "chat"); onCloseMobile();
+          }}>回到主会话<ChevronRight size={13}/></button>}
         </div>
-        {onLogout ? <button className="token-lock" onClick={onLogout}>锁定退出</button> : <span className="mono-xs">
-          {detail ? formatTime(detail.events[detail.events.length - 1]?.created_at ?? "").slice(0, 5) : "v0.3"}
-        </span>}
+        {planned.length > 0 && <RosterGroup {...common} kind="plan" roster={planned}/>}
+        {assigned && <RosterGroup {...common} kind="team" roster={team}/>}
+        {!assigned && !preview && detail?.mode !== "demo" &&
+          <RosterGroup {...common} kind="available" roster={available} startOpen={!projects.length}/>}
+        <SessionTree projects={projects} workspace={config?.workspace ?? ""} selectedId={selectedProjectId}
+          selectedHasPlan={detail ? detail.workflow.mode === "plan" && !!detail.workflow.plan && !detail.running : undefined}
+          needle={needle} onSelect={onSelectProject} onNew={(path, demo) => { onOpenNewDialog(path, demo); onCloseMobile(); }}
+          onChange={onSessionChange}/>
       </div>
-    </aside>
-  );
+      <div className="sidebar-footer">
+        <button type="button" className="default-model" title={"新会话默认模型 · " + provider} onClick={() => onModels("")}>
+          <SlidersHorizontal size={16}/><span><strong>新会话默认模型</strong><small>{provider}</small></span>
+        </button>
+        {onLogout && <button type="button" className="icon-btn" title="锁定退出" aria-label="锁定退出" onClick={onLogout}><LockKeyhole size={16}/></button>}
+      </div>
+    </div>
+  </aside>;
 }

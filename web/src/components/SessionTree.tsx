@@ -12,6 +12,7 @@ interface Props {
   projects: ProjectSummary[];
   workspace: string;
   selectedId: string | null;
+  selectedHasPlan?: boolean;
   needle: string;
   onSelect: (id: string) => void;
   onNew: (path?: string, demo?: boolean) => void;
@@ -19,6 +20,14 @@ interface Props {
 }
 
 const demoGroup = "离线演示";
+// Only a cue to open the conversation. A list summary cannot authorize a turn.
+function attentionLabel(p: ProjectSummary, hasPlan = true) {
+  if (p.pending_approval_count || p.status === "waiting_approval") return "待审批";
+  if (p.status === "plan" && hasPlan) return "待确认";
+  if (["waiting_user", "clarifying"].includes(p.status)) return "待回复";
+  if (p.status === "reconciling_operation") return "待核对";
+  return "";
+}
 const labels = {
   rename: "重命名会话", archive: "归档会话", restore: "恢复会话",
   trash: "移入回收站", purge: "彻底删除",
@@ -39,22 +48,38 @@ function More({ label, children }: { label: string; children: ReactNode }) {
     <button type="button" className="icon-btn session-more" title={label} aria-label={label}
       aria-controls={id} popoverTarget={id} onClick={event => {
         const box = event.currentTarget.getBoundingClientRect();
-        const style = menu.current!.style;
-        style.left = Math.max(8, box.right - 166) + "px";
-        const above = box.bottom + 180 > window.innerHeight;
-        style.top = above ? "auto" : box.bottom + 3 + "px";
-        style.bottom = above ? window.innerHeight - box.top + 3 + "px" : "auto";
+        requestAnimationFrame(() => {
+          const panel = menu.current;
+          if (!panel?.offsetHeight) return;
+          const below = window.innerHeight - box.bottom;
+          const above = below < panel.offsetHeight + 11 && box.top > below;
+          const top = above ? box.top - panel.offsetHeight - 3 : box.bottom + 3;
+          panel.style.left = Math.max(8, box.right - panel.offsetWidth) + "px";
+          panel.style.top = Math.max(8, Math.min(top, window.innerHeight - panel.offsetHeight - 8)) + "px";
+        });
       }}>
       <Ellipsis size={16} />
     </button>
     <div id={id} popover="auto" className="session-menu" ref={menu}
+      onToggle={event => {
+        if (event.newState === "open") event.currentTarget.querySelector<HTMLButtonElement>("button:enabled")?.focus({preventScroll: true});
+      }}
+      onKeyDown={event => {
+        if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button:enabled"));
+        const delta = event.key === "ArrowUp" ? -1 : 1;
+        const index = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+          : (buttons.indexOf(document.activeElement as HTMLButtonElement) + delta + buttons.length) % buttons.length;
+        buttons[index]?.focus();
+      }}
       onClick={() => menu.current?.hidePopover()}>
       {children}
     </div>
   </>;
 }
 
-type Prompt = { project: ProjectSummary; action: "rename" | "trash" | "purge" };
+type Prompt = { project: ProjectSummary; action: "rename" | "archive" | "trash" | "purge" };
 
 function SessionDialog({ prompt, onClose, onChange }: {
   prompt: Prompt; onClose: () => void; onChange: SessionChange;
@@ -67,7 +92,8 @@ function SessionDialog({ prompt, onClose, onChange }: {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
-    ref.current?.querySelector("input")?.select();
+    if (action === "rename") ref.current?.querySelector("input")?.select();
+    else ref.current?.querySelector<HTMLButtonElement>(".dialog-foot button")?.focus();
   }, []);
   return <dialog className="app-dialog session-dialog" ref={ref} aria-label={labels[action]}
     onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
@@ -95,15 +121,16 @@ function SessionDialog({ prompt, onClose, onChange }: {
               value={title} onChange={event => setTitle(event.target.value)} />
           : <>
               <strong>{name}</strong>
-              <p>{action === "trash"
+              <p>{action === "archive" ? "可从「已归档会话」恢复。未发送的输入不会保留。" : action === "trash"
                 ? "会话可从回收站恢复，项目文件不受影响。"
                 : "会话、工单、审批和执行记录将永久删除，无法恢复。不会删除项目文件。"}</p>
+              {project.is_primary && <p>此操作会解除主会话绑定。</p>}
             </>}
         {error && <span role="alert">{error}</span>}
       </div>
       <div className="dialog-foot">
         <button type="button" className="btn" disabled={busy} onClick={onClose}>取消</button>
-        <button type="submit" className={action === "rename" ? "btn btn--primary" : "btn btn--danger"}
+        <button type="submit" className={action === "rename" || action === "archive" ? "btn btn--primary" : "btn btn--danger"}
           disabled={busy || (action === "rename" && !title.trim())}>
           {action === "rename" ? "保存" : labels[action]}
         </button>
@@ -112,7 +139,7 @@ function SessionDialog({ prompt, onClose, onChange }: {
   </dialog>;
 }
 
-export function SessionTree({ projects, workspace, selectedId, needle, onSelect, onNew, onChange }: Props) {
+export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, needle, onSelect, onNew, onChange }: Props) {
   const key = "pm-orch-folders:" + workspace;
   const [folded, setFolded] = useState<string[]>(() => {
     try {
@@ -121,6 +148,11 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
     } catch { return []; }
   });
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-collapse-projects") === "1");
+  const [onlyPending, setOnlyPending] = useState(false);
+  const attentionFor = (p: ProjectSummary) => attentionLabel(p, p.project_id === selectedId ? selectedHasPlan : undefined);
+  const pending = projects.filter(p => p.session_state === "active" && attentionFor(p)).length;
+  const filtering = onlyPending && pending > 0;
+  useEffect(() => { if (!pending) setOnlyPending(false); }, [pending]);
   const [bin, setBin] = useState<"archived" | "trashed" | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [error, setError] = useState("");
@@ -134,7 +166,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
     if (needle && ![p.title, p.user_request, p.project_id, path].some(text => text?.toLowerCase().includes(needle))) continue;
     if (p.session_state === "archived" || p.session_state === "trashed") {
       inactive[p.session_state].push(p);
-    } else {
+    } else if (!filtering || attentionFor(p)) {
       if (!groups.has(path)) groups.set(path, []);
       groups.get(path)!.push(p);
     }
@@ -148,7 +180,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
     setCollapsed(value);
     savePreference("pm-orch-collapse-projects", value ? "1" : "0");
   }
-  async function move(p: ProjectSummary, action: "archive" | "restore" | "primary" | "unprimary") {
+  async function move(p: ProjectSummary, action: "restore" | "primary" | "unprimary") {
     setBusy(true);
     setError("");
     try {
@@ -165,7 +197,8 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
   }
 
   function row(p: ProjectSummary) {
-    const title = p.title || p.user_request;
+    const title = p.title || p.user_request || "未命名会话";
+    const attention = attentionFor(p);
     const archived = p.session_state === "archived";
     const trashed = p.session_state === "trashed";
     const subtitle = [folder(p), statusLabel(p.status), "v" + p.current_spec_version,
@@ -179,20 +212,20 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
             aria-current={p.project_id === selectedId ? "true" : undefined} title={title + "\n" + subtitle}>
             <span>{title}</span>
             {p.is_primary && <span className="session-pin" title="主会话" aria-label="主会话"><Pin size={13} aria-hidden /></span>}
-            {p.pending_approval_count > 0 && <span className="unread-pill unread-pill--warn">{p.pending_approval_count}</span>}
-            <time className="roster-time">{sessionTime(p.updated_at)}</time>
+            {attention ? <span className="session-attention">{attention}{p.pending_approval_count > 1 ? " " + p.pending_approval_count : ""}</span>
+              : <time className="roster-time" dateTime={p.updated_at}>{sessionTime(p.updated_at)}</time>}
           </button>}
       <More label={"会话操作：" + title}>
-        {canBePrimary(p) && <button disabled={busy} onClick={() => void move(p, p.is_primary ? "unprimary" : "primary")}>
+        {canBePrimary(p) && <button type="button" disabled={busy} onClick={() => void move(p, p.is_primary ? "unprimary" : "primary")}>
           {p.is_primary ? <><PinOff size={15} />取消主会话</> : <><Pin size={15} />设为主会话</>}
         </button>}
-        {!trashed && <button onClick={() => setPrompt({ project: p, action: "rename" })}>
+        {!trashed && <button type="button" onClick={() => setPrompt({ project: p, action: "rename" })}>
           <Pencil size={15} />重命名
         </button>}
         {archived || trashed
-          ? <button disabled={busy} onClick={() => void move(p, "restore")}><RotateCcw size={15} />恢复会话</button>
-          : <button disabled={busy} onClick={() => void move(p, "archive")}><Archive size={15} />归档会话</button>}
-        <button className="danger" onClick={() => setPrompt({ project: p, action: trashed ? "purge" : "trash" })}>
+          ? <button type="button" disabled={busy} onClick={() => void move(p, "restore")}><RotateCcw size={15} />恢复会话</button>
+          : <button type="button" disabled={busy} onClick={() => setPrompt({project: p, action: "archive"})}><Archive size={15} />归档会话</button>}
+        <button type="button" className="danger" onClick={() => setPrompt({ project: p, action: trashed ? "purge" : "trash" })}>
           <Trash2 size={15} />{trashed ? "彻底删除" : "移入回收站"}
         </button>
       </More>
@@ -200,14 +233,20 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
   }
 
   return <div className="roster-group session-tree">
-    <button className="roster-group-head roster-group-toggle" aria-expanded={!collapsed || !!needle}
-      onClick={() => collapse(!collapsed)}>
-      <span className="roster-group-title">
-        <ChevronDown size={13} className={collapsed && !needle ? "group-chevron is-collapsed" : "group-chevron"} />
-        项目
-      </span>
-      <span className="mono-xs">{paths.length}</span>
-    </button>
+    <div className="session-heading">
+      <button type="button" className="roster-group-head roster-group-toggle" aria-expanded={!collapsed || !!needle} disabled={!!needle}
+        onClick={() => collapse(!collapsed)}>
+        <span className="roster-group-title">
+          <ChevronDown size={14} className={collapsed && !needle ? "group-chevron is-collapsed" : "group-chevron"} />
+          项目会话
+        </span>
+        {!pending && <span className="group-count">{[...groups.values()].reduce((sum, group) => sum + group.length, 0)}</span>}
+      </button>
+      {pending > 0 && <button type="button" className="session-filter" aria-pressed={filtering}
+        title={filtering ? "显示全部会话" : "只看待处理会话"} onClick={() => { setOnlyPending(!filtering); collapse(false); }}>
+        待处理 {pending}
+      </button>}
+    </div>
     {(!collapsed || needle) && paths.map(path => {
       const demo = path === demoGroup;
       const open = !!needle || !folded.includes(path);
@@ -216,7 +255,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
       const FolderIcon = open ? FolderOpen : Folder;
       return <div key={path}>
         <div className="session-folder">
-          <button className="folder-toggle" title={path} aria-expanded={open}
+          <button type="button" className="folder-toggle" title={path} aria-expanded={open} disabled={!!needle}
             onClick={() => saveFolded(open ? [...folded, path] : folded.filter(p => p !== path))}>
             <FolderIcon size={16} />
             <span>{name}</span>
@@ -225,7 +264,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
           <button type="button" className="icon-btn" aria-label={name + " 新建会话"} title="新建会话"
             onClick={() => onNew(demo ? undefined : path, demo)}><Plus size={16} /></button>
           {!demo && <More label={"项目操作：" + name}>
-            <button onClick={async () => {
+            <button type="button" onClick={async () => {
               try { await navigator.clipboard.writeText(path); }
               catch { setError("无法复制路径：" + path); }
             }}><Copy size={15} />复制项目路径</button>
@@ -234,12 +273,12 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
         {open && groups.get(path)!.map(row)}
       </div>;
     })}
-    {!paths.length && !collapsed && <span className="session-empty">{needle ? "没有匹配的会话" : "暂无会话"}</span>}
-    {(["archived", "trashed"] as const).map(state => {
+    {!paths.length && (!collapsed || needle) && <span className="session-empty">{needle ? "没有匹配的会话" : "暂无会话"}</span>}
+    {!filtering && (["archived", "trashed"] as const).map(state => {
       const Icon = state === "archived" ? Archive : Trash2;
       const expanded = needle ? inactive[state].length > 0 : bin === state;
       return <div key={state}>
-        <button className="session-bin" aria-expanded={expanded} onClick={() => setBin(expanded ? null : state)}>
+        <button type="button" className="session-bin" aria-expanded={expanded} disabled={!!needle} onClick={() => setBin(expanded ? null : state)}>
           <Icon size={15} />{state === "archived" ? "已归档会话" : "回收站"}
           <span className="mono-xs">{inactive[state].length}</span>
           <ChevronDown size={13} className={expanded ? "group-chevron" : "group-chevron is-collapsed"} />
@@ -248,7 +287,7 @@ export function SessionTree({ projects, workspace, selectedId, needle, onSelect,
       </div>;
     })}
     {error && <div className="session-error" role="alert">{error}
-      <button className="icon-btn" aria-label="关闭" onClick={() => setError("")}><X size={14} /></button>
+      <button type="button" className="icon-btn" aria-label="关闭" onClick={() => setError("")}><X size={14} /></button>
     </div>}
     {prompt && <SessionDialog prompt={prompt} onChange={onChange} onClose={() => setPrompt(null)} />}
   </div>;
