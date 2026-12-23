@@ -14,7 +14,7 @@ import { stopProject, type MessageHit } from "../api/client";
 import { MessageContext } from "./MessageSearch";
 import { messageCursor } from "../api/projectSync";
 import { EarlierHistory } from "./EarlierHistory";
-import { currentOrders, redispatchPlan, resumeLabel, verificationResume } from "../utils/progress";
+import { baselineRecheck, currentOrders, redispatchPlan, resumeLabel, verificationResume } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
@@ -333,11 +333,13 @@ export function ChatStage({
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
   const retryPlan = redispatchPlan(detail, config?.features);
   const verification = verificationResume(detail, config?.features);
+  const comparing = baselineRecheck(detail);
   const pendingQA = verification && detail
-    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked") : null;
+    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked") : comparing?.qa;
   // A later report failure can follow an older launch error. Collapse only
   // the exact system notice from the same QA order and the matching review.
-  const reportInterrupted = verification?.reason === "report";
+  const reportInterrupted = verification?.reason === "report" || !!comparing?.qa.blocked_reason &&
+    !comparing.qa.blocked_reason.startsWith("invalid model selection (");
   const priorLaunch = reportInterrupted && pendingQA && detail?.events.find(event =>
     event.event_type === "work.blocked" && event.payload.order_id === pendingQA.order_id &&
     String(event.payload.reason).startsWith("invalid model selection ("));
@@ -606,7 +608,8 @@ export function ChatStage({
     <span className="model-full">{modelPillText}</span><span className="model-short">{shortModel}</span><ChevronDown size={14}/>
   </button>;
   const modeLabel = mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话";
-  const stageStatus = planning ? "PM 正在规划" : verification ? "可继续验收" : retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
+  const stageStatus = comparing ? "基线复测中" : planning ? "PM 正在规划" : verification ? "可继续验收" :
+    retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
     plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel;
   const starters = !detail && mode !== "auto" && <Starters
     scenarios={config?.demo_scenarios ?? []} offline={needsSetup} busy={busy}
@@ -714,7 +717,7 @@ export function ChatStage({
                   detail.view.status === "waiting_approval");
               const bad =
                 current &&
-                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !waitingForAction) ||
+                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !waitingForAction && !comparing) ||
                   detail.view.status === "reconciling_operation");
               const cls = bad
                 ? "step-pill step-pill--bad"
@@ -741,7 +744,7 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              {executing ? "研发进行中" : verification ? "待验收" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
+              {comparing ? "基线复测中" : executing ? "研发进行中" : verification ? "待验收" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
               <span
@@ -851,7 +854,7 @@ export function ChatStage({
             })}
 
             <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />
-            {executionView && !waitingForAction && detail.view.work_orders.length > 0 && (
+            {executionView && !waitingForAction && !comparing && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
             {verification && <section className="execution-confirm redispatch-card" tabIndex={-1} aria-label="恢复独立验收">

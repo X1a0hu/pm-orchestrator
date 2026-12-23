@@ -15,10 +15,8 @@ const stages: Record<string, string> = {
   "spec.resolving": "PM 正在处理评审异议",
   "spec.resolved": "已修订争议条款",
   "spec.locked": "规格已锁定",
-  "baseline.recheck_started": "正在复测改动前的基线",
   "baseline.recheck_skipped": "原始基线无法比较",
   "baseline.completed": "基线检查结束",
-  "qa.report_retry": "正在重新生成验收报告",
   "batch.started": "分派工单",
   "work.created": "分派工单",
   "work.started": "正在执行",
@@ -68,6 +66,29 @@ export function currentOrders(detail: ProjectDetailResponse) {
   return detail.view.work_orders.filter(order => order.spec_version === detail.view.current_spec_version);
 }
 
+// The host deliberately keeps the blocked QA order intact while comparing
+// the pre-edit tests. Only a live comparison of this candidate supersedes
+// that old status for display. It cannot authorize another resume.
+export function baselineRecheck(detail: ProjectDetailResponse | null) {
+  if (!detail?.executing || detail.view.status !== "blocked" || detail.candidate_changed ||
+      detail.view.pending_approvals?.length || !detail.view.current_snapshot) return null;
+  const events = detail.events ?? [];
+  let index = events.length - 1;
+  while (index >= 0 && (isDiscussion(events[index]) || events[index].event_type === "queue.changed")) index--;
+  const event = events[index];
+  if (!event || event.event_type !== "baseline.recheck_started" || event.actor !== "pm" ||
+      event.project_id !== detail.view.project_id || typeof event.payload.source_run_id !== "string" || !event.payload.source_run_id ||
+      event.payload.spec_version !== detail.view.current_spec_version ||
+      event.payload.candidate_snapshot !== detail.view.current_snapshot) return null;
+  const orders = currentOrders(detail);
+  if (orders.some(order => order.status === "in_progress")) return null;
+  const blocked = orders.filter(order => order.status === "blocked");
+  const qa = blocked[0];
+  return blocked.length === 1 && qa.project_id === detail.view.project_id && qa.role_id === "qa" && qa.phase === "verification" &&
+    qa.spec_version === detail.view.current_spec_version && qa.base_snapshot === detail.view.current_snapshot
+    ? {qa, event} : null;
+}
+
 export function resumeLabel(detail: ProjectDetailResponse) {
   if (verificationResume(detail)) return "验收";
   if (!currentOrders(detail).length) {
@@ -91,9 +112,12 @@ export function executionProgress(detail: ProjectDetailResponse) {
   const round = events.slice(Math.max(0, first)).filter(e => !isDiscussion(e));
   let start = round[0];
   let stage = statusLabel(detail.view.status);
+  let retry: ProjectEvent | undefined;
   const reviewers = new Set<string>();
   for (const event of round) {
     const type = event.event_type;
+    if (type === "qa.report_retry") retry = event;
+    else if (stages[type] || type === "work.blocked") retry = undefined;
     if (type === "project.resumed") start = event;
     if (type === "project.resumed" && event.payload.phase === "verification") stage = "继续验收";
     else if (type === "project.resumed" && event.payload.phase === "review") stage = "继续评审";
@@ -103,19 +127,29 @@ export function executionProgress(detail: ProjectDetailResponse) {
     if (["spec.locked", "spec.reviewing", "spec.resolving", "spec.resolved", "project.resumed"].includes(type)) reviewers.clear();
   }
   const orders = currentOrders(detail);
+  const comparing = baselineRecheck(detail);
+  if (comparing) {
+    start = comparing.event;
+    stage = "正在复测改动前的基线";
+  }
   const submitted = orders.filter(o => o.status === "awaiting_review" || o.status === "accepted").length;
-  const blocked = orders.filter(o => o.status === "blocked").length;
+  const blocked = orders.filter(o => o.status === "blocked" && o !== comparing?.qa).length;
   const running = orders.filter(o => o.status === "in_progress");
   const workers = running.map(o => o.instance_id);
-  if (running.length && running.every(o => o.phase === "verification") && stage !== stages["qa.report_retry"]) stage = "独立验证";
   const answering = detail.answer_orders?.find(a => a.status === "in_progress" &&
     orders.some(o => o.order_id === a.answer_for && o.instance_id === a.instance_id));
+  const verifying = !answering && running.length > 0 && running.every(o => o.phase === "verification");
+  const qa = running[0];
+  const resubmitting = verifying && running.length === 1 && qa.role_id === "qa" && !!qa.attempt_id && !!retry &&
+    retry.project_id === detail.view.project_id && retry.actor === qa.instance_id && retry.payload.order_id === qa.order_id &&
+    retry.payload.attempt_id === qa.attempt_id && retry.payload.snapshot === detail.view.current_snapshot;
+  if (verifying) stage = resubmitting ? "正在重新生成验收报告" : "独立验证";
   if (answering && detail.executing) {
     stage = "只读答疑";
     workers.push(answering.instance_id);
   }
-  if (orders.length && !workers.length && submitted + blocked === orders.length &&
-    stage !== stages["baseline.recheck_started"]) stage = "等待审校";
+  if (orders.length && !workers.length && submitted + blocked === orders.length)
+    stage = detail.view.status === "blocked" ? statusLabel("blocked") : "等待审校";
   const roles = new Map(detail.brief?.selected_members.map(m => [m.instance_id, m.role_id]));
   for (const order of orders) roles.set(order.instance_id, order.role_id);
   const name = (actor: string) => actor === "pm" ? "PM" : memberLabel(roles.get(actor) ?? actor, actor);
@@ -124,7 +158,7 @@ export function executionProgress(detail: ProjectDetailResponse) {
   const latest = last?.event_type === "harness.activity"
     ? name(last.actor) + " · " + activityAction(last)
     : "";
-  return {start, last, latest, stage, active, submitted, blocked, total: orders.length};
+  return {start, last, latest, stage, active, submitted, blocked, total: orders.length, verifying, resubmitting};
 }
 
 export function duration(ms: number) {

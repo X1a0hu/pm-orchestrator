@@ -9,7 +9,7 @@ import type {
 } from "../types/api";
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { activeAdvisors, advisorStatus } from "../utils/consultation";
-import { currentOrders, redispatchPlan, verificationResume } from "../utils/progress";
+import { baselineRecheck, currentOrders, redispatchPlan, verificationResume } from "../utils/progress";
 import { ticketLabel, ticketStatus } from "../utils/workOrders";
 import { readPreference, savePreference } from "../utils/preferences";
 import type { Skin } from "../utils/skin";
@@ -65,7 +65,7 @@ function closeSessionMenu() {
 
 type Member = {instanceId: string; roleId: string; status: string; statusText?: string; subtitle: string; tier?: RoutingTier | null};
 
-function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean, awaitingQA: boolean): Member[] {
+function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean, awaitingQA: boolean, comparing: boolean): Member[] {
   if (!detail) return [];
   if (detail.workflow.mode !== "execute") {
     const current = activeAdvisors(detail);
@@ -83,11 +83,12 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
   // Support orders can introduce a member after the brief has been accepted.
   for (const order of currentOrders(detail)) {
     const id = order.instance_id;
-    const state = ticketStatus(order, awaitingQA ? "verification" : awaitingRedispatch ? "redispatch" : undefined);
+    const state = ticketStatus(order, awaitingQA || comparing ? "verification" : awaitingRedispatch ? "redispatch" : undefined);
     const retry = state === "ready";
     team.set(id, {instanceId: id, roleId: order.role_id, status: retry || state === "redispatch" ? "waiting" : order.status,
       statusText: ticketLabel(state),
-      subtitle: retry ? (detail.verification_resume?.reason === "report" ? "QA 报告无效，可继续验收" : "模型参数已修正，可继续验收")
+      subtitle: retry && comparing ? "正在复测改动前的基线" :
+        retry ? (detail.verification_resume?.reason === "report" ? "QA 报告无效，可继续验收" : "模型参数已修正，可继续验收")
         : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
@@ -176,7 +177,9 @@ export function Sidebar({
   const primary = primarySession(projects);
   const awaitingRedispatch = !!redispatchPlan(detail, config?.features);
   const awaitingQA = !!verificationResume(detail, config?.features);
-  const team = useMemo(() => participants(detail, awaitingRedispatch, awaitingQA), [detail, awaitingRedispatch, awaitingQA]);
+  const comparing = !!baselineRecheck(detail);
+  const team = useMemo(() => participants(detail, awaitingRedispatch, awaitingQA, comparing),
+    [detail, awaitingRedispatch, awaitingQA, comparing]);
   const preview = detail?.workflow.mode === "plan" && !detail.dispatch_issue && detail.workflow.plan?.dispatch_preview;
   const assigned = team.length > 0;
   const available = roles.filter(r => r.id !== "pm").map(r => ({
@@ -191,7 +194,7 @@ export function Sidebar({
   const provider = engines?.defaults || engines?.harnesses.some(h => h.authenticated)
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
   const last = detail?.messages.at(-1);
-  const pmStatus = detail?.view.status ?? "idle";
+  const pmStatus = comparing ? "execution" : detail?.view.status ?? "idle";
   const pmMood = awaitingRedispatch || awaitingQA ? "waiting" : moodForStatus(pmStatus, detail?.running);
   const pmLabel = awaitingQA ? "待验收" : awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus);
   const pmSelected = activeView === "chat" && activeBotId === "pm";

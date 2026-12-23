@@ -3,7 +3,7 @@ import { ArrowRight, CircleAlert, ClipboardList, FileSearch, History } from "luc
 import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import { evidenceOverview, type EvidenceOverview } from "../utils/evidence";
 import { shortHash, statusLabel } from "../utils/format";
-import { redispatchPlan, verificationResume } from "../utils/progress";
+import { baselineRecheck, executionProgress, redispatchPlan, verificationResume } from "../utils/progress";
 import { modelSource, verificationLabel } from "../utils/verification";
 import { AcceptanceList, ApprovalList, BaselineList, ChangeList, EvidenceList, HostChecks } from "./EvidenceRecords";
 import { ExecutionLedger } from "./ExecutionLedger";
@@ -37,12 +37,13 @@ function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, feat
   const {historical, report, reasons, rows, failed} = data;
   const resume = verificationResume(detail, features);
   const retryPlan = redispatchPlan(detail, features);
-  const recovery = !!(resume || retryPlan);
+  const comparing = baselineRecheck(detail);
+  const recovery = !!(resume || retryPlan || comparing);
   const pendingApproval = !!view.pending_approvals?.length;
-  const block = view.status === "blocked" || !historical && report?.verdict === "blocked";
+  const block = !comparing && (view.status === "blocked" || !historical && report?.verdict === "blocked");
   const action = resume ? "去对话继续验收" : retryPlan ? "去对话确认派工" : pendingApproval ? "去对话处理审批" :
     block ? "回到 PM 对话" : "";
-  const state = (status: string, tone: "neutral" | "success" | "warning" | "danger", context: string) => {
+  const state = (status: string, tone: "neutral" | "accent" | "success" | "warning" | "danger", context: string) => {
     const visibleReasons = recovery ? [] : reasons.filter(reason => reason !== context);
     const more = recovery ? reasons : visibleReasons.slice(1);
     const prior = historical ? report?.blocking_reasons ?? [] : [];
@@ -57,12 +58,20 @@ function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, feat
   }
   if (retryPlan) return state("待确认派工", "warning", "PM 已准备好新的派工方案，回到对话确认后可继续。");
   if (pendingApproval) return state("待人工审批", "warning", "回到对话查看待审批的操作、影响范围和回滚方案。");
+  if (comparing) return state("基线复测中", "accent", "正在隔离副本中复测改动前的版本，完成后将继续独立验收。");
   if (block) {
     if (detail.candidate_changed) return state("已阻断 · 文件已变更", "danger", "候选文件已变化，请核对当前版本和本轮阻断原因。");
     return state("已阻断", "danger", historical ? "本轮尚无终审结果，上次终审已归入历史记录。" :
       report?.summary || "当前流程暂停，请核对阻断原因与工单。");
   }
   if (detail.candidate_changed) return state("需重新验证", "warning", "候选文件已变化，需要重新核对当前版本。");
+  if (detail.executing && view.status === "execution") {
+    const progress = executionProgress(detail);
+    if (!progress.blocked && progress.resubmitting)
+      return state("正在重新生成报告", "accent", "QA 正在根据已有检查结果重新生成验收报告，已完成的检查不会重复执行。");
+    if (!progress.blocked && progress.verifying)
+      return state("独立验收中", "accent", "QA 正在核验当前候选，验收结论以本轮终审为准。");
+  }
   if (historical) return state("需重新验证", "warning", "规格、快照或执行轮次已变化，上次终审结果已归入历史记录。");
   if (rows.some(row => row.missing)) return state("证据待核验", "warning", "部分验收项缺少本轮可核对的实测证据，请展开对应条目查看。");
   if (!report) return state("待验收", "neutral", "工单执行和验证完成后，这里会显示终审结果。");

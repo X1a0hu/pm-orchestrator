@@ -190,6 +190,41 @@ test("blocked, verified recovery offers and new failures are distinct across a l
   assert.equal(evidenceOverview(detail).failed, 1);
 });
 
+test("a live comparison keeps the original evidence inspectable without a second recovery action", () => {
+  const detail = blocked();
+  detail.running = detail.executing = true;
+  Object.assign(detail.view.work_orders[0], {project_id: "p", phase: "verification", base_snapshot: "snapshot"});
+  detail.events.push({event_type: "baseline.recheck_started", actor: "pm", project_id: "p", payload: {
+    source_run_id: "before", spec_version: 3, candidate_snapshot: "snapshot",
+  }});
+  const html = renderPage(detail);
+  assert.match(html, /基线复测中.*上次终审与中断记录.*缺少 QA 的最终结论/s);
+  assert.doesNotMatch(html, /已阻断|阻断原因|去对话继续验收|回到 PM 对话|独立验证通过/);
+  assert.equal(evidenceOverview(detail).pending, 15);
+  assert.match(renderPage({...detail, candidate_changed: true}), /已阻断 · 文件已变更/);
+  assert.match(renderPage({...detail, executing: false}), /已阻断/);
+  detail.events.push({event_type: "baseline.completed", project_id: "p", actor: "pm", payload: {}});
+  assert.match(renderPage(detail), /已阻断/);
+});
+
+test("current QA work takes precedence over a historical verdict without manufacturing new passes", () => {
+  const detail = blocked();
+  detail.running = detail.executing = true;
+  detail.view.status = "execution";
+  Object.assign(detail.view.work_orders[0], {phase: "verification", status: "in_progress", attempt_id: "new", blocked_reason: ""});
+  assert.match(renderPage(detail), /独立验收中.*上次终审记录/s);
+  detail.events.push({event_type: "qa.report_retry", project_id: "p", actor: "qa-worker", payload: {
+    snapshot: "snapshot", attempt_id: "new", order_id: "task",
+  }});
+  const html = renderPage(detail);
+  assert.match(html, /正在重新生成报告.*不会重复执行.*上次终审记录/s);
+  assert.doesNotMatch(html, /需重新验证|已阻断|独立验证通过/);
+  assert.equal(evidenceOverview(detail).passed, 0);
+  assert.match(renderPage({...detail, candidate_changed: true}), /需重新验证/);
+  detail.view.status = "blocked";
+  assert.match(renderPage(detail), /已阻断/);
+});
+
 test("large diffs render file summaries only, including the truncation and history markers", () => {
   const patches = Array.from({length: 10}, (_, index) => ({path: "src/module-" + index + ".tsx", change_type: "added",
     truncated: index === 1, unified_diff: "+expensive-line".repeat(1000)}));

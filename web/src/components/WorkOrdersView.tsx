@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, ChevronDown, ClipboardList, Folder, History, ListChecks, LockKeyhole, Search, SlidersHorizontal, X } from "lucide-react";
 import type { FeatureSettings, ProjectDetailResponse, WorkOrder } from "../types/api";
 import { memberLabel, shortHash, statusLabel } from "../utils/format";
+import { baselineRecheck } from "../utils/progress";
 import { ticketLabel, workOrderList } from "../utils/workOrders";
 import { taskPreview } from "./TaskContent";
 import { BotAvatar } from "./BotAvatar";
@@ -28,7 +29,8 @@ function Progress({detail, orders, next, onOpenPm}: {
   const submitted = accepted + orders.filter(o => o.status === "awaiting_review").length;
   const running = orders.filter(o => o.status === "in_progress");
   const changedBlock = detail.candidate_changed && view.status === "blocked";
-  const stage = next ? "待处理" : changedBlock ? "已阻断 · 文件已变更" : detail.candidate_changed ? "需重新核验" :
+  const comparing = baselineRecheck(detail);
+  const stage = comparing ? "基线复测中" : next ? "待处理" : changedBlock ? "已阻断 · 文件已变更" : detail.candidate_changed ? "需重新核验" :
     view.status === "execution" && running.length && running.every(o => o.phase === "verification")
       ? "独立验收中" : statusLabel(view.status);
   const summary = detail.brief?.summary || view.user_request;
@@ -37,7 +39,8 @@ function Progress({detail, orders, next, onOpenPm}: {
       <div className="orders-overview-title">
         <h1>本轮进度</h1>
         {!!view.current_spec_version && <span className="orders-version">规格 v{view.current_spec_version}</span>}
-        <span className="orders-phase" data-state={next || (detail.candidate_changed && !changedBlock) ? "waiting" : view.status}>{stage}</span>
+        <span className="orders-phase" data-state={comparing ? "execution" :
+          next || (detail.candidate_changed && !changedBlock) ? "waiting" : view.status}>{stage}</span>
         {next && <button type="button" className="orders-link" onClick={onOpenPm}>去对话{next}<ArrowRight size={14} aria-hidden/></button>}
       </div>
       {summary && <ReviewText lines={2} key={view.current_spec_version} label="分工摘要" text={summary} className="orders-brief"/>}

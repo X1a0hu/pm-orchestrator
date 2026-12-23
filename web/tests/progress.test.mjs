@@ -11,7 +11,7 @@ const vite = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
-const { duration, executionProgress, resumeLabel } = await vite.ssrLoadModule("/src/utils/progress.ts");
+const { baselineRecheck, duration, executionProgress, resumeLabel, verificationResume } = await vite.ssrLoadModule("/src/utils/progress.ts");
 const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 const { AgentMessage } = await vite.ssrLoadModule("/src/components/AgentMessage.tsx");
 const { activityLabel } = await vite.ssrLoadModule("/src/utils/format.ts");
@@ -63,6 +63,72 @@ test("resuming retains batch progress and ignores newer follow-up discussion act
   assert.equal(run.start, start);
   assert.equal(run.last, last);
   assert.deepEqual([run.total, run.submitted, run.blocked, run.active.length], [4, 1, 1, 2]);
+});
+
+function comparison() {
+  const started = {...event("baseline.recheck_started", "pm", {
+    source_run_id: "old", candidate_snapshot: "candidate", spec_version: 3,
+  }), project_id: "p"};
+  const qa = {...order("qa", "blocked"), project_id: "p", phase: "verification", spec_version: 3, base_snapshot: "candidate"};
+  return {
+    mode: "live", session_state: "active", workflow: {mode: "execute", plan: {}}, running: true, executing: true,
+    current_order_ids: ["dev", "qa"], events: [event("project.resumed"), event("work.blocked"), started],
+    view: {project_id: "p", current_spec_version: 3, current_snapshot: "candidate", status: "blocked", pending_approvals: [],
+      work_orders: [order("history", "blocked"), order("dev", "awaiting_review"), qa]},
+  };
+}
+
+test("a live baseline comparison starts a new timer and retains the old QA block only as history", () => {
+  const detail = comparison();
+  const started = detail.events.at(-1);
+  detail.events.push(event("queue.changed"), event("conversation.started"), event("harness.activity", "pm", {lane: "discussion"}));
+  assert.equal(baselineRecheck(detail).qa, detail.view.work_orders[2]);
+  const progress = executionProgress(detail);
+  assert.equal(progress.start, started);
+  assert.equal(progress.stage, "正在复测改动前的基线");
+  assert.deepEqual([progress.total, progress.submitted, progress.blocked], [2, 1, 0]);
+  assert.equal(detail.view.work_orders[2].status, "blocked");
+  assert.equal(verificationResume({...detail, resume_available: true, verification_resume: {key: "stale"}}), null);
+});
+
+test("a stale or mismatched baseline start never obscures an active block", () => {
+  for (const change of [
+    d => {d.executing = false;}, d => {d.candidate_changed = true;}, d => {d.view.pending_approvals = [{}];},
+    d => {d.view.status = "stopped";}, d => {d.events.at(-1).project_id = "other";}, d => {d.events.at(-1).actor = "dev";},
+    d => {delete d.events.at(-1).payload.source_run_id;}, d => {d.events.at(-1).payload.spec_version = 2;},
+    d => {d.events.at(-1).payload.candidate_snapshot = "old";}, d => {d.current_order_ids = ["history", "dev"];},
+    d => {d.view.work_orders[1].status = "blocked";}, d => {d.view.work_orders[1].status = "in_progress";},
+    ...[{phase: "execution"}, {role_id: "ui"}, {base_snapshot: "old"}, {project_id: "other"}, {spec_version: 2}]
+      .map(fields => d => Object.assign(d.view.work_orders[2], fields)),
+    ...["baseline.completed", "baseline.recheck_skipped", "work.blocked", "project.stopped", "project.resumed"]
+      .map(type => d => d.events.push(event(type))),
+  ]) {
+    const detail = comparison();
+    change(detail);
+    assert.equal(baselineRecheck(detail), null);
+    const progress = executionProgress(detail);
+    assert.notEqual(progress.stage, "正在复测改动前的基线");
+    assert.ok(progress.blocked >= 1);
+  }
+});
+
+test("only the current independent QA attempt can be shown as regenerating a report", () => {
+  const detail = comparison();
+  detail.view.status = "execution";
+  Object.assign(detail.view.work_orders[2], {status: "in_progress", attempt_id: "active"});
+  const retry = {...event("qa.report_retry", "qa", {order_id: "qa", attempt_id: "active", snapshot: "candidate"}), project_id: "p"};
+  detail.events.push(event("project.resumed"), event("work.started", "qa"), retry, event("harness.activity", "qa"));
+  const progress = executionProgress(detail);
+  assert.ok(progress.verifying && progress.resubmitting);
+  assert.equal(progress.stage, "正在重新生成验收报告");
+  for (const patch of [{actor: "dev"}, {project_id: "other"}, ...[{order_id: "history"}, {attempt_id: "old"}, {snapshot: "old"}]
+    .map(values => ({payload: {...retry.payload, ...values}}))]) {
+    const events = detail.events.map(e => e === retry ? {...retry, ...patch} : e);
+    assert.equal(executionProgress({...detail, events}).stage, "独立验证");
+  }
+  detail.answer_orders = [{status: "in_progress", instance_id: "qa", answer_for: "qa"}];
+  assert.equal(executionProgress(detail).verifying, false);
+  assert.equal(executionProgress(detail).resubmitting, false);
 });
 
 test("timeout labels distinguish idle from total limits and timers support long runs", () => {

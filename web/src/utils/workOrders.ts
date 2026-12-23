@@ -1,6 +1,6 @@
 import type { FeatureSettings, ProjectDetailResponse, WorkOrder, WorkOrderStatus } from "../types/api";
 import { memberLabel, roleLabel, statusLabel } from "./format";
-import { currentOrders, redispatchPlan, verificationResume } from "./progress";
+import { baselineRecheck, currentOrders, redispatchPlan, verificationResume } from "./progress";
 
 export type TicketStatus = WorkOrderStatus | "verifying" | "ready" | "redispatch";
 
@@ -55,10 +55,12 @@ export function workOrderList(detail: ProjectDetailResponse | null, filters: Ord
   const scope = historical ? history : current;
   const resume = verificationResume(detail, features);
   const ready = resume && current.find(o => o.role_id === "qa" && o.status === "blocked");
+  const comparing = baselineRecheck(detail);
   const retry = redispatchPlan(detail, features);
   const term = query?.trim().toLowerCase();
   const results = scope.map(order => ({
-    order, status: ticketStatus(order, order === ready ? "verification" : !historical && retry ? "redispatch" : undefined),
+    order, status: ticketStatus(order, order === ready || order === comparing?.qa ? "verification" :
+      !historical && retry ? "redispatch" : undefined),
     match: term && detail ? searchOrder(order, term, detail) : undefined,
   })).filter(item => !term || item.match);
   const options = priority.map(status => ({status, count: results.filter(item => item.status === status).length}))
