@@ -13,7 +13,7 @@ const { canBePrimary, primarySession } = await vite.ssrLoadModule("/src/utils/pr
 const { creationOptions } = await vite.ssrLoadModule("/src/utils/delivery.ts");
 const { changeSession, createProject, sendDialog, listWorkspaces, switchWorkspace } = await vite.ssrLoadModule("/src/api/client.ts");
 const { previewedSession } = await vite.ssrLoadModule("/src/utils/workspaces.ts");
-const { PathFields } = await vite.ssrLoadModule("/src/components/WorkspaceDialog.tsx");
+const { FolderShortcuts } = await vite.ssrLoadModule("/src/components/FolderBrowser.tsx");
 const { ModelDialog } = await vite.ssrLoadModule("/src/components/ModelPicker.tsx");
 const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 await vite.close();
@@ -73,11 +73,16 @@ test("opening a preview requires the same active session, even when IDs or title
 test("the directory picker shows all known paths including empty workspaces and duplicate names", () => {
   const workspaces = Array.from({length: 13}, (_, i) => ({path: "/work/" + i + "/same-name", session_count: i}));
   workspaces.push({path: "/unavailable", session_count: null});
-  const html = renderToStaticMarkup(createElement(PathFields, {path: "/work", create: false, expanded: true,
-    workspaces, setPath() {}, setCreate() {}}));
+  const html = renderToStaticMarkup(createElement(FolderShortcuts, {workspace: workspaces[0].path,
+    current: workspaces[1].path, workspaces, recent: [workspaces[0].path, "/recent"], onOpen() {}}));
   assert.match(html, /aria-label="所有工作区"/);
-  assert.equal(html.match(/same-name<\/option>/g)?.length, 13);
+  assert.equal(html.match(/<strong>same-name<\/strong>/g)?.length, 13);
+  assert.match(html, /<bdi>\/work\/0<\/bdi>.*0 个会话.*当前/s);
+  assert.match(html, /title="\/work\/1\/same-name" aria-current="location"/);
+  assert.match(html, /title="\/unavailable" disabled=""/);
+  assert.equal(html.match(/<option value="\/work\/\d+\/same-name"/g)?.length, 13);
   assert.match(html, /value="\/unavailable" disabled=""/);
+  assert.match(html, /label="最近目录".*value="\/recent"/s);
 });
 
 test("only an active live session explicitly chosen by the workspace can be opened as primary", () => {

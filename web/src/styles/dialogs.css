@@ -138,6 +138,7 @@
 
 .new-project-dialog .dialog-head { gap: 8px; flex-wrap: wrap; }
 .new-project-dialog .dialog-head .dialog-modes { margin-left: auto; }
+.new-project-dialog .dialog-modes { background: var(--color-raised); box-shadow: inset 0 0 0 1px var(--color-edge-strong); }
 .new-project-dialog .dialog-modes button[aria-pressed=true] { font-weight: 600; }
 .new-project-dialog .field-helper:not(.field-helper--error, .model-warning) { color: var(--color-ink-secondary); }
 .new-project-dialog .field-helper, .new-project-engine { overflow-wrap: anywhere; }
@@ -194,7 +195,7 @@
   .dialog-body { padding: 14px; gap: 12px; }
   .dialog-foot { padding: 10px 12px; flex-wrap: wrap; }
   .app-dialog .dialog-head .icon-btn { width: 40px; height: 40px; }
-  .app-dialog :is(.btn, .select, .input, .segment-btn, .folder-list button) { min-height: 40px; }
+  .app-dialog :is(.btn, .select, .input, .segment-btn) { min-height: 40px; }
   .app-dialog .btn { padding-inline: 10px; }
   .app-dialog :is(.input:not([type=number]), .textarea, .select) { font-size: 16px; }
   .app-dialog .select { min-width: 0; text-overflow: ellipsis; }

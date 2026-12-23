@@ -167,9 +167,9 @@ export async function getConfig(): Promise<ConfigResponse> {
   return requestJson<ConfigResponse>("/api/config");
 }
 
-export function browseWorkspaces(path?: string) {
+export function browseWorkspaces(path?: string, signal?: AbortSignal) {
   const query = path === undefined ? "" : "?path=" + encodeURIComponent(path);
-  return requestJson<WorkspaceBrowseResponse>("/api/workspaces/browse" + query);
+  return requestJson<WorkspaceBrowseResponse>("/api/workspaces/browse" + query, {cache: "no-store", signal});
 }
 
 export function listWorkspaces(options: {sessions?: boolean; workspace?: string; signal?: AbortSignal} = {}) {

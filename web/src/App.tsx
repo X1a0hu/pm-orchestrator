@@ -310,6 +310,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
     setSwitching(path);
     try {
       const cfg = await switchWorkspace(path, create, existing);
+      setSwitchOpen(false);
       generation.current++;
       listVersion.current++;
       listWorkspace.current = cfg.workspace;
@@ -638,8 +639,9 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
 
       {switchOpen && config && <WorkspaceDialog
         workspace={config.workspace}
+        allowReselect={config.workspace_restore_failed}
         onClose={() => setSwitchOpen(false)}
-        onSwitch={changeWorkspace}
+        onConfirm={changeWorkspace}
       />}
       <NewProjectDialog
         key={"new-project:" + config?.workspace}

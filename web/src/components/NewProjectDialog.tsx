@@ -219,7 +219,7 @@ export function NewProjectDialog({
           !event.nativeEvent.isComposing) event.preventDefault();
       }}>
         <div className="dialog-body" inert={submitting}>
-          {open && mode === "live" && <PathFields {...{ path, setPath, create, setCreate }} />}
+          {open && mode === "live" && <PathFields workspace={config?.workspace ?? ""} {...{ path, setPath, create, setCreate }} />}
           {mode === "demo" ? (
             <div className="field">
               <div className="engine-row">
