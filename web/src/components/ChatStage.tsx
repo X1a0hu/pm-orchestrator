@@ -14,7 +14,7 @@ import { stopProject, type MessageHit } from "../api/client";
 import { MessageContext } from "./MessageSearch";
 import { messageCursor } from "../api/projectSync";
 import { EarlierHistory } from "./EarlierHistory";
-import { currentOrders, resumeLabel } from "../utils/progress";
+import { currentOrders, redispatchPlan, resumeLabel } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
@@ -311,8 +311,7 @@ export function ChatStage({
   const executionView = !planning && (detail?.workflow.mode === "execute" || scopeLocked);
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
-  const retryPlan = live && replan && workOrdersEnabled && qaEnabled && status === "blocked" && !detail?.running && !detail?.candidate_changed &&
-    !detail?.workspace_busy && detail?.dispatch_issue && detail.redispatch ? detail.workflow.plan : null;
+  const retryPlan = redispatchPlan(detail, config?.features);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
   const confirmationRef = useRef<HTMLDivElement>(null);
@@ -453,7 +452,7 @@ export function ChatStage({
   const composerPlaceholder = detecting ? "可以先写下需求…" : needsSetup ? "输入需求，配置引擎后发送…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" : consultants?.length ? "想请这些成员一起看什么？" :
     shouldQueue ? "补充消息，排队发送…" : plan && mode === "assistant" ? "继续追问，或选「规划」修改计划…" :
-    retryPlan && mode === "chat" ? "可以继续提问，开工请确认上方派工…" :
+    retryPlan && mode === "chat" ? "开工请确认上方派工…" :
     mode === "assistant" ? "向 PM 提问，或输入 @ 点名成员…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";

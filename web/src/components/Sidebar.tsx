@@ -9,7 +9,7 @@ import type {
 } from "../types/api";
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { activeAdvisors, advisorStatus } from "../utils/consultation";
-import { currentOrders } from "../utils/progress";
+import { currentOrders, redispatchPlan } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
 import type { Skin } from "../utils/skin";
 import { SkinPicker } from "./SkinPicker";
@@ -64,7 +64,7 @@ function closeSessionMenu() {
 
 type Member = {instanceId: string; roleId: string; status: string; statusText?: string; subtitle: string; tier?: RoutingTier | null};
 
-function participants(detail: ProjectDetailResponse | null): Member[] {
+function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean): Member[] {
   if (!detail) return [];
   if (detail.workflow.mode !== "execute") {
     const current = activeAdvisors(detail);
@@ -83,6 +83,7 @@ function participants(detail: ProjectDetailResponse | null): Member[] {
   for (const order of currentOrders(detail)) {
     const id = order.instance_id;
     team.set(id, {instanceId: id, roleId: order.role_id, status: order.status,
+      statusText: awaitingRedispatch && order.status === "blocked" ? "上次受阻" : undefined,
       subtitle: order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
@@ -169,7 +170,8 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-sidebar") === "compact");
   const search = useRef<HTMLInputElement>(null);
   const primary = primarySession(projects);
-  const team = useMemo(() => participants(detail), [detail]);
+  const awaitingRedispatch = !!redispatchPlan(detail, config?.features);
+  const team = useMemo(() => participants(detail, awaitingRedispatch), [detail, awaitingRedispatch]);
   const preview = detail?.workflow.mode === "plan" && !detail.dispatch_issue && detail.workflow.plan?.dispatch_preview;
   const assigned = team.length > 0;
   const available = roles.filter(r => r.id !== "pm").map(r => ({
@@ -185,7 +187,7 @@ export function Sidebar({
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
   const last = detail?.messages.at(-1);
   const pmStatus = detail?.view.status ?? "idle";
-  const pmMood = moodForStatus(pmStatus, detail?.running);
+  const pmMood = awaitingRedispatch ? "waiting" : moodForStatus(pmStatus, detail?.running);
   const pmSelected = activeView === "chat" && activeBotId === "pm";
   const pmCaption = detail?.title || detail?.view.user_request || (primary ? "新会话" : "提问、规划与协作");
 
@@ -280,7 +282,7 @@ export function Sidebar({
             <span className="roster-item-body">
               <span className="roster-item-top">
                 <span className="roster-name">PM 主助手</span>
-                {pmMood !== "idle" ? <small data-tone={pmMood}>{pmMood === "working" ? "工作中" : statusLabel(pmStatus)}</small> :
+                {pmMood !== "idle" ? <small data-tone={pmMood}>{awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus)}</small> :
                   last && <time className="roster-time">{new Date(last.created_at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit"})}</time>}
               </span>
               <span className="roster-preview">{pmCaption}</span>
@@ -297,6 +299,7 @@ export function Sidebar({
         {!assigned && !preview && detail?.mode !== "demo" &&
           <RosterGroup {...common} kind="available" roster={available} startOpen={!projects.length}/>}
         <SessionTree projects={projects} workspace={config?.workspace ?? ""} selectedId={selectedProjectId}
+          selectedRedispatch={awaitingRedispatch}
           selectedHasPlan={detail ? detail.workflow.mode === "plan" && !!detail.workflow.plan && !detail.running : undefined}
           needle={needle} onSelect={onSelectProject} onNew={(path, demo) => { onOpenNewDialog(path, demo); onCloseMobile(); }}
           onChange={onSessionChange}/>

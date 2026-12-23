@@ -1,4 +1,4 @@
-import type { ProjectDetailResponse, ProjectEvent } from "../types/api";
+import type { FeatureSettings, ProjectDetailResponse, ProjectEvent } from "../types/api";
 import { activityAction, memberLabel, statusLabel } from "./format";
 
 const stages: Record<string, string> = {
@@ -27,6 +27,16 @@ const stages: Record<string, string> = {
 export function isDiscussion(event: ProjectEvent) {
   return event.payload.lane === "discussion" || event.event_type.startsWith("conversation.") ||
     event.event_type.startsWith("consult.") || event.actor.startsWith("consult:");
+}
+
+// Only a server-verified offer can supersede the old batch's status in the current conversation.
+export function redispatchPlan(detail: ProjectDetailResponse | null, features?: FeatureSettings) {
+  if (!detail?.redispatch || !detail.dispatch_issue || detail.mode !== "live" || detail.session_state !== "active" ||
+    detail.workflow.mode !== "execute" || detail.view.status !== "blocked" || detail.view.pending_approvals.length ||
+    detail.resume_available || detail.running || detail.executing || detail.discussing || detail.pending_turns?.length ||
+    detail.candidate_changed || detail.workspace_busy || detail.delivery?.status === "running" ||
+    features?.work_orders_enabled === false || features?.qa_enabled === false) return null;
+  return detail.workflow.plan;
 }
 
 export function currentOrders(detail: ProjectDetailResponse) {

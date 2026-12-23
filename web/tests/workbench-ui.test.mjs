@@ -67,6 +67,26 @@ test("the sidebar distinguishes active discussion and execution from requests fo
   assert.match(html, /并行讨论<.*>讨论中<.*已开工<.*>执行中<.*审批追问<.*待审批 2/s);
 });
 
+test("a verified redispatch appears as pending in the PM and selected session, leaving the old member history intact", () => {
+  const order = {instance_id: "writer", role_id: "implementer", order_id: "old", status: "blocked", blocked_reason: "旧单只读"};
+  const ready = {...detail, workflow: {mode: "execute", plan: {...plan, dispatch_preview: undefined}},
+    view: {...detail.view, status: "blocked", work_orders: [order]}, current_order_ids: ["old"], dispatch_issue: "只读",
+    redispatch: {key: "a".repeat(64), writer_model: "writer", qa_model: "qa", reviewer_model: "qa", criteria_count: 1}};
+  const roster = data => render(Sidebar, {projects: [project, {...project, project_id: "other", is_primary: false}]
+    .map(p => ({...p, status: "blocked"})), roles: [], selectedProjectId: "main", detail: data,
+    activeBotId: "pm", activeView: "chat", skin: "midnight", engines, config});
+  const html = roster(ready);
+  assert.match(html, /PM 主助手.*data-tone="waiting">待确认.*上次受阻.*旧单只读.*待处理 1/s);
+  assert.equal(html.match(/>待确认</g)?.length, 2);
+  assert.match(html, /重新派工待确认/);
+  for (const changed of [{redispatch: undefined}, {candidate_changed: true}, {workspace_busy: true}, {running: true},
+    {pending_turns: [{}]}, {resume_available: true}, {session_state: "archived"}]) {
+    const stale = roster({...ready, ...changed});
+    assert.doesNotMatch(stale, /上次受阻|重新派工待确认|待处理 1|>待确认</);
+    assert.match(stale, /已阻断/);
+  }
+});
+
 test("live advice and member history follow the current turn while a previous plan remains open", () => {
   const event = (event_type, actor = "pm", payload = {}) => ({event_type, actor, payload, created_at: project.created_at});
   const state = {...detail, running: true, discussing: true, events: [

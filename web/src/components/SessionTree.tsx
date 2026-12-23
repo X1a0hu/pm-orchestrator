@@ -13,6 +13,7 @@ interface Props {
   workspace: string;
   selectedId: string | null;
   selectedHasPlan?: boolean;
+  selectedRedispatch?: boolean;
   needle: string;
   onSelect: (id: string) => void;
   onNew: (path?: string, demo?: boolean) => void;
@@ -21,11 +22,11 @@ interface Props {
 
 const demoGroup = "离线演示";
 // Only a cue to open the conversation. A list summary cannot authorize a turn.
-function attentionLabel(p: ProjectSummary, hasPlan = p.has_plan ?? true) {
+function attentionLabel(p: ProjectSummary, hasPlan = p.has_plan ?? true, redispatch = false) {
   if (p.pending_approval_count || p.status === "waiting_approval") return "待审批";
   if (p.status === "reconciling_operation") return "待核对";
   if (p.running) return "";
-  if (p.status === "plan" && hasPlan) return "待确认";
+  if ((p.status === "plan" && hasPlan) || (p.status === "blocked" && redispatch)) return "待确认";
   if (["waiting_user", "clarifying"].includes(p.status)) return "待回复";
   return "";
 }
@@ -145,7 +146,7 @@ function SessionDialog({ prompt, onClose, onChange }: {
   </dialog>;
 }
 
-export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, needle, onSelect, onNew, onChange }: Props) {
+export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, selectedRedispatch, needle, onSelect, onNew, onChange }: Props) {
   const key = "pm-orch-folders:" + workspace;
   const [folded, setFolded] = useState<string[]>(() => {
     try {
@@ -155,7 +156,8 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
   });
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-collapse-projects") === "1");
   const [filter, setFilter] = useState<"running" | "pending" | null>(null);
-  const attentionFor = (p: ProjectSummary) => attentionLabel(p, p.project_id === selectedId ? selectedHasPlan : undefined);
+  const attentionFor = (p: ProjectSummary) => p.project_id === selectedId
+    ? attentionLabel(p, selectedHasPlan, selectedRedispatch) : attentionLabel(p);
   const pending = projects.filter(p => p.session_state === "active" && attentionFor(p)).length;
   const running = projects.filter(p => p.session_state === "active" && p.running).length;
   const filtering = filter && (filter === "running" ? running : pending) > 0 ? filter : null;
@@ -208,7 +210,8 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
     const attention = attentionFor(p);
     const archived = p.session_state === "archived";
     const trashed = p.session_state === "trashed";
-    const subtitle = [folder(p), p.running ? activityLabel(p) : statusLabel(p.status), "v" + p.current_spec_version,
+    const status = p.status === "blocked" && attention === "待确认" ? "重新派工待确认" : statusLabel(p.status);
+    const subtitle = [folder(p), p.running ? activityLabel(p) : status, "v" + p.current_spec_version,
       p.mode === "live" && engineLabel(p.harness_config)].filter(Boolean).join(" · ");
     return <div key={p.project_id} className={selectedId === p.project_id ? "session-row is-active" : "session-row"}>
       {archived || trashed

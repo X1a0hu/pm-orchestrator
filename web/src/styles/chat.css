@@ -356,6 +356,8 @@
 .redispatch-card .redispatch-plan { white-space: pre-wrap; margin-bottom: 10px; }
 .redispatch-card ul { padding-left: 20px; margin: 4px 0 12px; }
 .redispatch-card .dialog-options { flex-wrap: wrap; }
+/* A theme change must swap the button foreground and background together. */
+.redispatch-card :is(.btn, .select) { transition: none; }
 @container (max-width: 480px) {
   .execution-confirm, .ask-card[role="group"], .delivery-card { padding: 13px; }
   .confirmation-heading { flex-wrap: wrap; }
