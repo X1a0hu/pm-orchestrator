@@ -23,7 +23,7 @@ from pm_orchestrator.memory import execution_context, redacted_request, remember
 from pm_orchestrator.features import FeatureController, FeatureSettings
 from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessTimeout, StagedRateLimit
 from pm_orchestrator.interfaces import (
-    AgentRunnerProtocol, ApprovalRequiredError, CandidateChangedError, LLMClientProtocol, OrchestratorError,
+    AgentRunnerProtocol, ApprovalRequiredError, CandidateChangedError, InvalidQAReport, LLMClientProtocol, OrchestratorError,
     PolicyEngineProtocol, ProjectNotFoundError, StateStoreProtocol, WorkspaceChangedError, WorkspaceManagerProtocol,
 )
 from pm_orchestrator.registry import RoleRegistry
@@ -538,6 +538,8 @@ class PMOrchestrator:
 
     def _run_baseline(self, spec: m.UnifiedSpec) -> bool:
         """A failed test is a comparison point; mutation invalidates the pre-edit snapshot."""
+        from pm_orchestrator.baseline_recheck import baseline_order
+
         contract = spec.preservation_contract
         if (not contract or not contract.baseline_checks or not self.features.qa_enabled
                 or self.features.lightweight_execution or not self.registry.has("qa")):
@@ -546,18 +548,14 @@ class PMOrchestrator:
         snapshot = self.workspace.compute_snapshot()
         run = m.BaselineRun(run_id=_id("baseline"), project_id=pid, spec_version=spec.version,
                             snapshot_hash=snapshot, passed=False)
-        order = m.WorkOrder(order_id=run.run_id, project_id=pid, role_id="qa", instance_id="qa@baseline",
-                            phase=m.Phase.VERIFICATION, title="Baseline", goal="Pre-edit regression checks",
-                            base_snapshot=snapshot, spec_version=spec.version, allowed_tools=["run_command"],
-                            allowed_commands=contract.baseline_checks, allowed_environments=["isolated"],
-                            status=m.WorkOrderStatus.IN_PROGRESS)
+        order = baseline_order(run, contract.baseline_checks)
         try:
             self._issue_grant(order)
-            return self._check_baseline(order, run)
+            return self._check_baseline(order, run, spec_digest(spec))
         finally:
             self._close_grant(order)
 
-    def _check_baseline(self, order: m.WorkOrder, run: m.BaselineRun) -> bool:
+    def _check_baseline(self, order: m.WorkOrder, run: m.BaselineRun, digest: str) -> bool:
         pid, snapshot = order.project_id, order.base_snapshot
         issues = []
         actual = snapshot
@@ -587,7 +585,8 @@ class PMOrchestrator:
         if hasattr(self.store, "save_baseline_run"):
             self.store.save_baseline_run(run)
         self._event(pid, "baseline.completed", run_id=run.run_id, snapshot_hash=snapshot,
-                    spec_version=order.spec_version, attempt_id=order.attempt_id, passed=run.passed, summary=run.summary)
+                    spec_version=order.spec_version, spec_digest=digest, attempt_id=order.attempt_id,
+                    passed=run.passed, summary=run.summary)
         return not modified and actual == snapshot
 
     def _baseline_context(self, spec: m.UnifiedSpec, method: Callable,
@@ -605,6 +604,9 @@ class PMOrchestrator:
                     # The baseline job saw the whole project. Its command output
                     # can contain files a scoped verifier is not allowed to see.
                     baseline = baseline.model_copy(update={"commands": [], "summary": "完整基线日志不在本工单读取范围内"})
+                elif not baseline.passed:
+                    from pm_orchestrator.baseline_recheck import comparison_context
+                    baseline = comparison_context(baseline, self.store.list_events(spec.project_id))
                 return {"latest_baseline": baseline}
         return {}
 
@@ -704,11 +706,13 @@ class PMOrchestrator:
         _, orders = self.get_status(pid).current_batch(self.store.list_events(pid))
         return orders
 
-    def _block(self, order: m.WorkOrder, reason: str, *, transient=False, keep_inbox=False) -> None:
+    def _block(self, order: m.WorkOrder, reason: str, *, transient=False, keep_inbox=False, report_error=None) -> None:
         order.status, order.blocked_reason = m.WorkOrderStatus.BLOCKED, reason
         self.store.save_work_order(order)
+        failure = ({"failure_kind": "qa_report_invalid", "diagnostic": report_error.diagnostic,
+                        "attempt_id": order.attempt_id, "snapshot": order.base_snapshot} if report_error else {})
         self._event(order.project_id, "work.blocked", order.instance_id, order_id=order.order_id,
-                    reason=reason, criteria_ids=order.criteria_ids, transient=transient)
+                    reason=reason, criteria_ids=order.criteria_ids, transient=transient, **failure)
         # A pause is not a refusal. The next authorized attempt will take
         # ownership of these same requests when it receives its inbox.
         if order.answer_for or not (transient or keep_inbox):
@@ -1018,13 +1022,16 @@ class PMOrchestrator:
                             snapshot=snapshot, operation=pending.operation)
                 self._block(order, f"等待审批 {pending.approval_id}：{pending.operation}", keep_inbox=True)
                 return None
-            transient = isinstance(exc, (HarnessInterrupted, HarnessTimeout, StagedRateLimit))
+            report_error = exc if (isinstance(exc, InvalidQAReport) and order.role_id == "qa"
+                and order.phase == m.Phase.VERIFICATION and not order.write_scope and not order.answer_for
+                and current == snapshot == order.base_snapshot and not approval) else None
+            transient = bool(report_error) or isinstance(exc, (HarnessInterrupted, HarnessTimeout, StagedRateLimit))
             reason = "已停止，无法确认本次操作是否完成，请核对改动后重新规划" if isinstance(exc, Stopped) else str(exc)
             # Review model selection may pause before the QA can answer its
             # inbox. Only an untouched candidate can be retried by reassignment.
             retry_review = (isinstance(exc, ReviewBlocked) and order.phase == m.Phase.VERIFICATION
                             and snapshot == order.base_snapshot)
-            self._block(order, reason, transient=transient, keep_inbox=retry_review)
+            self._block(order, reason, transient=transient, keep_inbox=retry_review, report_error=report_error)
             if isinstance(exc, OrchestratorError):
                 return None
             raise
@@ -1612,6 +1619,8 @@ class PMOrchestrator:
                 orders = self._active_orders(pid)
             else:
                 orders = self._dispatch_ready(spec)
+                if self._pause_unreported_qa(pid, orders):
+                    return
             report = self._review(brief, spec, orders, reinspection=reinspection, handoff=verification,
                                   review_only=review_only or bool(qa_recheck))
             if report is None:
@@ -1634,6 +1643,23 @@ class PMOrchestrator:
             if not self._schedule_rework(pid, orders, plan):
                 break
         self.store.update_project_status(pid, status="blocked", code_accepted=False)
+
+    def _pause_unreported_qa(self, pid: str, orders: list[m.WorkOrder]) -> bool:
+        """Skip an empty final review only for a fully recoverable QA report failure."""
+        if not any(o.role_id == 'qa' and o.status == m.WorkOrderStatus.BLOCKED for o in orders):
+            return False
+        events = self.store.list_events(pid)
+        if not any(e.event_type == 'work.blocked' and e.payload.get('failure_kind') == 'qa_report_invalid'
+                   and any(e.payload.get('attempt_id') == o.attempt_id for o in orders) for e in reversed(events)):
+            return False
+        from pm_orchestrator.recovery import _pending_verification
+        detail = self.store.get_project_detail(pid)
+        detail.view.status = 'blocked'
+        if not _pending_verification(detail, self.workspace.compute_snapshot(), self.features):
+            return False
+        self.store.update_project_status(pid, status='blocked', code_accepted=False)
+        self._message(pid, 'status', 'QA 报告两次未通过格式校验，已暂停终审。已保留开发改动，可从「继续验收」重新核验。')
+        return True
 
     def _schedule_rework(self, pid: str, orders: list[m.WorkOrder], plan: ReworkPlan) -> bool:
         by_id = {o.order_id: o for o in orders}

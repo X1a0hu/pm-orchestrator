@@ -97,6 +97,11 @@ if codex:
 else:
     send(method="session/request_permission", id=84, params={})
     assert read()["result"]["outcome"]["outcome"] == "cancelled"
+    # A perfectly parseable example before the tool must never win over
+    # the final response streamed after the tool call.
+    send(method="session/update",params={"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk",
+         "content":{"type":"text","text":'I will check. {"ok":false}'}}})
+    send(method="session/update",params={"sessionId":"s","update":{"sessionUpdate":"tool_call","kind":"read"}})
     for kind, value in [("agent_thought_chunk","do-not-forward"),("agent_message_chunk",'{"ok":'),
                         ("agent_message_chunk","true}")]:
         send(method="session/update",params={"sessionId":"s","update":{"sessionUpdate":kind,

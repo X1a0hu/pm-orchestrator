@@ -50,6 +50,14 @@ class CommandExecutionError(OrchestratorError):
     """An isolated process could not run to completion. There is no exit receipt."""
 
 
+class InvalidQAReport(OrchestratorError):
+    """The read-only verifier completed, but no validated report was received."""
+
+    def __init__(self, diagnostic: str):
+        self.diagnostic = diagnostic
+        super().__init__("QA 报告两次未通过格式校验，未生成验收证据。开发改动已保留。")
+
+
 class ProjectNotFoundError(OrchestratorError):
     """No project with this identifier exists in the store."""
 

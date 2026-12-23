@@ -861,9 +861,10 @@ class RedispatchOffer(StrictModel):
 
 
 class VerificationResume(StrictModel):
-    """A failed verifier launch on a specific, already submitted candidate."""
+    """An interrupted read-only verification on a specific submitted candidate."""
 
     key: str
+    reason: Literal["launch", "report"] = Field(default="launch", exclude_if=lambda v: v == "launch")
     changed_files: int
     passed_checks: int
     criteria_count: int

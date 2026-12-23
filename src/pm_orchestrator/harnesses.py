@@ -41,11 +41,12 @@ from pm_orchestrator.harness_rpc import (
     command_activity, is_rate_limit, run_primary,
 )
 from pm_orchestrator.interfaces import (
-    CandidateChangedError, CommandExecutionError, OrchestratorError, PolicyViolationError, ToolCallRequest,
+    CandidateChangedError, CommandExecutionError, InvalidQAReport, OrchestratorError, PolicyViolationError, ToolCallRequest,
 )
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json, output_schema
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
 from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
+from pm_orchestrator.rework import can_reverify
 from pm_orchestrator.verification import _is_check
 from pm_orchestrator.workspace import (
     WorkspaceManager, in_scope, _IGNORED, _PROTECTED, _linked, _opaque_path, _path_key, _sensitive, _walk_error,
@@ -693,6 +694,24 @@ class _ExternalExecutionReport(_ExecutionReport):
     requested_operations: list[_RequestedOperation] = Field(default_factory=list, max_length=8)
 
 
+_QA_GUIDANCE = (
+    "你是独立 QA，只读核验隔离副本。仅使用 effective_tools 列出的能力，禁止编辑、发布、访问外部服务。"
+    "list_files/read_file/search_files/diff_file 对应本机列目录、读文件、搜索、查看差异等只读操作。"
+    "latest_baseline 仅是修改前的对照，不能作为当前候选的通过或失败证据。"
+    "host_regression 是宿主在本次候选隔离副本上实测的回执。核对退出码、跳过项、覆盖范围和当前源码。"
+    "host_regression_errors 中的检查未完成，须如实说明。已有回执或未完成的命令不要重复申请。"
+    "如确需新增独立检查，只有获准 run_command 时才可填写 proposed_verification_commands，"
+    "每项一条可自动退出的授权命令，不含注释、Markdown、命令串或服务进程。不要向自己派工。"
+    "仅将实际核实的验收项 ID 写入 criteria_claimed。不得把未实测的上游、浏览器或部署说成通过。"
+    + _REPORT_GUIDANCE +
+    "\n最终只提交一个符合 JSON Schema 的对象。summary 与 expected_vs_actual 是字符串，"
+    "宿主会根据工单、快照和实测回执自动生成 VerificationEvidence。不要输出该对象、snapshot_hash 或 criteria_ids。"
+    "test_cases、criteria_claimed、unresolved_issues 和 proposed_verification_commands 都是字符串数组。"
+    "verification_passed 是布尔值，存在必验失败或未核实时填 false。无请求时 help_requests、help_replies、"
+    "requested_operations 均为 []。不要粘贴日志或另附 Markdown。"
+)
+
+
 class _HandoffExecution(_ExternalExecutionReport):
     handoff_checks: list[HandoffCheck]
 
@@ -741,6 +760,26 @@ def _structured(raw, schema):
                     parent = parent[part]
                 parent[key] = json.loads(error["input"])
         return schema.model_validate(result)
+
+
+class _InvalidOutput(OrchestratorError):
+    """Only schema-defined field names and error categories may leave the parser."""
+
+    def __init__(self, backend, schema, error):
+        self.diagnostic = "json_invalid"
+        if isinstance(error, ValidationError):
+            first = error.errors(include_input=False, include_context=False, include_url=False)[0]
+            field = next(iter(first["loc"]), None)
+            category = first["type"]
+            self.diagnostic = f"{field}.{category}" if field in schema.model_fields else category
+        super().__init__(f"{backend}: 无法读取有效的 {schema.__name__} 输出")
+
+
+def _validated_output(raw, schema, backend):
+    try:
+        return _structured(raw, schema)
+    except (ValueError, KeyError, TypeError) as exc:
+        raise _InvalidOutput(backend, schema, exc) from None
 
 
 _OUTPUT_LIMIT = 8 * 1024 * 1024
@@ -841,7 +880,7 @@ class _ExternalRunner(AgentRunner):
                 raise PolicyViolationError("Read-only call deleted files")
             return result
 
-    def _invoke(self, root, messages, schema, writable, *, lease=None, images=()):
+    def _invoke(self, root, messages, schema, writable, *, lease=None, images=(), budget_end=None):
         slot = (self.concurrency.slot(self.backend, chat=self.chat, pm_backend=self.pm_backend)
                 if self.concurrency else nullcontext())
         with slot:
@@ -862,11 +901,14 @@ class _ExternalRunner(AgentRunner):
                         self.handoff.checks[reviewer] = result.handoff_checks
                         return schema.model_validate(result.model_dump(exclude={"handoff_checks"}))
                     return self._invoke_admitted(root, messages, schema, False, lease=None, images=images)
-            return self._invoke_admitted(root, messages, schema, writable, lease=lease, images=images)
+            return self._invoke_admitted(root, messages, schema, writable, lease=lease, images=images,
+                                         budget_end=budget_end)
 
-    def _invoke_admitted(self, root, messages, schema, writable, *, lease, images):
+    def _invoke_admitted(self, root, messages, schema, writable, *, lease, images, budget_end=None):
         checkpoint()
-        deadline = TurnDeadline(self.backend, self.timeout_seconds, self.total_timeout_seconds)
+        total = self.total_timeout_seconds if budget_end is None else budget_end - time.monotonic()
+        deadline = TurnDeadline(self.backend, self.timeout_seconds, total)
+        deadline.remaining()
         steps = 0
         transport = ""
         last_event = deadline.started
@@ -971,10 +1013,7 @@ class _ExternalRunner(AgentRunner):
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
             else:
-                try:
-                    return _structured(raw, schema)
-                except (ValueError, KeyError, TypeError) as exc:
-                    raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
+                return _validated_output(raw, schema, self.backend)
         elif self.backend == HarnessBackend.ANTIGRAVITY:
             activity("turn.started", channel="sdk")
         if images:
@@ -998,7 +1037,7 @@ class _ExternalRunner(AgentRunner):
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _OUTPUT_LIMIT:
                         raise OrchestratorError("Invalid Codex output file")
                     result = output.read_text()
-                return _structured(result if isinstance(result, str) else _json(result), schema)
+                return _validated_output(result if isinstance(result, str) else _json(result), schema, self.backend)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
 
@@ -1045,7 +1084,9 @@ class _ExternalRunner(AgentRunner):
         self._check_grant(order)
         writable = bool(order.write_scope and allowed.intersection({"edit_file", "write_file", "delete_file", "move_file"}))
         writable = writable and phase != Phase.RELEASE
-        messages = _messages(role,
+        readonly_qa = (phase == Phase.VERIFICATION and role.id == "qa" and not writable and can_reverify(order)
+                       and not self.review_evidence and not self.handoff)
+        messages = _messages(role, _QA_GUIDANCE if readonly_qa else
             "你正在本机 Agent 的隔离工作目录中。effective_tools 是工单的逻辑能力，按以下映射使用本机原生工具。"
             "list_files/read_file/search_files/diff_file 对应通过 exec_command 等终端工具调用 ls、rg、"
             "cat、sed、diff 等只读文件操作。edit_file/write_file 对应 apply_patch 或原生文件编辑器。"
@@ -1076,7 +1117,44 @@ class _ExternalRunner(AgentRunner):
             host_regression_errors=unavailable,
             visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
             effective_tools=sorted(allowed), writable=writable)
-        return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
+        budget_end = time.monotonic() + self.total_timeout_seconds
+        try:
+            return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
+        except _InvalidOutput as exc:
+            if not readonly_qa:
+                raise
+            diagnostic = exc.diagnostic
+
+        def unchanged():
+            checkpoint()
+            self._check_grant(order)
+            # This branch requires a grant with no write scope. PromotionGate
+            # rejects any edits to the copy and cannot promote them.
+            PromotionGate.promote(stage.root, stage.staging_before, self.workspace, {}, order, spec, phase)
+            if self.workspace.compute_snapshot() != order.base_snapshot:
+                raise CandidateChangedError("QA 报告生成期间候选已变化，已停止重试")
+
+        unchanged()
+        if self.event_sink:
+            self.event_sink("qa.report_retry", order.instance_id, {"order_id": order.order_id,
+                "attempt_id": order.attempt_id, "snapshot": order.base_snapshot, "diagnostic": diagnostic})
+        # One fresh read-only request. Never feed the rejected response back to
+        # the model or repeat host checks, operations or an interrupted turn.
+        correction = ("\n上次报告没有通过格式校验（" + diagnostic + "）。请依据同一份已提供的材料重报。"
+                      "本次只提交完整 JSON，不运行命令、不执行操作。无法确认的内容列入 unresolved_issues。")
+        retry = [{**messages[0], "content": messages[0]["content"] + correction}, *messages[1:]]
+        try:
+            report = self._invoke(stage.root, retry, _ExternalExecutionReport, False, budget_end=budget_end)
+        except _InvalidOutput as exc:
+            unchanged()
+            raise InvalidQAReport(exc.diagnostic) from None
+        unchanged()
+        if report.requested_operations or set(report.proposed_verification_commands) - {c.command for c in regression or []}:
+            raise PolicyViolationError("重报 QA 结果时不能申请新操作或命令")
+        # The correction may cite existing results, including failures. They
+        # must not be run a second time or replaced by model-provided data.
+        report.proposed_verification_commands = []
+        return report
 
     def _check_self_test_batch(self, operations, order, phase, allowed):
         """Reject a mixed batch before promoting edits or launching its first command."""
@@ -1139,6 +1217,15 @@ class _ExternalRunner(AgentRunner):
                 regression = self._candidate_regressions(spec, order, role, snapshot, base, unavailable)
                 commands.extend(regression)
                 issues.extend(f'回归检查未完成（{cmd}）：{reason}' for cmd, reason in unavailable.items())
+                if self.event_sink and order.attempt_id and (regression or unavailable):
+                    # Persist only signed command metadata, without log output.
+                    # This event is diagnostic and cannot satisfy an acceptance criterion.
+                    self.event_sink("qa.regression", order.instance_id, {
+                        "order_id": order.order_id, "attempt_id": order.attempt_id, "snapshot": snapshot,
+                        "unavailable": list(unavailable),
+                        "checks": [{"command": c.command, "exit_code": c.exit_code, "sandboxed": c.sandboxed,
+                                    "verification_eligible": c.verification_eligible} for c in regression],
+                    })
             with (nullcontext(prepared[0]) if prepared else _execution_stage(self.workspace, order)) as stage:
                 try:
                     report = (prepared[1].result() if prepared else

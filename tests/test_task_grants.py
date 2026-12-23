@@ -416,3 +416,90 @@ def test_automatic_test_assignment_never_merges_different_task_grants(limits):
             dict(instance_id='tester', role_id='implementer', write_scope=['tests'], rationale='test', **limits)])
     original = brief.model_copy(deep=True)
     assert _prepare_team(registry, brief, flags) and brief == original
+
+
+@pytest.mark.parametrize('outcome', ['valid', 'invalid', 'new_command', 'denied', 'timeout', 'changed', 'staging',
+                                     'failed_check', 'revoked', 'failed_budget', 'rate_limit', 'writable'])
+def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, monkeypatch, outcome):
+    from pm_orchestrator import harnesses as h
+    from pm_orchestrator.interfaces import InvalidQAReport, OrchestratorError
+
+    ws, policy = WorkspaceManager(tmp_path), PolicyEngine()
+    ws.write_file('tests/test_sample.py', 'def test_sample(): pass', write_scope=['tests'])
+    command = 'python -m pytest -q tests/test_sample.py'
+    permissions = {'allowed_environments': ['isolated']}
+    if outcome == 'writable':
+        permissions.update(write_scope=['tests'], allowed_tools=['read_file', 'edit_file', 'run_command'])
+    runner, grant, opts = _qa_pair(ws, policy, {'baseline_checks': [command], 'regression_checks': [command]}, permissions)
+    order = opts['work_order']
+    calls, checks, events = [], [], []
+    runner.event_sink = lambda kind, actor, payload: events.append((kind, payload))
+    clock = SimpleNamespace(monotonic=lambda: 1000)
+    if outcome == 'failed_budget':
+        monkeypatch.setattr(h, 'time', clock)
+
+    def run(cmd, **kw):
+        assert cmd == command
+        checks.append(cmd)
+        return m.CommandExecutionRecord(command=cmd, attempt_id=grant.attempt_id, sandboxed=True,
+            snapshot_hash=grant.issued_snapshot, exit_code=1 if outcome == 'failed_check' else 0,
+            stdout_excerpt='private command output')
+
+    def primary(backend, binary, env, cwd, writable, model, prompt, schema, deadline, limit, activity, **kwargs):
+        assert writable == (outcome == 'writable')
+        assert 'private reply' not in prompt and 'unknown_input' not in prompt
+        deadline.submitted = True
+        calls.append(deadline)
+        if len(calls) == 1:
+            if outcome == 'denied':
+                raise PolicyViolationError('denied')
+            if outcome == 'rate_limit':
+                raise h.HarnessRateLimit()
+            if outcome == 'timeout':
+                raise h.HarnessTimeout(backend, 'idle', True)
+            if outcome == 'changed':
+                (tmp_path / 'change').write_text('modified')
+            if outcome == 'staging':
+                (cwd / 'new.txt').write_text('changed')
+            if outcome == 'revoked':
+                policy.revoke(order, 'cancelled')
+            if outcome == 'failed_budget':
+                clock.monotonic = lambda: 1001 + runner.total_timeout_seconds
+            return json.dumps({'summary': 'private reply', 'unknown_input': 1, 'test_cases': [{}]})
+        assert 'test_cases.string_type' in prompt
+        assert 'private command output' in prompt
+        assert deadline.total_seconds <= calls[0].total_seconds
+        if outcome == 'invalid':
+            return '{invalid private reply'
+        return json.dumps({'summary': 'ok', 'verification_passed': True, 'criteria_claimed': ['A'],
+            'proposed_verification_commands': ['echo unauthorized' if outcome == 'new_command' else command]})
+
+    monkeypatch.setattr(ws, 'run_command', run)
+    monkeypatch.setattr(h, '_binary', lambda backend: '/offline')
+    monkeypatch.setattr(h, 'run_primary', primary)
+    errors = {'invalid': InvalidQAReport, 'denied': PolicyViolationError, 'new_command': PolicyViolationError,
+              'timeout': h.HarnessTimeout, 'rate_limit': h.HarnessRateLimit, 'changed': CandidateChangedError,
+              'staging': PolicyViolationError, 'revoked': PolicyViolationError, 'writable': OrchestratorError,
+              'failed_budget': h.HarnessTimeout}
+    if outcome in errors:
+        with pytest.raises(errors[outcome]) as error:
+            runner.run_member_execution(**opts)
+        assert 'private reply' not in str(error.value)
+    else:
+        delivery, evidence = runner.run_member_execution(**opts)
+        assert len(evidence) == 1 and len(delivery.self_check_commands) == 1
+        assert evidence[0].passed is (outcome == 'valid')
+    retried = outcome in {'valid', 'invalid', 'new_command', 'failed_check'}
+    assert len(calls) == (2 if retried else 1)
+    assert 'private reply' not in str(events) and 'private command output' not in str(events)
+    if outcome != 'writable':
+        assert checks == [command]
+        assert events[0] == ('qa.regression', {
+            'order_id': order.order_id, 'attempt_id': grant.attempt_id, 'snapshot': grant.issued_snapshot,
+            'unavailable': [], 'checks': [{'command': command, 'sandboxed': True, 'verification_eligible': True,
+                                          'exit_code': int(outcome == 'failed_check')}],
+        })
+    if retried:
+        assert len([e for e in events if e[0] == 'qa.report_retry']) == 1
+        assert events[-1][1]['diagnostic'] == 'test_cases.string_type'
+    assert not (tmp_path / 'new.txt').exists()

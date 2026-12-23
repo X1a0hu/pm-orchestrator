@@ -17,7 +17,7 @@ from pm_orchestrator.cross_review import (
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.handoff import resumable_request
 from pm_orchestrator.harness_rpc import HarnessTimeout
-from pm_orchestrator.harnesses import check_review_backends, preset_effort, selected_backend
+from pm_orchestrator.harnesses import check_review_backends, selected_backend
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.spec_review import review_targets, saved_disputes
 from pm_orchestrator.qa_recheck import QARecheck, ValidatedRecheck, _ReviewIdentity as _ReviewIdentity, validate_recheck
@@ -25,6 +25,7 @@ from pm_orchestrator.rework import (
     READ_ONLY_TOOLS, ReworkPlan, can_reverify, matches_closed_grant, plan_rework, qa_rework, repair_progress,
     rework_limit_reason,
 )
+from pm_orchestrator.verification_resume import verification_stop
 from pm_orchestrator.workspace import WorkspaceManager
 
 
@@ -448,7 +449,8 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
             pending.append(order)
             continue
         if (order.status != m.WorkOrderStatus.BLOCKED or not failure or failure.seq <= start.seq
-                or failure.actor != order.instance_id or failure.payload.get("reason") != order.blocked_reason):
+                or failure.actor != order.instance_id or failure.payload.get("reason") != order.blocked_reason
+                or failure.payload.get("failure_kind") == "qa_report_invalid"):
             return []
         # Earlier releases did not record a typed timeout. Only accept the exact
         # staging-runner interruption, never a partial match on user or tool text.
@@ -601,41 +603,6 @@ class ResumePlan:
     verification: m.VerificationResume | None = None
 
 
-def _rejected_qa_launch(events: list[m.ProjectEvent], qa: m.WorkOrder, snapshot: str) -> bool:
-    """Old agy rejected both selectors before the first prompt. Require the host's exact receipts."""
-    trail = [e for e in events if not e.event_type.startswith(('conversation.', 'consult.'))
-             and e.event_type != 'queue.changed'
-             and not (e.event_type == 'harness.activity' and e.payload.get('lane') == 'discussion')]
-    if [e.event_type for e in trail] != ['work.started', 'model.bound', 'work.routed', 'harness.activity',
-                                         'work.blocked', 'harness.activity', 'project.error']:
-        return False
-    start, bound, routed, fallback, failure, final, error = trail
-    if (any(e.project_id != qa.project_id for e in trail)
-            or any(e.actor != qa.instance_id for e in trail[:5]) or final.actor != 'pm' or error.actor != 'system'
-            or any(e.payload.get('order_id') != qa.order_id for e in (start, bound, routed, failure))
-            or any(e.payload.get('attempt_id') != qa.attempt_id for e in (start, bound, routed))
-            or start.payload.get('snapshot') != snapshot or start.payload.get('version') != qa.spec_version
-            or failure.payload.get('transient') is not False or failure.payload.get('criteria_ids') != qa.criteria_ids):
-        return False
-    route = routed.payload
-    model, effort = route.get('model'), route.get('effort')
-    preset = preset_effort(route.get('backend'), model)
-    if (route.get('source') != 'independent' or not preset or effort == preset
-            or effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max')
-            or bound.payload.get('model_identity') != {
-                'backend': 'antigravity', 'model': model, 'requested_model': model,
-                'observed_models': [], 'source': 'binding'}):
-        return False
-    for event in (fallback, final):
-        p = event.payload
-        if (p.get('backend') != 'antigravity' or p.get('transport') != 'headless' or p.get('lane') != 'execution'
-                or p.get('summary') != 'transport.fallback' or p.get('step') != 1 or p.get('tool_name')
-                or p.get('effort') != effort):
-            return False
-    reason = f'invalid model selection (--model "{model}" --effort "{effort}"): --model {model} conflicts with --effort={effort}'
-    return qa.blocked_reason == failure.payload.get('reason') == error.payload.get('error') == reason
-
-
 def _pending_verification(detail: m.ProjectDetailResponse, snapshot: str, flags: FeatureSettings) -> ResumePlan | None:
     """Continue a confirmed batch at QA, preserving the writer and its closed lease."""
     view, flow = detail.view, detail.workflow
@@ -654,8 +621,7 @@ def _pending_verification(detail: m.ProjectDetailResponse, snapshot: str, flags:
             or not can_reverify(qa) or qa.base_snapshot != snapshot or qa.dependencies != [writer.order_id]
             or not qa.criteria_ids or not qa.attempt_id or qa.attempt_id == writer.attempt_id
             or any(o.project_id != view.project_id or o.spec_version != view.current_spec_version or o.rework_count
-                   or o.role_id in flags.disabled_roles for o in orders)
-            or view.latest_review and view.latest_review.spec_version >= view.current_spec_version):
+                   or o.role_id in flags.disabled_roles for o in orders)):
         return None
     confirmed = next(e for e in reversed(detail.events) if e.event_type == 'plan.confirmed')
     base = batch.payload.get('batch_base_files')
@@ -666,9 +632,6 @@ def _pending_verification(detail: m.ProjectDetailResponse, snapshot: str, flags:
             or WorkspaceManager.snapshot_for(base) != flow.plan.snapshot):
         return None
     grants = [g for g in detail.grants if g.order_id == qa.order_id]
-    if (len(grants) != 1 or not matches_closed_grant(qa, grants[0], 'blocked') or grants[0].issued_snapshot != snapshot
-            or any(e.order_id == qa.order_id or e.attempt_id == qa.attempt_id for e in detail.evidence)):
-        return None
     submitted = [d for d in detail.deliverables if d.order_id in (writer.order_id, qa.order_id)]
     if len(submitted) != 1:
         return None
@@ -682,16 +645,24 @@ def _pending_verification(detail: m.ProjectDetailResponse, snapshot: str, flags:
     events = [e for e in detail.events if e.seq > batch.seq]
     finishes = [e for e in events if e.event_type == 'work.finished']
     if (len(finishes) != 1 or any(e.event_type in {'project.resumed', 'project.reviewed', 'review.invalidated',
-                                                   'work.rework', 'work.reverify', 'project.stopped'} for e in events)
-            or not _rejected_qa_launch([e for e in events if e.seq > finishes[0].seq], qa, snapshot)):
+                  'work.rework', 'work.reverify', 'project.stopped'} for e in events if e.seq <= finishes[0].seq)):
+        return None
+    trail = [e for e in events if e.seq > finishes[0].seq]
+    reason = verification_stop(detail, trail, writer, result, qa, grants)
+    if not reason:
         return None
     checks = sum(c.environment == 'isolated' and c.sandboxed and c.verification_eligible and c.exit_code == 0
                  and c.snapshot_hash == snapshot and c.attempt_id == writer.attempt_id for c in result.self_check_commands)
+    original_runs = {e.payload.get('run_id') for e in detail.events if e.seq < batch.seq
+                     and e.event_type == 'baseline.completed' and e.payload.get('spec_version') == qa.spec_version}
     context = [view.project_id, detail.created_at, detail.workspace_path, detail.auto_delivery_enabled,
                snapshot, flow.model_dump(), spec_digest(detail.specs[-1]), batch.seq, writer.model_dump(),
-               qa.model_dump(), detail.harness_config.model_dump(), flags.model_dump()]
+               qa.model_dump(), result.model_dump(), detail.harness_config.model_dump(), flags.model_dump(), reason,
+               view.latest_review.model_dump() if view.latest_review else None,
+               [g.model_dump() for g in detail.grants if g.order_id in {qa.order_id, writer.order_id} | original_runs],
+               [b.model_dump() for b in detail.baseline_runs if b.run_id in original_runs]]
     key = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    offer = m.VerificationResume(key=key, changed_files=len(result.changed_files), passed_checks=checks,
+    offer = m.VerificationResume(key=key, reason=reason, changed_files=len(result.changed_files), passed_checks=checks,
                                  criteria_count=len(qa.criteria_ids))
     return ResumePlan('orders', [qa], verification=offer)
 
@@ -822,6 +793,13 @@ def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None 
             # this routable checkpoint into an unrecoverable execution error.
             pm._message(pid, "status", str(exc))
             return
+    if decision.verification:
+        from pm_orchestrator.baseline_recheck import recheck_baseline
+        pm.workspace.authorized_scope = []
+        recheck_baseline(pm, detail, decision.members[0])
+        checkpoint()
+        # A comparison can outlive a settings change or a queued user turn.
+        detail, decision = checked_plan()
     pm.workspace.authorized_scope = plan.write_scope
     if decision.phase == "dispatch":
         from pm_orchestrator.conversation import execute

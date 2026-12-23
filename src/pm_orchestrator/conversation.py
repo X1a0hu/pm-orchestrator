@@ -99,8 +99,10 @@ def explain_continuation(store, pid: str, turn: Turn, read_detail, *, queued_id=
                 '已准备好新的开发分工和独立 QA。请核对下方的范围，点击「确认并重新派工」。')
     elif detail.verification_resume:
         retry = detail.verification_resume
-        text = (f'开发已提交 {retry.changed_files} 个文件，独立 QA 因模型与思考强度冲突未能启动。'
-                f'参数已修正。点击「继续验收」即可从 QA 开始核验 {retry.criteria_count} 项要求，保留已完成的开发改动。')
+        issue = ('QA 已启动，但报告未能通过格式校验，尚未形成有效验收证据。' if retry.reason == 'report' else
+                 '独立 QA 因模型与思考强度冲突未能启动。参数已修正。')
+        text = (f'开发已提交 {retry.changed_files} 个文件，{issue}'
+                f'点击「继续验收」即可从 QA 开始核验 {retry.criteria_count} 项要求，保留已完成的开发改动。')
     elif detail.resume_available:
         text = '已找到可以继续的断点。请使用输入框上方的「继续」按钮，按原批次的授权接着处理。'
     elif detail.dispatch_issue and detail.plan_warnings:

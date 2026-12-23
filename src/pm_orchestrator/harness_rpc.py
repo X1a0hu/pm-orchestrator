@@ -348,6 +348,10 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
                 if kind == "agent_message_chunk":
                     chunks.append(text)
         elif kind in ("tool_call", "tool_call_update"):
+            # ACP can stream progress as ordinary assistant messages. A JSON
+            # example sent before a tool ran is never the final answer.
+            if kind == "tool_call":
+                chunks.clear()
             tool = {"read": "read_file", "edit": "edit_file", "execute": "run_command"}.get(update.get("kind"), "")
             activity("item.completed" if update.get("status") == "completed" else "item.started", tool)
 
@@ -358,8 +362,10 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
     # A usage_update notification's used/size describe context occupancy, not
     # billed tokens. Only the session/prompt result can attest this turn's usage.
     call.counts = usage.counters(result.get("usage") or result.get("usageMetadata"))
-    if result["stopReason"] != "end_turn" or not chunks:
+    if result["stopReason"] != "end_turn":
         raise OrchestratorError("Antigravity ACP 未成功完成本次任务")
+    # A completed but empty final message is invalid structured output.
+    # Let the schema validator classify it separately from a transport error.
     return "".join(chunks)
 
 

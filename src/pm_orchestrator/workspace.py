@@ -19,7 +19,7 @@ import time
 from contextlib import suppress
 from functools import cache, wraps
 from threading import RLock
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import re2
 from pathspec import GitIgnoreSpec
@@ -34,6 +34,9 @@ from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch, Phase,
     RepositoryContext, RoleManifest, WorkOrder,
 )
+
+if TYPE_CHECKING:
+    from pm_orchestrator.baseline_recheck import BaselineCopy
 
 
 _IGNORED = {'.git', '.pm-agent', '.venv', '__pycache__', '.pytest_cache', 'node_modules'}
@@ -686,15 +689,34 @@ class WorkspaceManager:
             raise PolicyViolationError('离线浏览器沙盒启动失败，请检查命名空间和运行时配置')
         return result
 
-    @_locked
     def run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
                     timeout_seconds: int | None = None, approvals: list[ApprovalDecision] | None = None,
                     approval_requests: list[ApprovalRequest] | None = None) -> CommandExecutionRecord:
+        return self._run_command(command, project_id=project_id, work_order=work_order, role=role, policy=policy,
+                                 target_environment=target_environment, artifact_version=artifact_version,
+                                 timeout_seconds=timeout_seconds, approvals=approvals, approval_requests=approval_requests)
+
+    @_locked
+    def _run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
+                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
+                     timeout_seconds: int | None = None, approvals: list[ApprovalDecision] | None = None,
+                     approval_requests: list[ApprovalRequest] | None = None,
+                     baseline: BaselineCopy | None = None) -> CommandExecutionRecord:
         checkpoint()
         if not command.strip():
             raise PolicyViolationError('命令不能为空')
-        snapshot = self.compute_snapshot()
+        candidate = snapshot = self.compute_snapshot()
+        if baseline is not None:
+            # Only the host's pre-edit comparison may have different command and live snapshots.
+            # Keep runtime discovery and drift detection on the original workspace.
+            if (work_order.instance_id != 'qa@baseline' or work_order.phase != Phase.VERIFICATION
+                    or role.id != 'qa' or not work_order.attempt_id or work_order.write_scope
+                    or work_order.allowed_tools != ['run_command'] or target_environment != 'isolated'
+                    or candidate != baseline.candidate or work_order.base_snapshot != baseline.snapshot
+                    or artifact_version != baseline.snapshot):
+                raise PolicyViolationError('基线复测授权或候选快照已变化')
+            snapshot = baseline.snapshot
         if work_order.attempt_id and artifact_version and artifact_version != snapshot:
             raise PolicyViolationError('命令所绑定的候选版本已变化')
         policy.check_operation(project_id=project_id, work_order=work_order, role=role, tool_name='run_command',
@@ -727,9 +749,11 @@ class WorkspaceManager:
                     clean_env["PLAYWRIGHT_BROWSERS_PATH"] = str(base / "ms-playwright")
         # Keep the real project, its state database and the parent's home out of the command.
         from pm_orchestrator.harnesses import StagingWorkspace
-        with (StagingWorkspace(self, work_order.read_scope) as stage,
+        with (StagingWorkspace(baseline.source if baseline else self, work_order.read_scope) as stage,
               TemporaryDirectory(prefix='pm-check-') as scratch):
             cwd = stage.root
+            if baseline and stage.staging_before != baseline.visible_files:
+                raise CandidateChangedError('复测副本与原始基线不符')
             clean_env.update(HOME=scratch, TMPDIR=scratch, TMP=scratch, TEMP=scratch,
                              PYTHONPATH=str(cwd / 'src'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
             argv = ['/bin/sh', '-c', invocation] if isinstance(invocation, str) else invocation
@@ -757,7 +781,7 @@ class WorkspaceManager:
                 if work_order.instance_id == 'qa@baseline':
                     raise CandidateChangedError('Baseline mutated isolated candidate')
                 raise CandidateChangedError('检查改变了候选副本，已丢弃副本，此结果不能作为验收依据')
-            if self.compute_snapshot() != snapshot:
+            if self.compute_snapshot() != candidate:
                 raise CandidateChangedError('检查期间项目已变化，结果不能作为验收依据')
             return CommandExecutionRecord(command=command, snapshot_hash=snapshot, exit_code=result.returncode,
                 attempt_id=work_order.attempt_id, sandboxed=True,

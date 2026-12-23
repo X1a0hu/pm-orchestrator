@@ -448,7 +448,7 @@ NEON = "gemini-4-neon-xhigh"
 CONFLICT = f'invalid model selection (--model "{NEON}" --effort "max"): --model {NEON} conflicts with --effort=max'
 
 
-def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path):
+def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path, report_failure=False):
     """Recreate the old launch failure using the real queue, runner events and PM error handler."""
     def rejected(self, root, messages, schema, writable):
         assert self.model == NEON and self.effort == "max" and not writable
@@ -546,6 +546,10 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     client.put("/api/features", json=WITH_QA.model_dump()).raise_for_status()
     assert client.get(URL).json()["verification_resume"] == offer
     assert pm.store.list_grants("p") == raw.grants and len(calls) == count and not delivered
+    if report_failure:
+        before = _check_report_interruptions(pm, client, monkeypatch, action, snapshot)
+        action = {"sync": True, "verification_key": before["verification_resume"]["key"]}
+        assert not delivered and len(calls) == count
     result = client.post(url, json=action).raise_for_status().json()
     assert calls[count:] == [("qa", NEON, "_ExternalExecutionReport"), ("pm", NEON, "ReviewReport")]
     assert result["grants"][:-1] == before["grants"] and result["grants"][-1]["role_id"] == "qa"
@@ -556,9 +560,108 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     return result
 
 
+def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
+    """Old selector rejection -> legacy malformed report + PM review -> typed report failure."""
+    def legacy(self, root, messages, schema, writable):
+        assert not writable and self.actor in {"pm", "qa"} and self.effort == "xhigh"
+        for step, kind in enumerate(["turn.started", "item.started", "item.completed", "turn.completed"], 1):
+            self.event_sink("harness.activity", self.actor, {"backend": "antigravity", "step": step,
+                "effort": "xhigh", "summary": kind, "transport": "acp", "tool_name": "read_file" if step in (2, 3) else ""})
+        if self.actor == "qa":
+            raise harnesses.OrchestratorError("antigravity: 无法读取有效的 _ExternalExecutionReport 输出")
+        return schema(review_id="old", project_id="p", spec_version=2, snapshot_hash=snapshot, verdict="blocked",
+            summary="no independent evidence", criteria_statuses=[{"criterion_id": c, "status": "unverified"}
+            for c in ("A", "B")], blocking_reasons=["QA report missing"])
+
+    url = URL + "/resume"
+    with monkeypatch.context() as patch:
+        patch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", legacy)
+        paused = client.post(url, json=action).raise_for_status().json()
+    assert paused["view"]["status"] == "blocked" and not paused["evidence"]
+    offer = paused["verification_resume"]
+    assert offer["reason"] == "report" and offer["key"] != action["verification_key"]
+    assert client.post(url, json=action).status_code == 409
+    raw = pm.store.get_project_detail("p")
+    assert raw.view.latest_review and raw.view.latest_review.verdict == "blocked"
+    for edit in [
+        lambda d: d.grants.pop(-2),
+        lambda d: setattr(d.grants[-1], "issued_snapshot", "other"),
+        lambda d: setattr(d.grants[-2], "revoked_at", ""),
+        lambda d: d.grants[-1].write_scope.append("x"),
+        lambda d: d.events[-1].payload.update(review_id="different"),
+        lambda d: d.events[-1].payload.update(failed=["A"]),
+        lambda d: d.events[-2].payload.update(summary="turn.timeout"),
+        lambda d: d.events[-6].payload.update(reason="QA failed"),
+        lambda d: d.events[-8].payload.update(tool_name="edit_file"),
+        lambda d: d.events[-10].payload.update(transport="other"),
+        lambda d: d.events[-11].payload.update(effort="max"),
+        lambda d: d.events[-12].payload["model_identity"].update(model="writer"),
+        lambda d: d.events[-13].payload.update(snapshot="changed"),
+        lambda d: d.events[-14].payload.update(order_ids=["other"]),
+        lambda d: setattr(d.view.latest_review, "execution_complete", True),
+        lambda d: setattr(d.view.latest_review, "code_accepted", True),
+        lambda d: setattr(d.view.latest_review, "deployed_to_production", True),
+        lambda d: d.view.latest_review.author_models.clear(),
+        lambda d: d.view.latest_review.reviewed_attempts.clear(),
+        lambda d: d.view.latest_review.criteria_statuses[0].evidence_ids.append("real"),
+        lambda d: setattr(d.view.latest_review.criteria_statuses[0], "status", "failed"),
+        lambda d: d.view.latest_review.rework_instructions.append(m.ReworkInstruction(
+            order_id="dev", instance_id="dev", reason="fix", required_changes=["real failure"])),
+        lambda d: d.pending_turns.append(m.QueuedTurn(queued_id="q" * 16, mode="chat", text="new task")),
+        lambda d: d.view.pending_approvals.append(object()),
+        lambda d: d.evidence.append(SimpleNamespace(order_id="prior", attempt_id=d.grants[-2].attempt_id)),
+    ]:
+        altered = raw.model_copy(deep=True)
+        edit(altered)
+        assert not recovery.resolve_resume(altered, pm.workspace, snapshot=snapshot, features=WITH_QA), edit
+    assert not recovery.resolve_resume(raw, pm.workspace, snapshot="changed", features=WITH_QA)
+    again = client.post(URL + "/turn", json={"text": "继续验收", "sync": True}).raise_for_status().json()
+    assert "格式校验" in again["messages"][-1]["content"] and again["verification_resume"] == offer
+    assert again["grants"] == paused["grants"]
+    submitted = []
+
+    def invalid(backend, binary, env, cwd, writable, model, prompt, schema, deadline, limit, activity, **kwargs):
+        assert not writable and schema["title"] == "_ExternalExecutionReport"
+        submitted.append(prompt)
+        deadline.submitted = True
+        activity("turn.started", "", "acp")
+        activity("turn.completed", "")
+        return '{"summary":"do-not-forward", "unexpected private key": "sensitive"}'
+
+    action = {"sync": True, "verification_key": offer["key"]}
+    with monkeypatch.context() as patch:
+        patch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", harnesses._ExternalRunner._invoke)
+        patch.setattr(harnesses, "run_primary", invalid)
+        missing = client.post(url, json=action).raise_for_status().json()
+    assert len(submitted) == 2 and "do-not-forward" not in submitted[-1]
+    assert "do-not-forward" not in str(missing) and "unexpected private key" not in str(missing)
+    assert missing["view"]["latest_review"] == paused["view"]["latest_review"]
+    assert missing["verification_resume"]["reason"] == "report" and not missing["evidence"]
+    assert missing["verification_resume"]["key"] != offer["key"]
+    assert missing["deliverables"] == paused["deliverables"] and missing["grants"][:-1] == paused["grants"]
+    assert all(g["revoked_at"] for g in missing["grants"])
+    assert client.post(url, json=action).status_code == 409
+    raw = pm.store.get_project_detail("p")
+    assert raw.events[-1].payload["failure_kind"] == "qa_report_invalid"
+    assert raw.events[-1].payload["diagnostic"] == "extra_forbidden"
+    assert not recovery.resume_orders(raw, snapshot)
+    for edit in [
+        lambda d: d.events[-1].payload.update(attempt_id="other"),
+        lambda d: d.events[-1].payload.update(snapshot="other"),
+        lambda d: d.events[-1].payload.update(transient=False),
+        lambda d: next(e for e in d.events if e.event_type == "qa.report_retry").payload.update(order_id="other"),
+        lambda d: d.grants[-2].allowed_tools.append("edit_file"),
+    ]:
+        altered = raw.model_copy(deep=True)
+        edit(altered)
+        assert not recovery.resolve_resume(altered, pm.workspace, snapshot=snapshot, features=WITH_QA), edit
+    return missing
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")
 @pytest.mark.parametrize("reviewer,passing,resume", [
     ("reader", True, False), (NEON, True, False), (NEON, False, False), (NEON, True, True), (NEON, False, True),
+    (NEON, True, "report"), (NEON, False, "report"),
 ])
 def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     old, client, monkeypatch, tmp_path, reviewer, passing, resume
@@ -700,7 +803,7 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
 
     monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
     monkeypatch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", invoke)
-    result = (_check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path) if resume
+    result = (_check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path, resume == "report") if resume
               else client.post(URL + "/execute", json=body).raise_for_status().json())
     assert result["harness_config"] == before["harness_config"]
     assert delivered == ([result["view"]["current_snapshot"]] if passing and reviewer != "reader" else [])
@@ -714,7 +817,7 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     assert result["workflow"]["plan"]["revision"] == 2 and result["workflow"]["plan"]["token"] != original.token
     assert result["workflow"]["plan"]["write_scope"] == original.write_scope
     assert result["view"]["work_orders"][0] == before["view"]["work_orders"][0]
-    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3 + int(resume)
+    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3 + (3 if resume == "report" else int(resume))
     assert all(g["revoked_at"] for g in result["grants"])
     assert result["specs"][-1]["acceptance_criteria"] == [
         {"id": "A", "description": "label", "verifiable_by": "qa", "mandatory": True},
