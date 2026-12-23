@@ -3,7 +3,7 @@ import { formatTime, shortHash } from "../utils/format";
 import { grantLabel, modelSource } from "../utils/verification";
 import { RoutingFacts } from "./RoutingFacts";
 
-function checks(commands: CommandExecutionRecord[]) {
+export function CommandChecks({commands}: {commands: CommandExecutionRecord[]}) {
   return commands.map((command, i) => <details key={i} className="audit-row">
     <summary>
       <span className={command.exit_code ? "chip chip--bad" : "chip"}>退出码 {command.exit_code}</span>{" "}
@@ -21,27 +21,28 @@ function checks(commands: CommandExecutionRecord[]) {
 const scopes = (items: string[] | null, fallback: string) => items == null ? fallback : items.join("、") || "无";
 
 export function ExecutionLedger({detail}: {detail: ProjectDetailResponse}) {
-  const retests = detail.events.filter(e => e.event_type === "work.retested");
-  const routes = new Map(detail.events.filter(e => e.event_type === "work.routed" && e.payload.attempt_id)
+  const retests = (detail.events ?? []).filter(e => e.event_type === "work.retested");
+  const routes = new Map((detail.events ?? []).filter(e => e.event_type === "work.routed" && e.payload.attempt_id)
     .map(e => [JSON.stringify([e.payload.order_id, e.payload.attempt_id]), e]));
   const grants = detail.grants ?? [];
-  if (!grants.length && !detail.deliverables.length) return null;
+  const deliverables = detail.deliverables ?? [];
+  if (!grants.length && !deliverables.length) return null;
   return <section className="panel-card panel-card-pad" aria-label="任务授权与检查记录">
-    <h2 className="ask-card-title">交付与检查记录（{detail.deliverables.length}）</h2>
+    <h2 className="ask-card-title">交付与检查记录（{deliverables.length}）</h2>
     <p className="page-desc">开发自测与独立验证分开记录。展开可查看执行轮次、模型来源和各命令的实际结果。</p>
-    {[...detail.deliverables].reverse().map((d, i) => <details key={d.attempt_id || i} className="audit-row">
+    {[...deliverables].reverse().map((d, i) => <details key={d.attempt_id || i} className="audit-row">
       <summary>{d.instance_id} · v{d.spec_version} · {shortHash(d.result_snapshot)} · {d.self_check_commands.length} 项命令</summary>
       <p className="field-helper">{modelSource(d.model_identity)}</p>
       <p className="mono-xs">{d.order_id} · {d.attempt_id || "历史交付"}</p>
       <p>{d.summary}</p>
       <p className="field-helper">申领验收项 {d.criteria_claimed.join("、") || "无"}</p>
-      {checks(d.self_check_commands)}
+      <CommandChecks commands={d.self_check_commands}/>
       {retests.filter(e => e.payload.source_attempt === d.attempt_id && d.attempt_id).map(e => (
         <div key={e.seq} className="audit-row">
           <strong>最终候选复测 · {shortHash(String(e.payload.snapshot))}</strong>
           <p className="mono-xs">{String(e.payload.attempt_id)}</p>
           {e.payload.error ? <p className="field-helper field-helper--error">{String(e.payload.error)}</p> : null}
-          {Array.isArray(e.payload.commands) && checks(e.payload.commands)}
+          {Array.isArray(e.payload.commands) && <CommandChecks commands={e.payload.commands}/>}
         </div>
       ))}
     </details>)}

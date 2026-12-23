@@ -139,6 +139,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [searchHit, setSearchHit] = useState<MessageHit | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
+  const [evidenceTarget, setEvidenceTarget] = useState<{scope: string; id: string} | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>("pm");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const selectedCreatedAt = detail?.created_at || projects.find(p => p.project_id === selectedProjectId)?.created_at;
@@ -437,7 +438,8 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
   const resolvedView: ActiveView =
     !workOrdersEnabled && activeView === "tasks" ? "chat" : activeView;
 
-  function openView(view: ActiveView) {
+  function openView(view: ActiveView, criterion?: string) {
+    setEvidenceTarget(view === "evidence" && criterion ? {scope: evidenceScope, id: criterion} : null);
     if (!workOrdersEnabled && view === "tasks") {
       setActiveView("chat");
       return;
@@ -445,7 +447,15 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
     setActiveView(view);
   }
 
+  function openPm() {
+    setSearchHit(null);
+    setActiveBotId("pm");
+    setActiveView("chat");
+  }
+
   const sessionKey = JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId]);
+  const evidenceScope = JSON.stringify([sessionKey, detail?.view.current_spec_version]);
+  const criterion = evidenceTarget?.scope === evidenceScope ? evidenceTarget.id : undefined;
   const waitingForProject = selectedProjectId !== null && !detail;
   const drawerFloating = overlay && drawerOpen && !!detail && resolvedView === "chat";
   const sidebarFloating = compact && mobileSidebarOpen;
@@ -591,11 +601,11 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
               onNew={() => setNewSession({})}
               onChat={() => setActiveView("chat")}
               onOrders={() => openView("tasks")}
-              onApproval={() => { setActiveBotId("pm"); setActiveView("chat"); }}
+              onApproval={openPm}
             />}
             {resolvedView === "tasks" && <WorkOrdersView
               onGrant={grantRework}
-              onOpenPm={() => { setSearchHit(null); setActiveBotId("pm"); setActiveView("chat"); }}
+              onOpenPm={openPm}
               key={sessionKey}
               detail={detail}
               features={config?.features}
@@ -608,11 +618,22 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
               }}
             />}
             {resolvedView === "spec" && <SpecView
-              key={selectedProjectId ?? "empty"}
+              key={sessionKey}
               detail={detail}
+              features={config?.features}
+              onOpenPm={openPm}
+              onEvidence={id => openView("evidence", id)}
               onOpenMobileSidebar={openSidebar}
             />}
-            {resolvedView === "evidence" && <EvidenceView detail={detail} onOpenMobileSidebar={openSidebar}/>}
+            {resolvedView === "evidence" && <EvidenceView
+              key={JSON.stringify([evidenceScope, criterion])}
+              initialCriterion={criterion}
+              detail={detail}
+              features={config?.features}
+              onOpenPm={openPm}
+              onOrders={workOrdersEnabled ? () => openView("tasks") : undefined}
+              onOpenMobileSidebar={openSidebar}
+            />}
           </>
         )}
       </main>

@@ -15,7 +15,10 @@ const stages: Record<string, string> = {
   "spec.resolving": "PM 正在处理评审异议",
   "spec.resolved": "已修订争议条款",
   "spec.locked": "规格已锁定",
+  "baseline.recheck_started": "正在复测改动前的基线",
+  "baseline.recheck_skipped": "原始基线无法比较",
   "baseline.completed": "基线检查结束",
+  "qa.report_retry": "正在重新生成验收报告",
   "batch.started": "分派工单",
   "work.created": "分派工单",
   "work.started": "正在执行",
@@ -104,14 +107,15 @@ export function executionProgress(detail: ProjectDetailResponse) {
   const blocked = orders.filter(o => o.status === "blocked").length;
   const running = orders.filter(o => o.status === "in_progress");
   const workers = running.map(o => o.instance_id);
-  if (running.length && running.every(o => o.phase === "verification")) stage = "独立验证";
+  if (running.length && running.every(o => o.phase === "verification") && stage !== stages["qa.report_retry"]) stage = "独立验证";
   const answering = detail.answer_orders?.find(a => a.status === "in_progress" &&
     orders.some(o => o.order_id === a.answer_for && o.instance_id === a.instance_id));
   if (answering && detail.executing) {
     stage = "只读答疑";
     workers.push(answering.instance_id);
   }
-  if (orders.length && !workers.length && submitted + blocked === orders.length) stage = "等待审校";
+  if (orders.length && !workers.length && submitted + blocked === orders.length &&
+    stage !== stages["baseline.recheck_started"]) stage = "等待审校";
   const roles = new Map(detail.brief?.selected_members.map(m => [m.instance_id, m.role_id]));
   for (const order of orders) roles.set(order.instance_id, order.role_id);
   const name = (actor: string) => actor === "pm" ? "PM" : memberLabel(roles.get(actor) ?? actor, actor);
@@ -124,6 +128,7 @@ export function executionProgress(detail: ProjectDetailResponse) {
 }
 
 export function duration(ms: number) {
+  if (!Number.isFinite(ms)) return "";
   const seconds = Math.max(0, Math.floor(ms / 1000));
   const digits = (value: number) => String(value).padStart(2, "0");
   const hours = Math.floor(seconds / 3600);

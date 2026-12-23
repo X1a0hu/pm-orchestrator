@@ -189,6 +189,15 @@ test("a rejected QA launch has one candidate-bound action and preserves the curr
   const history = render({...ready, messages: [message, {...message, message_id: "other", content: "new error"}]}, "main");
   assert.match(history, /上次验收未启动 · 查看原始错误.*old selector failure.*bubble--error.*new error/s);
   assert.equal(history.match(/bubble--error/g)?.length, 1);
+  const badReport = render({...ready, verification_resume: {...offer, reason: "report"},
+    view: {...ready.view, latest_review: {verdict: "blocked", summary: "缺少报告"},
+      work_orders: [{...qa, order_id: "current", blocked_reason: "bad report"}]},
+    events: [{event_type: "work.blocked", actor: "qa", payload: {order_id: "current", reason: "invalid model selection (old)"}}],
+    messages: [{...message, content: "invalid model selection (old)"}, {...message, message_id: "unrelated"},
+      {...message, actor: "pm", role: "pm", message_id: "decision", kind: "review_summary", content: "终审 blocked：缺少报告"}]}, "main");
+  assert.match(badReport, /首次启动错误已修正.*bubble--error.*old selector failure.*上次终审缺少 QA 报告.*上次 QA 已启动.*报告格式有误/s);
+  assert.doesNotMatch(badReport, /上次验收未启动|思考强度冲突未能启动/);
+  assert.equal(badReport.match(/>继续验收<\/button>/g)?.length, 1);
   assert.doesNotMatch(html, /<safe>|重新规划|继续施工|确认并开工|重新派工|step-pill--bad/);
   assert.doesNotMatch(render({...ready, auto_delivery_enabled: false}), /部署到生产环境并推送代码/);
   for (const changed of [{running: true}, {candidate_changed: true}, {workspace_busy: true}, {pending_turns: [{}]},

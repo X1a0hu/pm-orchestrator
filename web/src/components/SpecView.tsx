@@ -1,330 +1,131 @@
-import { useEffect, useState } from "react";
-import type { ProjectDetailResponse } from "../types/api";
-import { memberLabel, statusLabel } from "../utils/format";
-import { MenuIcon } from "./Icons";
+import { useState } from "react";
+import { ArrowRight, FileText } from "lucide-react";
+import type { DraftPlan, FeatureSettings, ProjectDetailResponse, UnifiedSpec } from "../types/api";
+import { statusLabel } from "../utils/format";
+import { redispatchPlan, verificationResume } from "../utils/progress";
+import { AgentMessage } from "./AgentMessage";
+import { ReviewBadge, ReviewPage, ReviewText } from "./ReviewPage";
+import { SpecRecords } from "./SpecRecords";
 
 interface SpecViewProps {
   detail: ProjectDetailResponse | null;
   onOpenMobileSidebar: () => void;
+  features?: FeatureSettings;
+  onOpenPm?: () => void;
+  onEvidence?: (criterion?: string) => void;
 }
 
-export function SpecView({ detail, onOpenMobileSidebar }: SpecViewProps) {
-  const specs = detail?.specs ?? [];
-  const latestVersion = specs[specs.length - 1]?.version ?? 0;
-  const [selectedVersion, setSelectedVersion] = useState<number>(latestVersion);
+const intents = {auto: "自动判断", greenfield: "从 0 新建", modify: "存量修改", refactor: "代码重构"};
+const tones = {drafting: "neutral", reviewing: "accent", locked: "success", blocked: "danger"} as const;
 
-  useEffect(() => {
-    setSelectedVersion(latestVersion);
-  }, [latestVersion]);
+// Plan revisions and spec versions are separate sequences, even if the numbers coincide.
+export function specSelection(detail: ProjectDetailResponse, selected: number | null) {
+  const specs = [...detail.specs].sort((a, b) => b.version - a.version);
+  const plan = detail.workflow?.mode === "plan" && detail.view.status === "plan" ? detail.workflow.plan : null;
+  const current = detail.view.current_spec_version ?? specs[0]?.version;
+  const pinned = specs.find(item => item.version === selected);
+  const spec = pinned ?? (plan ? null : specs.find(item => item.version === current) ?? specs[0]);
+  return {specs, plan, spec, current, historical: !!spec && (!!plan || spec.version !== current)};
+}
 
-  const activeSpec =
-    specs.find((item) => item.version === selectedVersion) ??
-    specs[specs.length - 1] ??
-    null;
+function SpecNotes({spec, historical, onOpenPm}: {
+  spec: UnifiedSpec; historical: boolean; onOpenPm?: () => void;
+}) {
+  const decisions = spec.user_decisions_needed;
+  return <>
+    {spec.blocked_reason && <div className="spec-notice" data-kind="blocked">
+      <strong>{historical ? "当时的阻断原因" : "方案阻断原因"}</strong>
+      <ReviewText label="阻断原因" text={spec.blocked_reason} lines={3}/>
+    </div>}
+    {decisions.length > 0 && <div className="spec-notice" data-kind="decision">
+      <strong>{historical ? "当时的待确认事项" : "待你确认"}</strong>
+      <ol>{decisions.map((text, i) => <li key={i}>{text}</li>)}</ol>
+      {!historical && onOpenPm && <button className="review-link" type="button" onClick={onOpenPm}>
+        去对话答复<ArrowRight size={14} aria-hidden/>
+      </button>}
+    </div>}
+    {spec.revision_reason && <div className="spec-notice">
+      <strong>修订原因</strong><ReviewText label="修订原因" text={spec.revision_reason} lines={2}/>
+    </div>}
+  </>;
+}
 
-  const reviews =
-    detail && activeSpec
-      ? detail.spec_reviews[String(activeSpec.version)] ?? []
-      : [];
-  const preservation = activeSpec?.preservation_contract;
-  const sharedEntries = activeSpec
-    ? Object.entries(activeSpec.shared_file_owners)
-    : [];
+function PlanPreview({plan, issue}: {plan: DraftPlan; issue?: string}) {
+  return <section className="review-panel spec-plan" aria-label="计划草稿正文">
+    {issue && <div className="spec-notice" data-kind="decision"><strong>派工提示</strong><span>{issue}</span></div>}
+    <AgentMessage text={plan.content}/>
+    {plan.write_scope.length > 0 && <details>
+      <summary>计划写入范围（{plan.write_scope.length}）</summary>
+      <ul>{plan.write_scope.map((path, i) => <li key={i}><code>{path}</code></li>)}</ul>
+    </details>}
+  </section>;
+}
 
-  return (
-    <section className="main-stage review-page" aria-label="统一方案与跨角色接口契约">
-      <header className="stage-header">
-        <div className="stage-header-left">
-          <button
-            type="button"
-            className="icon-btn mobile-menu-btn"
-            aria-label="打开侧栏"
-            onClick={onOpenMobileSidebar}
-          >
-            <MenuIcon size={16} />
-          </button>
-          <div className="stage-title-stack">
-            <span className="stage-title">方案与契约</span>
-            <span className="stage-subtitle">
-              {activeSpec
-                ? `统一方案 v${activeSpec.version} · ${statusLabel(activeSpec.status)}`
-                : "尚无统一规格方案"}
-            </span>
-          </div>
+type SpecContentProps = Pick<SpecViewProps, "onOpenPm" | "onEvidence" | "features"> & {detail: ProjectDetailResponse};
+
+function SpecContent({detail, features, onOpenPm, onEvidence}: SpecContentProps) {
+  const [selected, setSelected] = useState<number | null>(null);
+  const {specs, spec, plan, current, historical} = specSelection(detail, selected);
+  const intent = !historical && spec && detail.brief?.change_intent;
+  const projectBlocked = !historical && detail.view.status === "blocked";
+  const next = projectBlocked && (verificationResume(detail, features) ? "继续验收" : redispatchPlan(detail, features) ? "确认派工" : "");
+  if (!spec && !plan) return <div className="review-panel review-empty">
+    <FileText size={26} aria-hidden/><h1>尚未生成统一方案</h1>
+    <p>完成需求澄清和方案汇总后，可在这里查看条款、验收项和评审意见。</p>
+    {onOpenPm && <button className="review-link" type="button" onClick={onOpenPm}>回到对话<ArrowRight size={14} aria-hidden/></button>}
+  </div>;
+
+  return <>
+    <section className="review-overview" aria-label="方案概览">
+      <div className="spec-intro">
+        <div className="review-heading">
+          {spec ? <>
+            <h1>{historical ? "历史方案" : "统一方案"} v{spec.version}</h1>
+            <ReviewBadge tone={tones[spec.status]}>{statusLabel(spec.status)}</ReviewBadge>
+            {projectBlocked && !next && spec.status !== "blocked" && <ReviewBadge tone="danger">项目已阻断</ReviewBadge>}
+            {intent && <span className="review-context">{intents[intent]}</span>}
+            {next && onOpenPm && <button type="button" className="review-link" onClick={onOpenPm}>
+              去对话{next}<ArrowRight size={14} aria-hidden/>
+            </button>}
+          </> : <><h1>计划草稿</h1><ReviewBadge>第 {plan?.revision} 版</ReviewBadge></>}
         </div>
-      </header>
-
-      <div className="page-scroll">
-        <div className="page-inner">
-          {detail && <div className="path-row">
-            {detail.brief && <span className="chip chip--accent">
-              {{auto: "自动判断", greenfield: "从 0 新建", modify: "存量修改", refactor: "代码重构"}[detail.brief.change_intent]}
-            </span>}
-            <code className="mono-xs">{detail.workspace_path}</code>
-          </div>}
-          {!activeSpec ? (
-            <div className="panel-card panel-card-pad">
-              <h1 className="page-title">尚未生成统一规格方案</h1>
-              <p className="page-desc">
-                完成需求澄清与成员提案汇总后，这里会显示各版方案、评审意见和接口约定。
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="page-head">
-                <div>
-                  <h1 className="page-title">
-                    统一方案 v{activeSpec.version}
-                  </h1>
-                  <p className="page-desc">{activeSpec.summary}</p>
-                </div>
-
-                <div className="segment-row" role="group" aria-label="版本切换">
-                  {specs.map((spec) => (
-                    <button
-                      key={spec.version}
-                      type="button"
-                      className="segment-btn"
-                      aria-pressed={activeSpec.version === spec.version}
-                      onClick={() => setSelectedVersion(spec.version)}
-                    >
-                      <span className="mono-xs">v{spec.version}</span>
-                      <span>{statusLabel(spec.status)}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {preservation && <section className="panel-card panel-card-pad">
-                <h2 className="ask-card-title">重构行为保真契约</h2>
-                {Object.entries({
-                  保留接口: preservation.preserved_interfaces,
-                  保留行为: preservation.preserved_behaviors,
-                  允许变更: preservation.allowed_changes,
-                  基线检查: preservation.baseline_checks,
-                  回归检查: preservation.regression_checks,
-                }).map(([label, values]) => (
-                  <div className="audit-row" key={label}>
-                    <strong>{label}</strong>
-                    {values.length ? values.map((v, i) => <div key={i}>{v}</div>) : "：未指定"}
-                  </div>
-                ))}
-              </section>}
-
-              {activeSpec.revision_reason || activeSpec.blocked_reason ? (
-                <div className="panel-card panel-card-pad">
-                  {activeSpec.revision_reason ? (
-                    <div className="page-desc">
-                      修订原因：{activeSpec.revision_reason}
-                    </div>
-                  ) : null}
-                  {activeSpec.blocked_reason ? (
-                    <div className="field-helper--error">
-                      阻塞说明：{activeSpec.blocked_reason}
-                    </div>
-                  ) : null}
-                </div>
-              ) : null}
-
-              <div className="panel-card">
-                <div className="table-wrap">
-                  <table className="data-table record-table">
-                    <thead>
-                      <tr>
-                        <th scope="col">条款</th>
-                        <th scope="col">负责人</th>
-                        <th scope="col">定向评审者</th>
-                        <th scope="col">内容</th>
-                        <th scope="col">关联验收项</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeSpec.clauses.map((clause) => (
-                        <tr key={clause.clause_id}>
-                          <td data-label="条款" className="mono"><div>{clause.clause_id}</div></td>
-                          <td data-label="负责人" className="mono-xs"><div>{clause.owner_instance_id}</div></td>
-                          <td data-label="定向评审者" className="mono-xs">
-                            <div>
-                              {clause.required_reviewers.join(", ") || "无"}
-                            </div>
-                          </td>
-                          <td data-label="内容">
-                            <div>
-                              <div>{clause.title}</div>
-                              <div className="stage-subtitle">{clause.details}</div>
-                            </div>
-                          </td>
-                          <td data-label="关联验收项" className="mono-xs">
-                            <div>
-                              {clause.related_criteria_ids.join(", ") || "无"}
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {reviews.length > 0 ? (
-                <div className="panel-card">
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">评审成员</th>
-                          <th scope="col">条款</th>
-                          <th scope="col">决定</th>
-                          <th scope="col">依据 / 冲突点</th>
-                          <th scope="col">解除条件</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {reviews.flatMap((review) =>
-                          review.clause_feedbacks.map((fb, idx) => (
-                            <tr
-                              key={`${review.reviewer_instance_id}-${fb.clause_id}-${idx}`}
-                              className={
-                                fb.decision === "approve"
-                                  ? "row--plus"
-                                  : "row--minus"
-                              }
-                            >
-                              <td data-label="评审成员">
-                                <div>
-                                  {memberLabel(review.role_id, review.reviewer_instance_id)}
-                                  <div className="stage-subtitle mono-xs">{review.reviewer_instance_id}</div>
-                                </div>
-                              </td>
-                              <td data-label="条款" className="mono-xs"><div>{fb.clause_id}</div></td>
-                              <td data-label="决定">
-                                <div>
-                                  <span
-                                    className={
-                                      fb.decision === "approve"
-                                        ? "chip chip--ok"
-                                        : "chip chip--bad"
-                                    }
-                                  >
-                                    {fb.decision === "approve"
-                                      ? "同意签核"
-                                      : "提出异议"}
-                                  </span>
-                                </div>
-                              </td>
-                              <td data-label="依据 / 冲突点">
-                                <div>
-                                  <div>{fb.basis_or_conflict}</div>
-                                  {fb.consequence ? (
-                                    <div className="stage-subtitle">
-                                      后果：{fb.consequence}
-                                    </div>
-                                  ) : null}
-                                </div>
-                              </td>
-                              <td data-label="解除条件"><div>{fb.resolution_condition || "已满足"}</div></td>
-                            </tr>
-                          ))
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              ) : null}
-
-              {activeSpec.contracts.map((contract) => {
-                const normals = contract.examples.filter(
-                  (e) => e.kind === "normal"
-                );
-                const errors = contract.examples.filter(
-                  (e) => e.kind === "error"
-                );
-                return (
-                  <div
-                    key={contract.contract_id}
-                    className="panel-card panel-card-pad"
-                  >
-                    <div className="page-head">
-                      <div>
-                        <h2 className="ask-card-title">
-                          {contract.title} ({contract.contract_id})
-                        </h2>
-                        <p className="page-desc">{contract.spec_summary}</p>
-                      </div>
-                      <span className="mono-xs">
-                        提供方 {contract.provider_instance_id} → 消费方{" "}
-                        {contract.consumer_instance_ids.join(", ")}
-                      </span>
-                    </div>
-
-                    <div className="contract-compare">
-                      <div className="contract-pane contract-pane--normal">
-                        <span className="field-label">正常样例</span>
-                        {normals.map((ex, i) => (
-                          <div key={i}>
-                            <div className="stage-subtitle">{ex.name}</div>
-                            <pre className="code-block">
-                              {JSON.stringify(
-                                {
-                                  input: ex.request_or_input,
-                                  expected: ex.expected_output,
-                                },
-                                null,
-                                2
-                              )}
-                            </pre>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="contract-pane contract-pane--error">
-                        <span className="field-label">异常样例</span>
-                        {errors.map((ex, i) => (
-                          <div key={i}>
-                            <div className="stage-subtitle">{ex.name}</div>
-                            <pre className="code-block">
-                              {JSON.stringify(
-                                {
-                                  input: ex.request_or_input,
-                                  expected: ex.expected_output,
-                                },
-                                null,
-                                2
-                              )}
-                            </pre>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-
-              {sharedEntries.length > 0 ? (
-                <div className="panel-card">
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">共享文件路径</th>
-                          <th scope="col">唯一写入负责人</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {sharedEntries.map(([path, owner]) => (
-                          <tr key={path}>
-                            <td data-label="共享文件路径" className="mono-xs"><div>{path}</div></td>
-                            <td data-label="唯一写入负责人" className="mono-xs"><div>{owner}</div></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              ) : null}
-            </>
-          )}
-        </div>
+        {spec ? <ReviewText key={spec.version} text={spec.summary} label="方案摘要" lines={2}/> :
+          <p className="review-context">计划尚未确认为统一方案，可在对话中继续调整。</p>}
+      </div>
+      <div className="spec-actions">
+        {specs.length > (plan ? 0 : 1) && <select className="review-select" aria-label="切换方案版本"
+          value={spec?.version ?? "draft"} onChange={event => {
+            const value = event.target.value;
+            const followCurrent = value === "draft" || (!plan && Number(value) === current);
+            setSelected(followCurrent ? null : Number(value));
+          }}>
+          {plan && <option value="draft">计划草稿 · 第 {plan.revision} 版</option>}
+          {specs.map(item => <option key={item.version} value={item.version}>
+            v{item.version} · {statusLabel(item.status)}{!plan && item.version === current ? " · 当前" : ""}
+          </option>)}
+        </select>}
+        {spec && !historical && onEvidence && <button type="button" className="review-link" onClick={() => onEvidence()}>
+          查看证据<ArrowRight size={14} aria-hidden/>
+        </button>}
+        {(!spec || (projectBlocked && !next && !spec.user_decisions_needed.length)) && onOpenPm &&
+          <button type="button" className="review-link" onClick={onOpenPm}>
+          回到对话<ArrowRight size={14} aria-hidden/>
+        </button>}
       </div>
     </section>
-  );
+    {spec ? <div className="spec-content" key={spec.version}>
+      <SpecNotes spec={spec} historical={historical} onOpenPm={onOpenPm}/>
+      <SpecRecords detail={detail} spec={spec} historical={historical} onEvidence={onEvidence}/>
+    </div> : plan && <PlanPreview plan={plan} issue={detail.dispatch_issue}/>}
+  </>;
+}
+
+export function SpecView({detail, onOpenMobileSidebar, onOpenPm, onEvidence}: SpecViewProps) {
+  return <ReviewPage title="方案与契约" label="统一方案与跨角色接口契约" className="spec-page" detail={detail}
+    onOpenMobileSidebar={onOpenMobileSidebar}>
+    {detail ? <SpecContent key={detail.view.project_id} detail={detail} onOpenPm={onOpenPm} onEvidence={onEvidence}/> :
+      <div className="review-panel review-empty"><FileText size={26} aria-hidden/>
+        <h1>选择一个项目会话</h1><p>从侧栏选择会话后，即可查看方案与契约。</p>
+      </div>}
+  </ReviewPage>;
 }

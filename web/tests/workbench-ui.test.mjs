@@ -88,6 +88,9 @@ test("a verified redispatch appears as pending in the PM and selected session, l
   assert.match(qa, /PM 主助手.*data-tone="waiting">待验收.*模型参数已修正.*待处理 1.*可继续验收/s);
   assert.equal(qa.match(/>待验收</g)?.length, 3);
   assert.doesNotMatch(qa, /重新派工待确认|old error/);
+  const report = roster({...retry, verification_resume: {...retry.verification_resume, reason: "report"}});
+  assert.match(report, /QA 报告无效，可继续验收/);
+  assert.doesNotMatch(report, /模型参数已修正/);
   assert.doesNotMatch(roster({...retry, candidate_changed: true}), /待验收|可继续验收/);
   for (const changed of [{redispatch: undefined}, {candidate_changed: true}, {workspace_busy: true}, {running: true},
     {pending_turns: [{}]}, {resume_available: true}, {session_state: "archived"}]) {
@@ -323,6 +326,9 @@ test("only a current blocked QA order with a valid recovery offer appears as rea
     view: {...batch.view, status: "blocked", work_orders: [{...stopped, order_id: "old-qa"}, writer, stopped]}};
   const html = render(WorkOrdersView, {detail: paused});
   assert.match(html, /去对话继续验收.*待验收（1）.*上次验收未启动.*模型启动错误/s);
+  const report = render(WorkOrdersView, {detail: {...paused, verification_resume: {key: "private-key", reason: "report"}}});
+  assert.match(report, /上次 QA 报告无效 · 查看原始错误/);
+  assert.doesNotMatch(report, /上次验收未启动|private-key/);
   assert.doesNotMatch(html, /private-key|已阻断|type="submit"/);
   assert.equal(workOrderList(paused, {showHistory: true}).active.status, "blocked");
   assert.equal(workOrderList(paused, {statusFilter: "ready"}).active.order, stopped);

@@ -1,399 +1,166 @@
-import type { ProjectDetailResponse } from "../types/api";
-import { formatTime, shortHash, statusLabel } from "../utils/format";
+import { useState } from "react";
+import { ArrowRight, CircleAlert, ClipboardList, FileSearch, History } from "lucide-react";
+import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
+import { evidenceOverview, type EvidenceOverview } from "../utils/evidence";
+import { shortHash, statusLabel } from "../utils/format";
+import { redispatchPlan, verificationResume } from "../utils/progress";
+import { modelSource, verificationLabel } from "../utils/verification";
+import { AcceptanceList, ApprovalList, BaselineList, ChangeList, EvidenceList, HostChecks } from "./EvidenceRecords";
 import { ExecutionLedger } from "./ExecutionLedger";
-import { criterionLabel, modelSource, staleReview, verificationLabel } from "../utils/verification";
-import { MenuIcon } from "./Icons";
+import { ReviewBadge, ReviewNav, ReviewPage, ReviewText } from "./ReviewPage";
 
 interface EvidenceViewProps {
   detail: ProjectDetailResponse | null;
+  features?: FeatureSettings;
+  initialCriterion?: string;
   onOpenMobileSidebar: () => void;
+  onOpenPm?: () => void;
+  onOrders?: () => void;
 }
 
-export function EvidenceView({
-  detail,
-  onOpenMobileSidebar,
-}: EvidenceViewProps) {
-  const review = detail?.view.latest_review ?? null;
-  const stale = !!detail && staleReview(detail);
-  const evidence = detail?.evidence ?? [];
-  const approvalRequests = detail?.approval_requests ?? [];
-  const decisionsById = new Map(
-    (detail?.approval_decisions ?? []).map((item) => [item.approval_id, item])
-  );
-  const externalOps = detail?.external_operations ?? [];
+type EvidenceContentProps = Pick<EvidenceViewProps, "features" | "onOpenPm" | "initialCriterion"> & {detail: ProjectDetailResponse};
 
-  return (
-    <section className="main-stage review-page" aria-label="验证证据与审批台账">
-      <header className="stage-header">
-        <div className="stage-header-left">
-          <button
-            type="button"
-            className="icon-btn mobile-menu-btn"
-            aria-label="打开侧栏"
-            onClick={onOpenMobileSidebar}
-          >
-            <MenuIcon size={16} />
-          </button>
-          <div className="stage-title-stack">
-            <span className="stage-title">证据与审批</span>
-            <span className="stage-subtitle">
-              按验收项查看验证方式、代码快照、实际执行模型与工单权限
-            </span>
-          </div>
+function Coverage({rows, passed, failed, pending}: EvidenceOverview) {
+  if (!rows.length) return null;
+  return <div className="evidence-coverage" role="status" aria-atomic="true">
+    <div><span>通过 <b>{passed}</b> / {rows.length}</span><span>未验证 <b>{pending}</b></span><span>失败 <b>{failed}</b></span></div>
+    <div className="evidence-meter" aria-hidden>
+      {!!passed && <span style={{flex: passed}}/>}
+      {!!pending && <span className="evidence-unverified" style={{flex: pending}}/>}
+      {!!failed && <span className="evidence-failed" style={{flex: failed}}/>}
+    </div>
+  </div>;
+}
+
+function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, features?: FeatureSettings) {
+  const {view} = detail;
+  const {historical, report, reasons, rows, failed} = data;
+  const resume = verificationResume(detail, features);
+  const retryPlan = redispatchPlan(detail, features);
+  const recovery = !!(resume || retryPlan);
+  const pendingApproval = !!view.pending_approvals?.length;
+  const block = view.status === "blocked" || !historical && report?.verdict === "blocked";
+  const action = resume ? "去对话继续验收" : retryPlan ? "去对话确认派工" : pendingApproval ? "去对话处理审批" :
+    block ? "回到 PM 对话" : "";
+  const state = (status: string, tone: "neutral" | "success" | "warning" | "danger", context: string) => {
+    const visibleReasons = recovery ? [] : reasons.filter(reason => reason !== context);
+    const more = recovery ? reasons : visibleReasons.slice(1);
+    const prior = historical ? report?.blocking_reasons ?? [] : [];
+    const otherReasons = [...new Set([...more, ...prior])].filter(reason => reason !== report?.summary);
+    return {status, tone, context, action, block, recovery, visibleReasons, otherReasons};
+  };
+  if (resume) {
+    const interruption = resume.reason === "report" ? "上次未能读取有效的 QA 验收报告。" :
+      resume.reason === "launch" ? "上次验收未能正常启动。" : "上次验收中断。";
+    return state("可继续验收", "warning", interruption + "已保留 " + resume.changed_files + " 个文件的改动和 " +
+      resume.passed_checks + " 项通过的自测，可回到对话继续验收。");
+  }
+  if (retryPlan) return state("待确认派工", "warning", "PM 已准备好新的派工方案，回到对话确认后可继续。");
+  if (pendingApproval) return state("待人工审批", "warning", "回到对话查看待审批的操作、影响范围和回滚方案。");
+  if (detail.candidate_changed) return state("需重新验证", "warning", "候选文件已变化，需要重新核对当前版本。");
+  if (historical) return state("需重新验证", "warning", "规格、快照或执行轮次已变化，上次终审结果已归入历史记录。");
+  if (rows.some(row => row.missing)) return state("证据待核验", "warning", "部分验收项缺少本轮可核对的实测证据，请展开对应条目查看。");
+  if (block) return state("已阻断", "danger", report?.summary || "当前流程暂停，请核对阻断原因与工单。");
+  if (!report) return state("待验收", "neutral", "工单执行和验证完成后，这里会显示终审结果。");
+  if (failed) return state("检查未通过", "danger", report.summary);
+  if (report.verdict === "changes_requested") return state("待返工", "warning", report.summary);
+  const accepted = view.code_accepted && report.verdict === "accepted";
+  return state(verificationLabel(detail), accepted ? "success" : "neutral", report.summary);
+}
+
+function ReviewOverview({data, detail, features, onOpenPm}: EvidenceContentProps & {data: EvidenceOverview}) {
+  const {view} = detail;
+  const {historical, report} = data;
+  const {status, tone, context, action, block, recovery, visibleReasons, otherReasons} = reviewState(data, detail, features);
+  const archive = historical || recovery;
+  return <>
+    <section className="review-overview" aria-label="本轮验收概览">
+      <div className="evidence-main">
+        <div className="review-heading">
+          <h1>验收概览</h1>
+          <ReviewBadge tone={tone}>{status}</ReviewBadge>
+          {!!view.current_spec_version && <span className="review-context">规格 v{view.current_spec_version}</span>}
+          {view.current_snapshot && <code className="review-context" title={view.current_snapshot}>快照 {shortHash(view.current_snapshot)}</code>}
+          {onOpenPm && action && <button type="button" className="review-link" onClick={onOpenPm}>
+            {action}
+            <ArrowRight size={14} aria-hidden/>
+          </button>}
         </div>
-      </header>
-
-      <div className="page-scroll">
-        <div className="page-inner">
-          {!detail ? (
-            <div className="panel-card panel-card-pad">
-              <h1 className="page-title">暂无审校与审批记录</h1>
-              <p className="page-desc">
-                启动项目后，QA、Security、DevOps 的实测证据与高危操作审批台账会在此完整留痕。
-              </p>
-            </div>
-          ) : (
-            <>
-              <div className="panel-card panel-card-pad">
-                <div className="page-head">
-                  <div>
-                    <h1 className="page-title">终审报告与验收项覆盖</h1>
-                    <p className="page-desc">
-                      {review
-                        ? review.summary
-                        : "尚未产出终审报告，待工单执行与验证完成后自动生成。"}
-                    </p>
-                    {stale && <p className="field-helper field-helper--error" role="status">候选代码、规格或执行轮次已变化，下方为历史记录。</p>}
-                    {review?.model_identity && <p className="field-helper">终审模型 {modelSource(review.model_identity)}</p>}
-                    {!!review?.author_models?.length && <p className="field-helper">代码作者 {review.author_models.join("、")}</p>}
-                    {!!review?.blocking_reasons?.length && <ul>{review.blocking_reasons.map((r, i) => <li key={i}>{r}</li>)}</ul>}
-                  </div>
-                  {review ? (
-                    <span
-                      className={
-                        !stale && detail.view.code_accepted && review.verdict === "accepted"
-                          ? "chip chip--ok"
-                          : "chip chip--bad"
-                      }
-                    >
-                      {verificationLabel(detail)}
-                    </span>
-                  ) : null}
-                </div>
-
-                {review ? (
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">验收项</th>
-                          <th scope="col">状态</th>
-                          <th scope="col">绑定证据</th>
-                          <th scope="col">说明</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {review.criteria_statuses.map((item) => (
-                          <tr
-                            key={item.criterion_id}
-                            className={
-                              !stale && item.status === "verified"
-                                ? "row--plus"
-                                : item.status === "failed"
-                                ? "row--minus"
-                                : undefined
-                            }
-                          >
-                            <td data-label="验收项" className="mono"><div>{item.criterion_id}</div></td>
-                            <td data-label="状态">
-                              <div>
-                                <span
-                                  className={
-                                    !stale && item.status === "verified"
-                                      ? "chip chip--ok"
-                                      : item.status === "failed"
-                                      ? "chip chip--bad"
-                                      : "chip"
-                                  }
-                                >
-                                  {stale ? "历史记录" : criterionLabel(item)}
-                                </span>
-                              </div>
-                            </td>
-                            <td data-label="绑定证据" className="mono-xs">
-                              <div>
-                                {item.evidence_ids.join(", ") || "无"}
-                              </div>
-                            </td>
-                            <td data-label="说明"><div>{item.notes || (item.status === "verified" ? "已记录检查结果" : "尚无通过依据")}</div></td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : null}
-              </div>
-
-              <ExecutionLedger detail={detail}/>
-
-              {detail.baseline_runs.length > 0 && <section className="panel-card panel-card-pad">
-                <h2 className="ask-card-title">改动前基线测试记录</h2>
-                {detail.baseline_runs.map(run => (
-                  <div className="audit-row" key={run.run_id}>
-                    <div className="path-row">
-                      <span className={run.passed ? "chip chip--ok" : "chip chip--bad"}>
-                        {run.passed ? "通过" : "失败"}
-                      </span>
-                      <code title={run.snapshot_hash}>{shortHash(run.snapshot_hash)}</code>
-                      <span>{formatTime(run.created_at)}</span>
-                    </div>
-                    <p>{run.summary}</p>
-                    {run.commands.map((cmd, i) => (
-                      <pre key={i} className="code-block">{[cmd.command + " (exit " + cmd.exit_code + ")",
-                        cmd.stdout_excerpt, cmd.stderr_excerpt].filter(Boolean).join("\n")}</pre>
-                    ))}
-                  </div>
-                ))}
-              </section>}
-
-              {detail.latest_changeset && detail.latest_changeset.patches.length > 0 && (
-                <section className="panel-card panel-card-pad">
-                  <h2 className="ask-card-title">实际代码变更补丁 · Unified Diff</h2>
-                  {detail.latest_changeset.patches.map(patch => (
-                    <div key={patch.path} className="audit-row">
-                      <div className="path-row">
-                        <code>{patch.path}</code>
-                        <span className={"chip chip--" + ({added: "ok", modified: "warn", deleted: "bad"})[patch.change_type]}>
-                          {patch.change_type}
-                        </span>
-                        {patch.truncated && <span>补丁已截断</span>}
-                      </div>
-                      <pre className="code-block diff-block" tabIndex={0} role="region" aria-label={patch.path + " 的变更"}>
-                        {patch.unified_diff.split("\n").map((line, i) => (
-                          <span key={i} className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-remove" : ""}>
-                            {line}{"\n"}
-                          </span>
-                        ))}
-                      </pre>
-                    </div>
-                  ))}
-                  {detail.latest_changeset.truncated && <p className="field-helper">仅显示部分变更</p>}
-                </section>
-              )}
-
-              <div className="panel-card">
-                <div className="panel-card-pad">
-                  <h2 className="ask-card-title">
-                    版本绑定实测证据 ({evidence.length})
-                  </h2>
-                </div>
-                {evidence.length === 0 ? (
-                  <div className="panel-card-pad">
-                    <p className="page-desc">暂无实测证据。</p>
-                  </div>
-                ) : (
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">证据编号</th>
-                          <th scope="col">验证角色</th>
-                          <th scope="col">绑定快照</th>
-                          <th scope="col">时效</th>
-                          <th scope="col">结果</th>
-                          <th scope="col">摘要</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {evidence.map((ev) => {
-                          const fresh =
-                            !detail.candidate_changed && !ev.stale && ev.snapshot_hash === detail.view.current_snapshot &&
-                            (!ev.attempt_id || detail.view.work_orders.some(o => o.attempt_id === ev.attempt_id &&
-                              o.order_id === ev.order_id && detail.current_order_ids?.includes(o.order_id)));
-                          return (
-                            <tr key={ev.evidence_id}>
-                              <td data-label="证据编号" className="mono-xs"><div>{ev.evidence_id}<div className="field-helper">{ev.criteria_ids.join("、")}</div></div></td>
-                              <td data-label="验证角色">
-                                <div>
-                                  <div className="mono-xs">{ev.produced_by}</div>
-                                  <div className="field-helper">{modelSource(ev.model_identity)}</div>
-                                  {ev.attempt_id && <code className="mono-xs" title={ev.attempt_id}>{shortHash(ev.attempt_id)}</code>}
-                                  <div className="stage-subtitle">
-                                    {ev.role_id}
-                                    <span className="chip">{ev.check_kind === "command_verification" ? "命令实测" : "静态检查"}</span>
-                                  </div>
-                                </div>
-                              </td>
-                              <td data-label="绑定快照" className="mono-xs">
-                                <div>
-                                  {shortHash(ev.snapshot_hash)}
-                                </div>
-                              </td>
-                              <td data-label="时效">
-                                <div>
-                                  <span
-                                    className={
-                                      fresh ? "chip chip--accent" : "chip"
-                                    }
-                                  >
-                                    {fresh ? "当前记录" : "历史记录"}
-                                  </span>
-                                </div>
-                              </td>
-                              <td data-label="结果">
-                                <div>
-                                  <span
-                                    className={
-                                      !fresh || ev.inconclusive ? "chip" : ev.passed
-                                        ? "chip chip--ok"
-                                        : "chip chip--bad"
-                                    }
-                                  >
-                                    {ev.inconclusive ? "未验证" : ev.passed ? "通过" : "失败"}
-                                  </span>
-                                </div>
-                              </td>
-                              <td data-label="摘要">
-                                <div>
-                                  <div>{ev.summary}</div>
-                                  {ev.expected_vs_actual ? (
-                                    <div className="stage-subtitle">
-                                      {ev.expected_vs_actual}
-                                    </div>
-                                  ) : null}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-
-              <div className="panel-card">
-                <div className="panel-card-pad">
-                  <h2 className="ask-card-title">
-                    高危审批与外部操作 ({approvalRequests.length})
-                  </h2>
-                </div>
-                {approvalRequests.length === 0 && externalOps.length === 0 ? (
-                  <div className="panel-card-pad">
-                    <p className="page-desc">
-                      当前项目尚未触发生产发布或高危命令审批。
-                    </p>
-                  </div>
-                ) : (
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">审批编号</th>
-                          <th scope="col">命令与环境</th>
-                          <th scope="col">制品版本</th>
-                          <th scope="col">状态</th>
-                          <th scope="col">审批人及时间</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {approvalRequests.map((req) => {
-                          const decision = decisionsById.get(req.approval_id);
-                          return (
-                            <tr key={req.approval_id}>
-                              <td data-label="审批编号" className="mono-xs"><div>{req.approval_id}</div></td>
-                              <td data-label="命令与环境">
-                                <div>
-                                  <div className="mono-xs">{req.operation}</div>
-                                  <div className="stage-subtitle">
-                                    {req.target_environment}
-                                  </div>
-                                </div>
-                              </td>
-                              <td data-label="制品版本" className="mono-xs">
-                                <div>
-                                  {shortHash(req.artifact_version)}
-                                </div>
-                              </td>
-                              <td data-label="状态">
-                                <div>
-                                  <span
-                                    className={
-                                      req.status === "approved"
-                                        ? "chip chip--ok"
-                                        : req.status === "pending"
-                                        ? "chip chip--warn"
-                                        : "chip chip--bad"
-                                    }
-                                  >
-                                    {statusLabel(req.status)}
-                                  </span>
-                                </div>
-                              </td>
-                              <td data-label="审批人及时间">
-                                <div>
-                                  {decision
-                                    ? `${decision.approver} (${formatTime(decision.decided_at)})`
-                                    : "等待人工审批"}
-                                </div>
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-
-                {externalOps.length > 0 ? (
-                  <div className="table-wrap">
-                    <table className="data-table record-table">
-                      <thead>
-                        <tr>
-                          <th scope="col">外部操作</th>
-                          <th scope="col">环境与命令</th>
-                          <th scope="col">状态</th>
-                          <th scope="col">回执引用</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {externalOps.map((op) => (
-                          <tr key={op.op_id}>
-                            <td data-label="外部操作" className="mono-xs"><div>{op.op_id}</div></td>
-                            <td data-label="环境与命令" className="mono-xs">
-                              <div>
-                                {op.target_environment}: {op.operation}
-                              </div>
-                            </td>
-                            <td data-label="状态">
-                              <div>
-                                <span
-                                  className={
-                                    op.status === "confirmed_succeeded"
-                                      ? "chip chip--ok"
-                                      : "chip chip--warn"
-                                  }
-                                >
-                                  {statusLabel(op.status)}
-                                </span>
-                              </div>
-                            </td>
-                            <td data-label="回执引用" className="mono-xs">
-                              <div>
-                                {op.external_ref || "待核对"}
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                ) : null}
-              </div>
-            </>
-          )}
-        </div>
+        <ReviewText className="evidence-summary" text={context} label="验收摘要" lines={2}/>
       </div>
+      <Coverage {...data}/>
     </section>
-  );
+    {(!!visibleReasons.length || report || !!otherReasons.length) && <div className="evidence-report">
+      {visibleReasons.length > 0 && <div className="evidence-issue" role="status">
+        <strong><CircleAlert size={15} aria-hidden/>{block ? "阻断原因" : "需核对"}</strong>
+        <ReviewText text={visibleReasons[0]} label="首条原因" lines={2}/>
+      </div>}
+      {(report || !!otherReasons.length) && <details key={report?.review_id}>
+        <summary>{archive ? <History size={15} aria-hidden/> : <FileSearch size={15} aria-hidden/>}
+          {recovery ? "上次终审与中断记录" : historical ? "上次终审记录" : "终审详情"}
+          {visibleReasons.length > 1 && <span>另有 {visibleReasons.length - 1} 条原因</span>}
+        </summary>
+        <div className="evidence-body">
+          {report && <div className="evidence-meta">
+            <span>终审规格 v{report.spec_version} · 快照 <code>{report.snapshot_hash}</code></span>
+            {report.model_identity && <span>终审模型 · {modelSource(report.model_identity)}</span>}
+            {!!report.author_models?.length && <span>代码作者 · {report.author_models.join("、")}</span>}
+          </div>}
+          {report?.summary && report.summary !== context && <p>{report.summary}</p>}
+          {otherReasons.map((reason, i) => <p key={i}>{reason}</p>)}
+          {report?.rework_instructions?.map((instruction, i) => <p key={i}>
+            返工 · {instruction.instance_id} · {instruction.reason} {instruction.required_changes.join("、")}
+          </p>)}
+          {historical && report?.criteria_statuses.map(item => <div key={item.criterion_id} className="evidence-meta">
+            <span>历史记录 · {item.criterion_id} · {statusLabel(item.status)} {item.notes}</span>
+            {item.evidence_ids.length > 0 && <code>{item.evidence_ids.join("、")}</code>}
+          </div>)}
+        </div>
+      </details>}
+    </div>}
+  </>;
+}
+
+function EvidenceContent({detail, features, onOpenPm, initialCriterion}: EvidenceContentProps) {
+  const [page, setPage] = useState("criteria");
+  const overview = evidenceOverview(detail);
+  const changes = detail.latest_changeset;
+  const baselines = detail.baseline_runs ?? [];
+  const hasLedger = !!detail.deliverables?.length || !!detail.grants?.length;
+  const pages = [
+    {id: "criteria", label: "验收项", count: overview.rows.length},
+    {id: "records", label: "实测证据", count: overview.records.length},
+    {id: "execution", label: "执行记录"},
+    {id: "changes", label: "代码变更", count: changes?.patches.length ?? 0},
+    {id: "approvals", label: "审批与操作", count: (detail.approval_requests?.length ?? 0) + (detail.external_operations?.length ?? 0)},
+  ];
+  return <>
+    <ReviewOverview data={overview} detail={detail} features={features} onOpenPm={onOpenPm}/>
+    <ReviewNav label="证据分类" items={pages} value={page} onChange={setPage}/>
+    <div hidden={page !== "criteria"}>
+      <AcceptanceList rows={overview.rows} initialCriterion={initialCriterion}/>
+    </div>
+    {page === "records" && <EvidenceList records={overview.records}/>}
+    <div className="evidence-ledger" hidden={page !== "execution"}>
+      {overview.hostChecks.length > 0 && <HostChecks hostChecks={overview.hostChecks}/>}
+      {hasLedger && <ExecutionLedger detail={detail}/>}
+      {baselines.length > 0 && <BaselineList runs={baselines} events={detail.events ?? []}/>}
+      {!hasLedger && !baselines.length && !overview.hostChecks.length &&
+        <div className="review-panel review-empty">暂无交付、工单授权或基线记录</div>}
+    </div>
+    {page === "changes" && <ChangeList changes={changes} historical={!!detail.candidate_changed || changes?.result_snapshot !== detail.view.current_snapshot}/>}
+    {page === "approvals" && <ApprovalList detail={detail} onOpenPm={onOpenPm}/>}
+  </>;
+}
+
+export function EvidenceView({detail, features, initialCriterion, onOpenMobileSidebar, onOpenPm, onOrders}: EvidenceViewProps) {
+  return <ReviewPage title="证据与审批" label="验证证据与审批台账" className="evidence-page" detail={detail}
+    onOpenMobileSidebar={onOpenMobileSidebar} actions={detail && onOrders && features?.work_orders_enabled !== false &&
+      <button type="button" className="review-link" onClick={onOrders}><ClipboardList size={16} aria-hidden/>查看工单</button>}>
+    {detail ? <EvidenceContent key={detail.view.project_id} detail={detail} features={features}
+      initialCriterion={initialCriterion} onOpenPm={onOpenPm}/> :
+      <div className="review-panel review-empty"><FileSearch size={24} aria-hidden/>
+        <h1>暂无验收记录</h1><p>选择项目会话后，可查看验收结果、代码变更和审批记录。</p>
+      </div>}
+  </ReviewPage>;
 }

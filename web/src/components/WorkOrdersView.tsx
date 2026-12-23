@@ -7,7 +7,8 @@ import { taskPreview } from "./TaskContent";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon, PlusIcon } from "./Icons";
 import { ReworkCard, type GrantRework } from "./ReworkCard";
-import { OrderState, OrderText, WorkOrderDetail } from "./WorkOrderDetail";
+import { ReviewText } from "./ReviewPage";
+import { OrderState, WorkOrderDetail } from "./WorkOrderDetail";
 
 interface WorkOrdersViewProps {
   detail: ProjectDetailResponse | null;
@@ -39,7 +40,7 @@ function Progress({detail, orders, next, onOpenPm}: {
         <span className="orders-phase" data-state={next || (detail.candidate_changed && !changedBlock) ? "waiting" : view.status}>{stage}</span>
         {next && <button type="button" className="orders-link" onClick={onOpenPm}>去对话{next}<ArrowRight size={14} aria-hidden/></button>}
       </div>
-      {summary && <OrderText key={view.current_spec_version} label="分工摘要" text={summary} className="orders-brief"/>}
+      {summary && <ReviewText lines={2} key={view.current_spec_version} label="分工摘要" text={summary} className="orders-brief"/>}
     </div>
     {orders.length > 0 && <div className="orders-meter" role="status" aria-atomic="true">
       <div>

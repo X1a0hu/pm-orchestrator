@@ -315,6 +315,14 @@ export function ChatStage({
   const verification = verificationResume(detail, config?.features);
   const pendingQA = verification && detail
     ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked") : null;
+  // A later report failure can follow an older launch error. Collapse only
+  // the exact system notice from the same QA order and the matching review.
+  const reportInterrupted = verification?.reason === "report";
+  const priorLaunch = reportInterrupted && pendingQA && detail?.events.find(event =>
+    event.event_type === "work.blocked" && event.payload.order_id === pendingQA.order_id &&
+    String(event.payload.reason).startsWith("invalid model selection ("));
+  const launchReason = reportInterrupted ? priorLaunch && priorLaunch.payload.reason : pendingQA?.blocked_reason;
+  const pausedReview = reportInterrupted ? detail?.view.latest_review : null;
   const waitingForAction = !!(retryPlan || verification);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
@@ -757,7 +765,9 @@ export function ChatStage({
               const found = located?.seq === priorCount + index + 1;
               const round = human && rounds.get(msg.message_id);
               const isError = msg.kind === "error";
-              const launchError = isError && !found && msg.role === "system" && msg.content === pendingQA?.blocked_reason;
+              const launchError = isError && !found && msg.role === "system" && msg.content === launchReason;
+              const interruptedReview = !found && msg.role === "pm" && msg.kind === "review_summary" &&
+                pausedReview?.verdict === "blocked" && msg.content === "终审 blocked：" + pausedReview.summary;
               const roleId = authorRoles.get(msg.actor) ?? msg.actor;
               const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
               const questions = Array.isArray(msg.metadata?.questions)
@@ -783,10 +793,11 @@ export function ChatStage({
                         : msg.kind === "plan" ? "bubble bubble--bot plan-document" : "bubble bubble--bot"
                     }
                   >
-                    {launchError ? <div className="review-summary"><details
+                    {launchError || interruptedReview ? <div className="review-summary"><details
                       onToggle={event => { if (event.currentTarget.open) followBottom.current = false; }}>
-                      <summary>上次验收未启动 · 查看原始错误<ChevronDown size={14} aria-hidden/></summary>
-                      <div>{msg.content}</div>
+                      <summary>{interruptedReview ? "上次终审缺少 QA 报告 · 查看完整记录" : reportInterrupted
+                        ? "首次启动错误已修正 · 查看原始记录" : "上次验收未启动 · 查看原始错误"}<ChevronDown size={14} aria-hidden/></summary>
+                      {interruptedReview ? <AgentMessage text={msg.content}/> : <div>{msg.content}</div>}
                     </details></div> : human || isError ? <div>{msg.content}</div> :
                       msg.kind === "review_summary" && msg.metadata.lightweight && msg.metadata.code_accepted && msg.content.length > 220
                         ? <ReviewSummary text={msg.content} detail={detail}/>
@@ -822,7 +833,9 @@ export function ChatStage({
               <div className="confirmation-heading"><ClipboardCheck size={16} aria-hidden/>
                 <h2>开发改动已保留</h2><span>待验收 · {shortHash(detail.view.current_snapshot)}</span>
               </div>
-              <p>上次 QA 因模型和思考强度冲突未能启动。参数已修正，可直接继续独立验收。</p>
+              <p>{verification.reason === "report"
+                ? "上次 QA 已启动，但报告格式有误，尚未形成有效验收证据。继续后会在同一份代码上重新核验。"
+                : "上次 QA 因模型和思考强度冲突未能启动。参数已修正，可直接继续独立验收。"}</p>
               <dl className="redispatch-team">
                 <div><dt>已修改</dt><dd>{verification.changed_files} 个文件</dd></div>
                 <div><dt>开发自测通过</dt><dd>{verification.passed_checks} 项</dd></div>

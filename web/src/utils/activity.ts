@@ -25,7 +25,7 @@ function turnStart(detail: ProjectDetailResponse) {
     if (e.event_type === "conversation.started") {
       if (!e.payload.follow_up) return i;
     }
-    if (["project.started", "plan.confirmed", "project.resumed", "iteration.planned"].includes(e.event_type)) return i;
+    if (["project.started", "plan.confirmed", "project.resumed", "iteration.planned", "baseline.recheck_started"].includes(e.event_type)) return i;
   }
   return 0;
 }
@@ -98,12 +98,16 @@ export function activityLog(detail: ProjectDetailResponse, member?: string) {
       case "spec.blocked": add("方案评审已暂停"); break;
       case "spec.feedback": add(name + "已提交意见"); break;
       case "spec.review_started": add(name + "开始评审"); break;
-      case "baseline.completed": add("基线检查已结束"); break;
+      case "baseline.recheck_started": add("正在隔离副本中复测改动前的基线"); break;
+      case "baseline.recheck_skipped": add("原始基线无法安全复测，仅核对当前候选"); break;
+      case "baseline.completed": add(p.source_run_id ? "基线复测已结束" : "基线检查已结束"); break;
+      case "qa.regression": add("已记录候选回归检查结果，等待 QA 报告"); break;
+      case "qa.report_retry": add("QA 正在重新生成验收报告，沿用已有检查结果"); break;
       case "work.started": add(name + "开始处理任务"); break;
       case "work.rework": add(name + "正在返工"); break;
       case "work.reverify": case "work.recheck": add(name + "正在复验"); break;
       case "work.finished": add(name + " · " + statusLabel(String(p.status ?? "awaiting_review"))); break;
-      case "work.blocked": add(name + "的任务受阻"); break;
+      case "work.blocked": add(p.failure_kind === "qa_report_invalid" ? "QA 报告未能通过格式校验" : name + "的任务受阻"); break;
       case "work.deferred": add(name + "的任务已暂停"); break;
       case "diff.audited": add("已核对改动" + (Array.isArray(p.changed_files) ? " · " + p.changed_files.length + " 个文件" : "")); break;
       case "approval.requested": add("等待操作审批"); break;

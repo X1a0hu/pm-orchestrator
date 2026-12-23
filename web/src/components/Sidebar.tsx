@@ -87,7 +87,8 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
     const retry = state === "ready";
     team.set(id, {instanceId: id, roleId: order.role_id, status: retry || state === "redispatch" ? "waiting" : order.status,
       statusText: ticketLabel(state),
-      subtitle: retry ? "模型参数已修正，可继续验收" : order.blocked_reason || team.get(id)?.subtitle || order.goal});
+      subtitle: retry ? (detail.verification_resume?.reason === "report" ? "QA 报告无效，可继续验收" : "模型参数已修正，可继续验收")
+        : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
 }

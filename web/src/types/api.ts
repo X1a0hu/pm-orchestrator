@@ -215,6 +215,7 @@ export interface UnifiedSpec {
   summary: string;
   clauses: SpecClause[];
   contracts: InterfaceContract[];
+  contract_paths?: string[];
   shared_file_owners: Record<string, string>;
   acceptance_criteria: AcceptanceCriterion[];
   revision_reason: string;
@@ -727,7 +728,7 @@ export interface ProjectDetailResponse {
   executing: boolean;
   discussing: boolean;
   resume_available?: boolean;
-  verification_resume?: {key: string; changed_files: number; passed_checks: number; criteria_count: number};
+  verification_resume?: {key: string; changed_files: number; passed_checks: number; criteria_count: number; reason?: "launch" | "report"};
   workspace_busy?: boolean;
   current_step: number;
   awaiting_input: AwaitingInput | null;

@@ -1,4 +1,5 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
+import { ReviewText } from "./ReviewPage";
 import { ArrowLeft, ChevronDown, CircleAlert, FileCode2, History, ShieldCheck, Terminal, UserRound } from "lucide-react";
 import type { Deliverable, ProjectDetailResponse, WorkOrder } from "../types/api";
 import { memberLabel, phaseLabel, roleLabel, shortHash } from "../utils/format";
@@ -10,45 +11,14 @@ export function OrderState({status}: {status: TicketStatus}) {
   return <span className="ticket-state" data-state={status}>{ticketLabel(status)}</span>;
 }
 
-// Only show the control when the actual wrapped text overflows at this width.
-export function OrderText({label, text, className = ""}: {label: string; text: string; className?: string}) {
-  const id = useId();
-  const body = useRef<HTMLParagraphElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [overflows, setOverflows] = useState(false);
-  useLayoutEffect(() => {
-    const node = body.current;
-    if (!node) return;
-    const check = () => {
-      if (!node.clientWidth) return;
-      const style = getComputedStyle(node);
-      const limit = parseFloat(style.lineHeight) * Number(style.getPropertyValue("--order-lines"));
-      const clipped = node.scrollHeight > limit + 1;
-      setOverflows(clipped);
-      if (!clipped) setExpanded(false);
-    };
-    check();
-    const observer = new ResizeObserver(check);
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [text]);
-  return <div className={"order-text " + className}>
-    <p ref={body} id={id} data-expanded={expanded}>{text}</p>
-    {overflows && <button type="button" className="orders-toggle" aria-controls={id} aria-expanded={expanded}
-      aria-label={(expanded ? "收起" : "展开") + label} onClick={() => setExpanded(!expanded)}>
-      <ChevronDown size={16} aria-hidden/>
-    </button>}
-  </div>;
-}
-
 function Submission({item}: {item: Deliverable}) {
   const checks = item.self_check_commands;
   const passed = checks.filter(c => c.exit_code === 0).length;
   return <div className="order-submission">
-    <OrderText label="交付说明" text={item.summary}/>
+    <ReviewText label="交付说明" text={item.summary}/>
     {item.unresolved_issues.length > 0 && <div className="order-issue">
       <strong>未决事项</strong>
-      <OrderText label="未决事项" text={item.unresolved_issues.join("\n")}/>
+      <ReviewText label="未决事项" text={item.unresolved_issues.join("\n")}/>
     </div>}
     {item.changed_files.length > 0 && <details className="task-fold">
       <summary><FileCode2 size={16} aria-hidden/>改动文件<span>{item.changed_files.length} 个文件</span><ChevronDown size={15} aria-hidden/></summary>
@@ -134,11 +104,12 @@ export function WorkOrderDetail({detail, order, historical, status, onInspectBot
       </button>
     </header>
     {order.blocked_reason && (status === "ready" || status === "redispatch" ? <details className="order-previous-error">
-      <summary>{status === "ready" ? "上次验收未启动 · 查看原始错误" : "原工单只读 · 查看上次受阻原因"}</summary>
+      <summary>{status === "redispatch" ? "原工单只读 · 查看上次受阻原因" : detail.verification_resume?.reason === "report"
+        ? "上次 QA 报告无效 · 查看原始错误" : "上次验收未启动 · 查看原始错误"}</summary>
       {order.blocked_reason}
     </details> : <div className="order-issue">
       <strong><CircleAlert size={15} aria-hidden/>{historical ? "历史阻断说明" : "阻断说明"}</strong>
-      <OrderText label="阻断说明" text={order.blocked_reason}/>
+      <ReviewText label="阻断说明" text={order.blocked_reason}/>
     </div>)}
     <div className="order-section-title">
       <h3>任务目标</h3>

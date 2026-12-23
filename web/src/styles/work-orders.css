@@ -7,7 +7,7 @@
 }
 .orders-page :is(button, summary, select) { cursor: pointer; }
 .orders-page :where(button, summary, select, svg) { flex-shrink: 0; }
-.orders-page :where(.orders-link, .orders-clear, .orders-switch button, .order-ticket, .orders-toggle) {
+.orders-page :where(.orders-link, .orders-clear, .orders-switch button, .order-ticket) {
   padding: 0; border: 0; background: transparent;
   transition: color var(--dur-micro), background-color var(--dur-micro);
 }
@@ -34,15 +34,10 @@
 .orders-overview-title { flex-wrap: wrap; min-height: 30px; }
 .orders-overview-title h1 { font-size: 20px; font-weight: 650; margin-right: 3px; }
 .orders-version { font-size: 13px; color: var(--color-ink-secondary); }
-.order-text { --order-lines: 4; display: flex; align-items: flex-start; gap: 6px; overflow-wrap: anywhere; }
-.order-text p { white-space: pre-wrap; line-height: 1.75; min-width: 0; flex: 1; }
-.order-text p[data-expanded=false], .order-goal:not([open]) summary span {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--order-lines, 2); overflow: hidden;
+.order-goal:not([open]) summary span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
 }
-.orders-brief { --order-lines: 2; margin-top: 4px; color: var(--color-ink-secondary); font-size: 13px; }
-.orders-toggle { display: grid; place-items: center; width: 36px; height: 36px; color: inherit; border-radius: var(--radius-xs); }
-.orders-toggle:hover { color: var(--color-accent-text); background: var(--color-accent-soft); }
-.orders-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.orders-brief { margin-top: 4px; color: var(--color-ink-secondary); font-size: 13px; }
 .orders-meter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .orders-meter > div { --meter-color: var(--color-accent); font-size: 13px; color: var(--color-ink-secondary); }
 .orders-meter > div + div { --meter-color: var(--color-success); }
@@ -166,7 +161,7 @@
 .order-previous-error { background: var(--color-inset); color: var(--color-ink-secondary); padding: 0 12px; }
 .order-previous-error summary { line-height: 22px; padding-block: 10px; }
 .order-previous-error[open] { padding-bottom: 12px; }
-.order-issue .order-text { margin-top: 5px; }
+.order-issue .review-text { margin-top: 5px; }
 .order-read-only, .order-attempt { margin-bottom: 12px; display: block; color: var(--color-ink-secondary); font-size: 13px; }
 .orders-detail .task-content > .agent-message, .order-goal { margin: 0 0 18px; }
 .orders-detail .agent-message { font-size: 14px; }
@@ -187,7 +182,7 @@
 .order-permissions details > code { display: block; white-space: pre-wrap; font: 12px/1.75 var(--font-mono); }
 .orders-detail .order-id .orders-link { min-height: 30px; }
 .order-delivery { border-top: 1px solid var(--color-edge); }
-.order-submission > .order-text, .order-submission .order-issue { margin-bottom: 16px; }
+.order-submission > .review-text, .order-submission .order-issue { margin-bottom: 16px; }
 .order-history section { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--color-inset); }
 .order-history section + section { margin-top: 12px; }
 .order-history h4 { font-size: 13px; font-weight: 600; }
@@ -202,7 +197,6 @@
   .orders-page .orders-back { display: flex; grid-column: 1 / -1; grid-row: 1; justify-self: start; }
   .orders-page .order-goal > summary, .order-previous-error summary, .order-permissions summary { min-height: 44px; }
   .orders-page .order-member-log { grid-column: 2; grid-row: 1; justify-self: end; }
-  .orders-toggle { width: 44px; height: 44px; }
   .orders-overview { gap: 18px; }
   .orders-page .order-ticket { padding: 13px 15px; gap: 7px; }
   .orders-page .orders-switch button { min-height: 46px; }
