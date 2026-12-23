@@ -1,302 +1,216 @@
-import { useRef, useState } from "react";
-import type { ProjectDetailResponse, WorkOrder } from "../types/api";
-import { memberLabel, roleLabel, shortHash, statusLabel } from "../utils/format";
-import { TaskContent } from "./TaskContent";
+import { useLayoutEffect, useRef, useState } from "react";
+import { ArrowRight, ChevronDown, ClipboardList, Folder, History, ListChecks, LockKeyhole, Search, SlidersHorizontal, X } from "lucide-react";
+import type { FeatureSettings, ProjectDetailResponse, WorkOrder } from "../types/api";
+import { memberLabel, shortHash, statusLabel } from "../utils/format";
+import { ticketLabel, workOrderList } from "../utils/workOrders";
+import { taskPreview } from "./TaskContent";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon, PlusIcon } from "./Icons";
 import { ReworkCard, type GrantRework } from "./ReworkCard";
+import { OrderState, OrderText, WorkOrderDetail } from "./WorkOrderDetail";
 
 interface WorkOrdersViewProps {
   detail: ProjectDetailResponse | null;
-  statusFilter: string;
-  onStatusFilterChange: (next: string) => void;
+  features?: FeatureSettings;
   onOpenMobileSidebar: () => void;
   onOpenNewDialog: () => void;
   onInspectBot: (instanceId: string) => void;
+  onOpenPm: () => void;
   onGrant: GrantRework;
 }
 
-const FILTER_OPTIONS = [
-  { id: "all", label: "全部" },
-  { id: "pending", label: "待执行" },
-  { id: "in_progress", label: "施工中" },
-  { id: "awaiting_review", label: "待终审" },
-  { id: "rework", label: "返工中" },
-  { id: "blocked", label: "已阻断" },
-  { id: "accepted", label: "已接受" },
-];
-
-function chipClass(status: string): string {
-  if (status === "accepted" || status === "completed") return "chip chip--ok";
-  if (status === "blocked") return "chip chip--bad";
-  if (status === "rework") return "chip chip--warn";
-  if (status === "in_progress" || status === "awaiting_review")
-    return "chip chip--accent";
-  return "chip";
+function Progress({detail, orders, next, onOpenPm}: {
+  detail: ProjectDetailResponse; orders: WorkOrder[]; next: string; onOpenPm: () => void;
+}) {
+  const {view} = detail;
+  const accepted = orders.filter(o => o.status === "accepted").length;
+  const submitted = accepted + orders.filter(o => o.status === "awaiting_review").length;
+  const running = orders.filter(o => o.status === "in_progress");
+  const stage = next ? "待处理" : detail.candidate_changed ? "需重新核验" :
+    view.status === "execution" && running.length && running.every(o => o.phase === "verification")
+      ? "独立验收中" : statusLabel(view.status);
+  const summary = detail.brief?.summary || view.user_request;
+  return <section className="orders-overview" aria-label="本轮进度">
+    <div className="orders-overview-main">
+      <div className="orders-overview-title">
+        <h1>本轮进度</h1>
+        {!!view.current_spec_version && <span className="orders-version">规格 v{view.current_spec_version}</span>}
+        <span className="orders-phase" data-state={next || detail.candidate_changed ? "waiting" : view.status}>{stage}</span>
+        {next && <button type="button" className="orders-link" onClick={onOpenPm}>去对话{next}<ArrowRight size={14} aria-hidden/></button>}
+      </div>
+      {summary && <OrderText key={view.current_spec_version} label="分工摘要" text={summary} className="orders-brief"/>}
+    </div>
+    {orders.length > 0 && <div className="orders-meter" role="status" aria-atomic="true">
+      <div>
+        <span>已提交 <b>{submitted}</b> / {orders.length}</span>
+        <progress aria-label="本轮工单提交进度" value={submitted} max={orders.length}/>
+      </div>
+      <div>
+        <span>{detail.candidate_changed ? "上次验收" : "已验收"} <b>{accepted}</b> / {orders.length}</span>
+        <progress aria-label="本轮工单验收进度" value={accepted} max={orders.length}/>
+      </div>
+    </div>}
+  </section>;
 }
 
-export function WorkOrdersView({
-  detail,
-  statusFilter,
-  onStatusFilterChange,
-  onOpenMobileSidebar,
-  onOpenNewDialog,
-  onInspectBot,
-  onGrant,
-}: WorkOrdersViewProps) {
-  const orders = detail?.view.work_orders ?? [];
-  const filtered =
-    statusFilter === "all"
-      ? orders
-      : orders.filter((item) => item.status === statusFilter);
+function SearchMatch({match, query}: {match: {label: string; text: string}; query: string}) {
+  const {label, text} = match;
+  const at = text.toLowerCase().indexOf(query.toLowerCase());
+  const end = at + query.length;
+  return <span className="ticket-summary ticket-match" title={text}>
+    <strong>{label}</strong>{at > 9 ? "…" : ""}{text.slice(Math.max(0, at - 9), at)}
+    <mark>{text.slice(at, end)}</mark>{text.slice(end, end + 80)}
+  </span>;
+}
 
-  const [selectedOrderId, setSelectedOrderId] = useState<string | null>(
-    orders[0]?.order_id ?? null
-  );
+export function WorkOrdersView({detail, features, onOpenMobileSidebar,
+  onOpenNewDialog, onInspectBot, onOpenPm, onGrant}: WorkOrdersViewProps) {
+  const [query, setQuery] = useState("");
+  const [showHistory, setShowHistory] = useState(false);
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [selectedId, setSelectedId] = useState("");
+  const list = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const {current, history, historical, scope, results, visible, active, options, next} = workOrderList(detail, {
+    showHistory, statusFilter, query, selectedId, features,
+  });
+  const folder = detail?.workspace_path?.split(/[\\/]/).filter(Boolean).at(-1);
+  const subtitle = [folder, detail?.title].filter(Boolean).join(" · ");
 
-  const activeOrder: WorkOrder | null =
-    filtered.find((item) => item.order_id === selectedOrderId) ??
-    filtered[0] ??
-    null;
+  // An active ticket can be far down a long batch. Scroll only the desktop list,
+  // leaving the page and the keyboard focus where the user put them.
+  useLayoutEffect(() => {
+    const rows = list.current?.querySelector<HTMLElement>(".orders-rows");
+    if (!rows || rows.scrollHeight <= rows.clientHeight) return;
+    const selected = rows.querySelector('[aria-pressed="true"]');
+    if (!selected) return;
+    const {top, bottom} = rows.getBoundingClientRect();
+    const rect = selected.getBoundingClientRect();
+    if (rect.top < top || rect.bottom > bottom) rows.scrollTop += rect.top - top - (rows.clientHeight - rect.height) / 2;
+  }, [active?.order.order_id, statusFilter, query]);
 
-  const submissions = (detail?.deliverables ?? []).filter(d => d.order_id === activeOrder?.order_id).reverse();
-  const latestDeliverable = submissions[0];
-  const detailPanel = useRef<HTMLDivElement>(null);
-
+  function resetFilters() {
+    setQuery("");
+    setStatusFilter("all");
+  }
+  function switchScope(past: boolean) {
+    setShowHistory(past);
+    setSelectedId("");
+    resetFilters();
+  }
   function inspect(id: string) {
-    setSelectedOrderId(id);
+    setSelectedId(id);
     requestAnimationFrame(() => {
-      const panel = detailPanel.current;
-      if (panel && panel.getBoundingClientRect().top > window.innerHeight * .7) {
-        panel.scrollIntoView({block: "start"});
-        panel.focus({preventScroll: true});
+      const target = panel.current;
+      if (!target) return;
+      const rect = target.getBoundingClientRect();
+      const listRect = list.current?.getBoundingClientRect();
+      const stacked = rect.left === listRect?.left;
+      if (stacked || rect.top < (listRect?.top ?? 0)) {
+        target.scrollIntoView({block: "start"});
+        if (stacked) target.focus({preventScroll: true});
       }
     });
   }
+  function backToList() {
+    const button = list.current?.querySelector<HTMLButtonElement>('.order-ticket[aria-pressed="true"]');
+    button?.scrollIntoView({block: "center"});
+    button?.focus({preventScroll: true});
+  }
 
-  return (
-    <section className="main-stage review-page orders-page" aria-label="工单与进度总览">
-      <header className="stage-header">
-        <div className="stage-header-left">
-          <button
-            type="button"
-            className="icon-btn mobile-menu-btn"
-            aria-label="打开侧栏"
-            onClick={onOpenMobileSidebar}
-          >
-            <MenuIcon size={16} />
-          </button>
-          <div className="stage-title-stack">
-            <span className="stage-title">工单与进度</span>
-            <span className="stage-subtitle">
-              {detail
-                ? `${detail.view.project_id} · 共 ${orders.length} 张工单`
-                : "选择会话查看工单执行进度"}
-            </span>
-          </div>
-        </div>
-        <div className="stage-header-right">
-          <button
-            type="button"
-            className="btn btn--primary"
-            onClick={onOpenNewDialog}
-          >
-            <PlusIcon size={14} />
-            <span>新建任务</span>
-          </button>
-        </div>
-      </header>
-
-      <div className="page-scroll">
-        <div className="page-inner">
-          <div className="page-head">
-            <div>
-              <h1 className="page-title">本次分工</h1>
-              <p className="page-desc">
-                {detail
-                  ? detail.brief?.summary ?? detail.view.user_request
-                  : "在这里查看每项任务的负责人、写入范围和交付进度。"}
-              </p>
-            </div>
-            <div className="segment-row" role="group" aria-label="按状态筛选">
-              {FILTER_OPTIONS.map((opt) => {
-                const count =
-                  opt.id === "all"
-                    ? orders.length
-                    : orders.filter((o) => o.status === opt.id).length;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    className="segment-btn"
-                    aria-pressed={statusFilter === opt.id}
-                    onClick={() => onStatusFilterChange(opt.id)}
-                  >
-                    <span>{opt.label}</span>
-                    <span className="mono-xs">{count}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {detail && <ReworkCard detail={detail} onGrant={onGrant} />}
-          {!detail || filtered.length === 0 ? (
-            <div className="panel-card panel-card-pad">
-              <p className="page-desc">
-                {!detail
-                  ? "从侧栏选择会话，或点右上角的「新建任务」。"
-                  : orders.length === 0
-                  ? "方案尚未锁定，完成澄清与签核后会在此生成工单列表。"
-                  : "当前状态下没有匹配工单。"}
-              </p>
-            </div>
-          ) : (
-            <div className="panel-card">
-              <div className="table-wrap">
-                <table className="data-table order-table">
-                  <thead>
-                    <tr>
-                      <th>任务成员</th>
-                      <th>工单编号</th>
-                      <th>状态</th>
-                      <th>验收项</th>
-                      <th>返工</th>
-                      <th>写入范围</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filtered.map((order) => {
-                      const selected = activeOrder?.order_id === order.order_id;
-                      return (
-                        <tr
-                          key={order.order_id}
-                          className={
-                            selected
-                              ? "is-selectable is-selected"
-                              : "is-selectable"
-                          }
-                          onClick={() => inspect(order.order_id)}
-                        >
-                          <td>
-                            <button type="button" className="order-member" title={order.order_id}
-                              aria-controls="order-detail" aria-pressed={selected}>
-                              <BotAvatar roleId={order.role_id} instanceId={order.instance_id} size={30}/>
-                              <span>
-                                <strong>{memberLabel(order.role_id, order.instance_id)}</strong>
-                                <small>{order.instance_id} · v{order.spec_version}</small>
-                              </span>
-                            </button>
-                          </td>
-                          <td title={order.order_id} className="mono-xs">{shortHash(order.order_id)}</td>
-                          <td>
-                            <span className={chipClass(order.status)}>
-                              {statusLabel(order.status)}
-                            </span>
-                          </td>
-                          <td className="mono-xs" data-label="验收项">
-                            {order.criteria_ids.join(", ") || "无"}
-                          </td>
-                          <td className="mono" data-label="返工">
-                            {order.rework_count}/{order.max_reworks}
-                          </td>
-                          <td className="mono-xs" data-label="写入范围">
-                            {order.write_scope.length > 0
-                              ? order.write_scope.join(", ")
-                              : "只读"}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          )}
-
-          {activeOrder ? (
-            <div className="panel-card panel-card-pad" id="order-detail" tabIndex={-1} ref={detailPanel}>
-              <div className="page-head">
-                <div>
-                  <h2 className="ask-card-title">
-                    工单详情 · {memberLabel(activeOrder.role_id, activeOrder.instance_id)}
-                  </h2>
-                  <span className="mono-xs">{activeOrder.order_id}</span>
-                </div>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => onInspectBot(activeOrder.instance_id)}
-                >
-                  查看成员记录
-                </button>
-              </div>
-
-              {detail && <TaskContent detail={detail} order={activeOrder}/>}
-              <dl className="approval-detail-box">
-                <div className="approval-kv">
-                  <dt>执行成员与角色</dt>
-                  <dd>{activeOrder.instance_id} · {roleLabel(activeOrder.role_id)}</dd>
-                </div>
-                <div className="approval-kv">
-                  <dt>已返工 / 上限</dt>
-                  <dd>{activeOrder.rework_count} / {activeOrder.max_reworks}</dd>
-                </div>
-                <div className="approval-kv">
-                  <dt>规格版本与基准快照</dt>
-                  <dd className="mono-xs">
-                    v{activeOrder.spec_version} / {shortHash(activeOrder.base_snapshot)}
-                  </dd>
-                </div>
-                <div className="approval-kv">
-                  <dt>授权工具</dt>
-                  <dd className="mono-xs">
-                    {activeOrder.allowed_tools.join(", ") || "无"}
-                  </dd>
-                </div>
-                <div className="approval-kv">
-                  <dt>前置依赖</dt>
-                  <dd className="mono-xs">
-                    {activeOrder.dependencies.join(", ") || "无"}
-                  </dd>
-                </div>
-                {activeOrder.blocked_reason ? (
-                  <div className="approval-kv">
-                    <dt>阻断说明</dt>
-                    <dd>{activeOrder.blocked_reason}</dd>
-                  </div>
-                ) : null}
-              </dl>
-
-              {latestDeliverable ? (
-                <>
-                  <p className="page-desc">{latestDeliverable.summary}</p>
-                  {submissions.length > 1 && <details className="order-submissions">
-                    <summary>历次交付 · 共 {submissions.length} 次</summary>
-                    {submissions.map((d, index) => <section key={d.attempt_id || index}>
-                      <p><strong>第 {submissions.length - index} 次</strong> · 快照 {shortHash(d.result_snapshot)}</p>
-                      <p>{d.summary}</p>
-                      {d.unresolved_issues.length > 0 && <p>未决事项 · {d.unresolved_issues.join("、")}</p>}
-                      {d.attempt_id && <small className="mono-xs">{d.attempt_id}</small>}
-                    </section>)}
-                  </details>}
-                  <div className="drawer-section-label">
-                    最新交付物 · 改动文件：
-                    <span className="mono-xs">
-                      {latestDeliverable.changed_files.join(", ") || "无"}
-                    </span>
-                  </div>
-                  {latestDeliverable.self_check_commands.map((cmd, idx) => (
-                    <pre key={idx} className="code-block">
-                      {`$ ${cmd.command}\n[exit=${cmd.exit_code} env=${cmd.environment}] ${cmd.stdout_excerpt || cmd.stderr_excerpt}`}
-                    </pre>
-                  ))}
-                </>
-              ) : null}
-            </div>
-          ) : null}
+  return <section className="main-stage review-page orders-page" aria-label="工单与进度总览">
+    <header className="stage-header">
+      <div className="stage-header-left">
+        <button type="button" className="icon-btn mobile-menu-btn" aria-label="打开侧栏" onClick={onOpenMobileSidebar}>
+          <MenuIcon size={16}/>
+        </button>
+        <div className="stage-title-stack">
+          <span className="stage-title">工单与进度</span>
+          <span className="stage-subtitle" title={detail?.view.project_id}>{subtitle || (detail ? "当前会话" : "选择会话查看工单")}</span>
         </div>
       </div>
-    </section>
-  );
+      <button type="button" className="btn btn--primary" onClick={onOpenNewDialog}><PlusIcon size={14}/>新建任务</button>
+    </header>
+    <div className="page-scroll"><div className="page-inner">
+      {detail && <Progress detail={detail} orders={current} next={next} onOpenPm={onOpenPm}/>}
+      {detail && !historical && <ReworkCard detail={detail} onGrant={onGrant}/>}
+      {!detail?.view.work_orders.length ? <div className="orders-empty panel-card">
+        <ClipboardList aria-hidden size={28}/>
+        <h2>{detail ? "尚未生成工单" : "选择一个项目会话"}</h2>
+        <p>{detail ? "确认方案并完成分工后，可在这里查看负责人和执行进度。" : "从侧栏选择会话，或新建任务开始分工。"}</p>
+        <button className="btn" type="button" onClick={detail ? onOpenPm : onOpenNewDialog}>{detail ? "回到对话" : "新建任务"}</button>
+      </div> : <div className="orders-layout">
+        <div className="orders-list panel-card" ref={list} role="region" aria-label="工单列表">
+          <div className="orders-filters">
+            <div className="orders-switch" role="group" aria-label="工单批次">
+              <button type="button" aria-pressed={!historical} onClick={() => { if (historical) switchScope(false); }}>
+                <ListChecks size={16} aria-hidden/>本轮 <span>{current.length}</span>
+              </button>
+              {history.length > 0 && <button type="button" aria-pressed={historical} onClick={() => { if (!historical) switchScope(true); }}>
+                <History size={15} aria-hidden/>历史 <span>{history.length}</span>
+              </button>}
+            </div>
+            <div className="orders-tools">
+              <div className="orders-search">
+                <Search size={15} aria-hidden/>
+                <input ref={search} type="search" placeholder="成员、编号、路径、验收" aria-label="搜索工单" value={query}
+                  onChange={e => setQuery(e.target.value)}/>
+                {query && <button type="button" className="orders-clear" aria-label="清空搜索" onClick={() => {
+                  setQuery(""); search.current?.focus();
+                }}><X size={15} aria-hidden/></button>}
+              </div>
+              <label className="orders-select" data-filtered={statusFilter !== "all"}>
+                <SlidersHorizontal size={15} aria-hidden/>
+                <span>{statusFilter === "all" ? "全部状态" : ticketLabel(statusFilter)}</span>
+                <ChevronDown size={14} aria-hidden/>
+                <select aria-label="按状态筛选" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
+                  <option value="all">全部状态（{results.length}）</option>
+                  {options.map(({status, count}) => <option key={status} value={status}>
+                    {ticketLabel(status)}（{count}）
+                  </option>)}
+                </select>
+              </label>
+            </div>
+            <span className={query.trim() || statusFilter !== "all" ? "orders-match" : "visually-hidden"} role="status">
+              {historical ? "历史" : "本轮"}匹配 {visible.length} / {scope.length} 张工单
+            </span>
+          </div>
+          {visible.length > 0 && <div className="orders-rows" key={historical ? "history" : "current"}>{visible.map(({order, status, match}) => {
+            const selected = order === active?.order;
+            const label = memberLabel(order.role_id, order.instance_id);
+            return <button type="button" key={order.order_id} className="order-ticket" title={order.order_id}
+              aria-controls="order-detail" aria-pressed={selected} onClick={() => inspect(order.order_id)}>
+              <span className="ticket-top">
+                <BotAvatar roleId={order.role_id} instanceId={order.instance_id} size={34}/>
+                <span className="ticket-name"><strong>{label}</strong><small>{shortHash(order.order_id)} · v{order.spec_version}</small></span>
+                <OrderState status={status}/>
+              </span>
+              {match ? <SearchMatch match={match} query={query.trim()}/> :
+                <span className="ticket-summary">{taskPreview(detail, order, historical) || order.title}</span>}
+              <span className="ticket-meta">
+                <span data-label="验收项"><ListChecks aria-hidden size={14}/>{order.criteria_ids.length} 项验收</span>
+                <span data-label="写入范围">{order.write_scope.length ? <><Folder aria-hidden size={14}/>{order.write_scope.length} 个路径</>
+                  : <><LockKeyhole aria-hidden size={13}/>只读</>}</span>
+                {!!order.max_reworks && <span data-label="返工">返工 {order.rework_count}/{order.max_reworks}</span>}
+              </span>
+            </button>;
+          })}</div>}
+        </div>
+        {!active ? <div className="orders-empty panel-card">
+          {scope.length ? <Search size={23} aria-hidden/> : <ClipboardList size={23} aria-hidden/>}
+          <h2>{scope.length ? "没有匹配的工单" : "本轮尚未派工"}</h2>
+          <p>{scope.length ? "试试其他关键词，或清除筛选查看这个批次的全部工单。" : "上轮记录已保留，新工单会在派工后显示。"}</p>
+          <button className="orders-link" type="button" onClick={() => {
+            if (!scope.length) switchScope(true);
+            else resetFilters();
+            search.current?.focus();
+          }}>{scope.length ? "清除筛选" : "查看历史工单"}</button>
+        </div> : <section id="order-detail" ref={panel} className="orders-detail panel-card" tabIndex={-1} aria-label="工单详情">
+          <WorkOrderDetail key={active.order.order_id} detail={detail} order={active.order} historical={historical}
+            status={active.status} onInspectBot={onInspectBot} onBack={backToList}/>
+        </section>}
+      </div>}
+    </div></div>
+  </section>;
 }

@@ -16,27 +16,6 @@
 }
 .review-page .page-title { font-size: 19px; }
 .review-page .page-desc { margin-top: 6px; line-height: 1.7; }
-.review-page .order-member {
-  min-width: 125px;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  border-radius: 6px;
-  background: transparent;
-  padding: 0;
-  border: 0;
-  color: var(--color-ink);
-  text-align: left;
-  cursor: pointer;
-}
-.order-member strong { font-weight: 550; }
-.order-member small { display: block; margin-top: 1px; color: var(--color-ink-secondary); font-size: 12px; }
-.order-table td:nth-child(1) { width: 20%; }
-.order-table td:nth-child(3), .order-table td:nth-child(5) { white-space: nowrap; }
-.order-table td:nth-child(6) { max-width: 26ch; }
-#order-detail { scroll-margin-block-start: 12px; }
-#order-detail .page-head .mono-xs { color: var(--color-ink-tertiary); }
 @container review (max-width: 760px) {
   .review-page .page-scroll { padding: 14px; }
   .review-page .page-inner { gap: 12px; }
@@ -75,19 +54,6 @@
     color: var(--color-ink-tertiary);
     font: 12px/1.7 var(--font-sans);
   }
-  .orders-page .order-table tr { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
-  .orders-page .order-table .is-selectable:hover { background: var(--color-raised); }
-  .orders-page .order-table .is-selected { background: var(--color-accent-soft); }
-  .orders-page .order-table .is-selectable td { background: none; }
-  .orders-page .order-table td:first-child { width: 100%; }
-  .orders-page .order-table td:nth-child(2) { display: none; }
-  .orders-page .order-table td:nth-child(n+4) { display: none; }
-  .orders-page .order-table .is-selected td:nth-child(n+4) { display: block; color: var(--color-ink-secondary); }
-  .orders-page .order-table td[data-label]::before { content: attr(data-label); margin-right: 7px; font: 12px/1.6 var(--font-sans); }
-  .orders-page .order-table td:last-child { grid-column: 1 / -1; max-width: none; }
-  .orders-page .order-member { min-width: 0; }
-  .orders-page .order-member > span:last-child { min-width: 0; }
-  .orders-page .order-member small { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 }
 @container review (max-width: 370px) {
   .review-page .record-table td { grid-template-columns: 5.6rem minmax(0, 1fr); }

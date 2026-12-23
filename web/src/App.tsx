@@ -140,7 +140,6 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
   const [searchHit, setSearchHit] = useState<MessageHit | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
   const [activeBotId, setActiveBotId] = useState<string>("pm");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
   const selectedCreatedAt = detail?.created_at || projects.find(p => p.project_id === selectedProjectId)?.created_at;
 
@@ -248,7 +247,6 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
       setDetail(null);
       setInspectedMember("");
       setSelectedProjectId(projectId);
-      setStatusFilter("all");
       setErrorMessage("");
     }
     setActiveBotId("pm");
@@ -591,15 +589,15 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
               onMenu={openSidebar}
               onNew={() => setNewSession({})}
               onChat={() => setActiveView("chat")}
-              onOrders={() => { setStatusFilter("all"); openView("tasks"); }}
+              onOrders={() => openView("tasks")}
               onApproval={() => { setActiveBotId("pm"); setActiveView("chat"); }}
             />}
             {resolvedView === "tasks" && <WorkOrdersView
               onGrant={grantRework}
+              onOpenPm={() => { setSearchHit(null); setActiveBotId("pm"); setActiveView("chat"); }}
               key={selectedProjectId ?? "empty"}
               detail={detail}
-              statusFilter={statusFilter}
-              onStatusFilterChange={setStatusFilter}
+              features={config?.features}
               onOpenMobileSidebar={openSidebar}
               onOpenNewDialog={() => setNewSession({})}
               onInspectBot={(id) => {

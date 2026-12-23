@@ -142,10 +142,6 @@
 .board-relays small { margin-left: auto; flex-shrink: 0; }
 .board-inbox { border-top: var(--board-line); }
 .board-inbox .exchange { max-height: 24rem; overflow-y: auto; }
-.order-submissions { margin-block: 12px; font-size: 13px; overflow-wrap: anywhere; }
-.order-submissions summary { cursor: pointer; }
-.order-submissions section { border-top: 1px solid var(--color-edge); margin-top: 10px; padding-top: 10px; }
-.order-submissions p { white-space: pre-wrap; margin-bottom: 4px; }
 
 .feed-filters { padding: 0 16px 14px; }
 .feed-filters label { position: relative; flex: 1; min-width: 0; }

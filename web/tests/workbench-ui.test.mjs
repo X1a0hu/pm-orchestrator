@@ -15,6 +15,8 @@ const {RightDrawer} = await vite.ssrLoadModule("/src/components/RightDrawer.tsx"
 const {CollaborationBoard} = await vite.ssrLoadModule("/src/components/CollaborationBoard.tsx");
 const {InlineApprovalCard} = await vite.ssrLoadModule("/src/components/InlineApprovalCard.tsx");
 const {WorkOrdersView} = await vite.ssrLoadModule("/src/components/WorkOrdersView.tsx");
+const {WorkOrderDetail} = await vite.ssrLoadModule("/src/components/WorkOrderDetail.tsx");
+const {workOrderList} = await vite.ssrLoadModule("/src/utils/workOrders.ts");
 const {TokenGate} = await vite.ssrLoadModule("/src/components/TokenGate.tsx");
 const {Starters} = await vite.ssrLoadModule("/src/components/ChatWelcome.tsx");
 const {BotAvatar} = await vite.ssrLoadModule("/src/components/BotAvatar.tsx");
@@ -253,7 +255,117 @@ test("login is masked by default and role portraits do not insert interactive or
 test("work-order details can be selected by a native button and retain narrow-screen field labels", () => {
   const order = {order_id: "order-123", role_id: "implementer", instance_id: "backend", goal: "修改接口", status: "pending",
     spec_version: 1, criteria_ids: [], write_scope: ["api.py"], read_scope: [], dependencies: [], allowed_tools: []};
-  const html = render(WorkOrdersView, {detail: {...detail, view: {...detail.view, work_orders: [order]}}, statusFilter: "all"});
+  const html = render(WorkOrdersView, {detail: {...detail, view: {...detail.view, current_spec_version: 1, work_orders: [order]}}});
   assert.match(html, /<button[^>]*aria-controls="order-detail" aria-pressed="true".*后端开发/s);
   assert.match(html, /data-label="验收项".*data-label="写入范围".*id="order-detail".*order-123/s);
+});
+
+const criteria = Array.from({length: 15}, (_, i) => ({id: "AC-" + String(i + 1).padStart(2, "0"), description: "验证要求 " + (i + 1)}));
+const writer = {order_id: "work-writer", instance_id: "writer", role_id: "implementer", goal: "实现登录页", status: "awaiting_review",
+  title: "新版界面", phase: "execution", spec_version: 3, criteria_ids: criteria.map(c => c.id), max_reworks: 5, rework_count: 1,
+  write_scope: Array.from({length: 10}, (_, i) => "src/app/screens/very/long/path/part-" + i + ".tsx"),
+  allowed_tools: ["edit_file", "run_command"], allowed_environments: ["isolated"], allowed_commands: ["npm test"],
+  read_scope: ["styles/global.css"], dependencies: [], attempt_id: "writer-attempt-2"};
+const verifier = {...writer, order_id: "work-verify", role_id: "qa", instance_id: "qa", goal: "核对页面", phase: "verification",
+  status: "in_progress", write_scope: [], read_scope: null, allowed_tools: ["read_file"], criteria_ids: ["AC-01"], attempt_id: "qa-attempt"};
+const previous = {...writer, order_id: "work-previous", status: "blocked", blocked_reason: "旧错误", goal: "归档的目标", write_scope: []};
+const batch = {...detail, workflow: {mode: "execute", plan}, running: true, executing: true,
+  specs: [{version: 3, clauses: [], acceptance_criteria: criteria}], current_order_ids: [writer.order_id, verifier.order_id],
+  brief: {selected_members: [planned], summary: "调整前端"},
+  view: {...detail.view, current_spec_version: 3, status: "execution", work_orders: [previous, writer, verifier]}};
+
+test("work orders count only the latest batch and keep long lists out of the tickets", () => {
+  const html = render(WorkOrdersView, {detail: batch});
+  const [list, panel] = html.split('id="order-detail"');
+  assert.equal(list.match(/class="order-ticket"/g)?.length, 2);
+  assert.match(list, /本轮 <span>2.*历史 <span>1/s);
+  assert.match(list, /本轮工单提交进度" value="1" max="2".*本轮工单验收进度" value="0" max="2"/s);
+  assert.match(list, /15 项验收.*10 个路径.*返工 1\/5.*aria-pressed="true".*测试工程师.*验收中.*只读/s);
+  assert.doesNotMatch(list, /AC-01|part-9\.tsx|旧错误|work-previous|归档的目标|已阻断/);
+  assert.match(panel, /测试工程师.*核对页面.*验证要求 1.*工单与权限/s);
+  assert.doesNotMatch(panel, /AC-02|实现登录页/);
+  assert.match(sidebar(batch), /工单与进度[^>]*>.*?aria-label="2 条".*测试工程师.*验收中/s);
+});
+
+test("work order filters intersect the assigned criteria, paths, member and displayed status", () => {
+  const list = (filters = {}) => workOrderList(batch, filters);
+  assert.equal(list().active.order, verifier);
+  assert.equal(list({selectedId: writer.order_id}).active.order, writer);
+  for (const query of ["  PART-9.tsx  ", "styles/global.css", "ac-15", "验证要求 12", "work-writer", "开发工程师"]) {
+    assert.deepEqual(list({query}).visible.map(item => item.order), [writer], query);
+  }
+  assert.deepEqual(list({query: "PART-9"}).active.match, {label: "写入", text: writer.write_scope[9]});
+  assert.equal(list({query: "验证要求 12"}).active.match.label, "AC-12");
+  assert.equal(list({query: "styles/global.css"}).active.match.label, "读取");
+  assert.equal(list({query: "AC-01", statusFilter: "verifying"}).active.order, verifier);
+  const empty = list({query: "AC-15", statusFilter: "verifying"});
+  assert.equal(empty.active, undefined);
+  assert.ok(empty.options.some(option => option.status === "verifying" && option.count === 0));
+  assert.deepEqual(list({showHistory: true, selectedId: writer.order_id}).visible.map(item => item.order), [previous]);
+  assert.equal(list({query: "归档的目标"}).visible.length, 0);
+  assert.equal(list({showHistory: true, query: "归档的目标"}).active.order, previous);
+  assert.deepEqual(batch.view.work_orders, [previous, writer, verifier]);
+});
+
+test("empty or newly confirmed batches never select an older blocked order", () => {
+  assert.match(render(WorkOrdersView, {detail: null}), /选择一个项目会话/);
+  assert.match(render(WorkOrdersView, {detail}), /尚未生成工单.*回到对话/s);
+  for (const overrides of [{current_order_ids: []}, {current_order_ids: undefined, events: [{event_type: "plan.confirmed"}]}]) {
+    const html = render(WorkOrdersView, {detail: {...batch, ...overrides}});
+    assert.match(html, /本轮尚未派工.*查看历史工单/s);
+    assert.doesNotMatch(html, /id="order-detail"|旧错误|<progress/);
+  }
+});
+
+test("only a current blocked QA order with a valid recovery offer appears as ready", () => {
+  const stopped = {...verifier, status: "blocked", blocked_reason: "模型启动错误"};
+  const paused = {...batch, executing: false, running: false, resume_available: true, verification_resume: {key: "private-key"},
+    view: {...batch.view, status: "blocked", work_orders: [{...stopped, order_id: "old-qa"}, writer, stopped]}};
+  const html = render(WorkOrdersView, {detail: paused});
+  assert.match(html, /去对话继续验收.*待验收（1）.*上次验收未启动.*模型启动错误/s);
+  assert.doesNotMatch(html, /private-key|已阻断|type="submit"/);
+  assert.equal(workOrderList(paused, {showHistory: true}).active.status, "blocked");
+  assert.equal(workOrderList(paused, {statusFilter: "ready"}).active.order, stopped);
+  for (const props of [{features: {qa_enabled: false}}, {detail: {...paused, candidate_changed: true}},
+    {detail: {...paused, running: true}}, {detail: {...paused, workspace_busy: true}}, {detail: {...paused, session_state: "archived"}}]) {
+    const stale = render(WorkOrdersView, {detail: paused, ...props});
+    assert.doesNotMatch(stale, /去对话继续|待验收|上次验收未启动/);
+    assert.match(stale, /已阻断.*阻断说明.*模型启动错误/s);
+  }
+});
+
+test("historical details do not inherit the current brief or checks for a reused member and spec", () => {
+  const reviewed = {...batch, view: {...batch.view, latest_review: {spec_version: 3,
+    criteria_statuses: [{criterion_id: "AC-01", status: "verified", assurance: "independent"}]}}};
+  const html = render(WorkOrderDetail, {detail: reviewed, order: previous, status: "blocked", historical: true});
+  assert.match(html, /历史工单.*历史阻断说明.*旧错误.*归档的目标.*验证要求 1/s);
+  assert.doesNotMatch(html, /实现按钮|独立验证通过/);
+  const current = render(WorkOrderDetail, {detail: reviewed, order: writer, status: writer.status});
+  assert.match(current, /独立验证通过.*实现按钮.*part-9\.tsx.*复制编号.*隔离环境.*npm test.*styles\/global.css/s);
+});
+
+test("the latest delivery keeps both check streams, prior attempts and unresolved issues", () => {
+  const record = {order_id: writer.order_id, attempt_id: "writer-attempt-1", summary: "首次交付", changed_files: ["first.ts"],
+    unresolved_issues: [], self_check_commands: []};
+  const retry = {...record, attempt_id: writer.attempt_id, summary: "修订交付", unresolved_issues: ["待修正布局"],
+    self_check_commands: [{command: "npm test", environment: "isolated", exit_code: 2, stdout_excerpt: "start", stderr_excerpt: "failure"}]};
+  const html = render(WorkOrderDetail, {detail: {...batch, deliverables: [record, retry]}, order: writer, status: writer.status});
+  assert.match(html, /最新交付.*writer-attempt-2.*修订交付.*未决事项.*待修正布局.*0 \/ 1 条成功.*start.*failure.*历次交付.*writer-attempt-1.*首次交付/s);
+  assert.equal(html.match(/修订交付/g)?.length, 1);
+});
+
+test("a rework grant remains explicit and is suppressed when the reviewed candidate changes", () => {
+  const rework = {...batch, running: false, executing: false, extra_rework_order_ids: [writer.order_id],
+    view: {...batch.view, status: "blocked", current_snapshot: "candidate", latest_review: {snapshot_hash: "candidate",
+      review_id: "report", verdict: "blocked", rework_instructions: [{order_id: writer.order_id, reason: "核对布局"}]}}};
+  assert.match(render(WorkOrdersView, {detail: rework}), /追加返工.*核对布局.*确认追加并复验/s);
+  assert.doesNotMatch(render(WorkOrdersView, {detail: {...rework, candidate_changed: true}}), /追加返工/);
+  assert.doesNotMatch(render(WorkOrdersView, {detail: {...rework, running: true}}), /追加返工/);
+});
+
+test("long numeric assignee IDs stay available in permissions without an invalid member number", () => {
+  const instance_id = "implementer-" + "8".repeat(350);
+  const html = render(WorkOrderDetail, {detail: batch, order: {...writer, instance_id}, status: writer.status});
+  assert.doesNotMatch(html, /Infinity号/);
+  assert.ok(html.includes(instance_id + " · 开发工程师"));
 });

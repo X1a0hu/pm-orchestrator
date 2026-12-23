@@ -10,6 +10,7 @@ import type {
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { activeAdvisors, advisorStatus } from "../utils/consultation";
 import { currentOrders, redispatchPlan, verificationResume } from "../utils/progress";
+import { ticketLabel, ticketStatus } from "../utils/workOrders";
 import { readPreference, savePreference } from "../utils/preferences";
 import type { Skin } from "../utils/skin";
 import { SkinPicker } from "./SkinPicker";
@@ -82,9 +83,10 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
   // Support orders can introduce a member after the brief has been accepted.
   for (const order of currentOrders(detail)) {
     const id = order.instance_id;
-    const retry = awaitingQA && order.role_id === "qa" && order.status === "blocked";
+    const state = ticketStatus(order, awaitingQA);
+    const retry = state === "ready";
     team.set(id, {instanceId: id, roleId: order.role_id, status: retry ? "waiting" : order.status,
-      statusText: retry ? "待验收" : awaitingRedispatch && order.status === "blocked" ? "上次受阻" : undefined,
+      statusText: awaitingRedispatch && order.status === "blocked" ? "上次受阻" : ticketLabel(state),
       subtitle: retry ? "模型参数已修正，可继续验收" : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
@@ -233,7 +235,7 @@ export function Sidebar({
       <RailButton label="对话" icon={MessagesSquare} selected={activeView === "chat"} onClick={() => go("chat")}/>
       <RailButton label="智能看板" icon={LayoutDashboard} selected={activeView === "board"} onClick={() => go("board")}/>
       {config?.features?.work_orders_enabled !== false && <RailButton label="工单与进度" icon={ListChecks}
-        selected={activeView === "tasks"} count={detail?.view.work_orders.length} onClick={() => go("tasks")}/>}
+        selected={activeView === "tasks"} count={detail ? currentOrders(detail).length : 0} onClick={() => go("tasks")}/>}
       <RailButton label="方案与契约" icon={FileText} selected={activeView === "spec"} onClick={() => go("spec")}/>
       <RailButton label="证据与审批" icon={ShieldCheck} selected={activeView === "evidence"}
         count={detail?.view.pending_approvals.length} onClick={() => go("evidence")}/>

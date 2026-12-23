@@ -307,7 +307,8 @@ export function memberLabel(roleId: string, instanceId?: string): string {
   if (lowered.startsWith(`${roleId.toLowerCase()}-`)) {
     const suffix = instanceId.slice(roleId.length + 1);
     if (/^\d+$/.test(suffix)) {
-      return suffix === "1" || suffix === "01" ? base : `${base} ${Number(suffix)}号`;
+      const index = Number(suffix);
+      return index === 1 || !Number.isSafeInteger(index) ? base : `${base} ${index}号`;
     }
     if (Object.hasOwn(aliases, suffix.toLowerCase())) {
       return aliases[suffix.toLowerCase()];

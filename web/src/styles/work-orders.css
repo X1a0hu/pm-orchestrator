@@ -1,0 +1,242 @@
+/* Work orders follow the width left after the sidebar and inspector. */
+.orders-page .page-inner {
+  --orders-pad: clamp(16px, 2cqi, 24px);
+  max-width: 1280px;
+  gap: 20px;
+  font-variant-numeric: tabular-nums;
+}
+.orders-page :is(button, summary, select) { cursor: pointer; }
+.orders-page :where(button, summary, select, svg) { flex-shrink: 0; }
+.orders-page :where(.orders-link, .orders-clear, .orders-switch button, .order-ticket, .orders-toggle) {
+  padding: 0; border: 0; background: transparent;
+  transition: color var(--dur-micro), background-color var(--dur-micro);
+}
+.orders-page :where(.orders-link, .orders-clear, .orders-switch button, .orders-search, .orders-select,
+  .orders-overview-title, .ticket-state, .orders-phase, .ticket-top, .ticket-meta, .ticket-meta > span,
+  .order-identity > div, .order-section-title, .order-id, .order-issue strong) {
+  display: flex; align-items: center; gap: 8px;
+}
+.orders-page .orders-link {
+  color: var(--color-accent-text); font-size: 13px; font-weight: 550;
+  min-height: 36px; border-radius: var(--radius-xs); gap: 5px;
+}
+.orders-link:hover { text-decoration: underline; text-underline-offset: 3px; }
+.orders-page .order-goal > summary {
+  display: flex; align-items: center; gap: 8px; list-style: none;
+}
+.orders-page .order-goal > summary::-webkit-details-marker { display: none; }
+.orders-page .order-goal[open] > summary svg { transform: rotate(180deg); }
+.orders-overview {
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(195px, 23%);
+  gap: 32px; align-items: center;
+}
+.orders-overview:has(.orders-overview-main:only-child) { grid-template-columns: minmax(0, 1fr); }
+.orders-overview-title { flex-wrap: wrap; min-height: 30px; }
+.orders-overview-title h1 { font-size: 20px; font-weight: 650; margin-right: 3px; }
+.orders-version { font-size: 13px; color: var(--color-ink-secondary); }
+.order-text { position: relative; display: flex; align-items: flex-start; gap: 6px; overflow-wrap: anywhere; }
+.order-text p { white-space: pre-wrap; line-height: 1.75; min-width: 0; flex: 1; }
+.order-text p[data-expanded=false], .order-goal:not([open]) summary span {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.order-text:not(.orders-brief) p[data-expanded=false] { -webkit-line-clamp: 4; }
+.orders-brief { margin-top: 4px; color: var(--color-ink-secondary); font-size: 13px; }
+.orders-toggle { display: grid; place-items: center; width: 36px; height: 36px; color: inherit; border-radius: var(--radius-xs); }
+.orders-toggle:hover { color: var(--color-accent-text); background: var(--color-accent-soft); }
+.orders-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+.orders-meter { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.orders-meter > div { --meter-color: var(--color-accent); font-size: 13px; color: var(--color-ink-secondary); }
+.orders-meter > div + div { --meter-color: var(--color-success); }
+.orders-meter b { color: var(--color-ink); font-size: 17px; font-weight: 600; margin-left: 3px; }
+.orders-meter progress {
+  display: block; width: 100%; height: 7px; appearance: none; margin-top: 8px;
+  background: var(--color-edge-strong); border: 0; border-radius: 8px; overflow: hidden; color: var(--meter-color);
+}
+.orders-meter progress::-webkit-progress-bar { background: transparent; }
+.orders-meter progress::-webkit-progress-value { background: var(--meter-color); border-radius: 8px; }
+.orders-meter progress::-moz-progress-bar { background: var(--meter-color); border-radius: 8px; }
+.orders-layout { display: grid; grid-template-columns: minmax(335px, 36%) minmax(0, 1fr); gap: 18px; align-items: start; }
+.orders-list { position: sticky; top: 0; display: flex; flex-direction: column; max-height: max(280px, calc(100dvh - var(--header-height) - 152px)); }
+.orders-rows { overflow-y: auto; min-height: 0; }
+.orders-filters { padding: 0 14px 14px; border-bottom: 1px solid var(--color-edge); }
+.orders-filters:only-child { border: 0; }
+.orders-switch { display: flex; gap: 20px; }
+.orders-page .orders-switch button {
+  color: var(--color-ink-secondary); font-size: 14px; font-weight: 550; min-height: 50px;
+  gap: 6px; position: relative; border-radius: 4px;
+}
+.orders-switch button span {
+  padding: 1px 6px; font-size: 12px; line-height: 18px; border-radius: 6px; background: var(--color-inset);
+}
+.orders-page .orders-switch button:is(:hover, [aria-pressed=true]) { color: var(--color-accent-text); }
+.orders-switch button[aria-pressed=true] span { background: var(--color-accent-soft); }
+.orders-switch button[aria-pressed=true]::after {
+  content: ""; position: absolute; inset: auto 0 3px; height: 2px;
+  background: var(--color-accent); border-radius: 2px;
+}
+.orders-tools { display: flex; gap: 8px; margin-top: 9px; }
+.orders-search, .orders-select {
+  border: 1px solid var(--color-edge-strong); border-radius: var(--radius-xs);
+  min-height: 36px; padding-inline: 9px; color: var(--color-ink-secondary); font-size: 13px;
+}
+.orders-page :is(.orders-search, .orders-select):focus-within { outline: 2px solid var(--color-focus); outline-offset: 1px; }
+.orders-search { flex: 1; min-width: 0; background: var(--color-app); }
+.orders-search input {
+  width: 100%; min-width: 0; flex: 1; background: transparent; color: var(--color-ink);
+  padding: 0; border: none; outline: none; appearance: none;
+}
+.orders-search input::placeholder { font-size: 13px; color: var(--color-ink-tertiary); opacity: 1; }
+.orders-search input::-webkit-search-cancel-button { display: none; }
+.orders-page .orders-clear { width: 28px; height: 30px; margin-inline: -6px; justify-content: center; }
+.orders-clear:hover { color: var(--color-accent-text); }
+.orders-page .orders-select { gap: 6px; position: relative; white-space: nowrap; }
+.orders-select:is(:hover, [data-filtered=true]) { color: var(--color-accent-text); background: var(--color-accent-soft); }
+.orders-select select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; }
+.orders-match { display: block; margin-top: 9px; font-size: 12px; color: var(--color-ink-secondary); }
+.orders-page .order-ticket {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; width: 100%; text-align: start;
+  padding: 16px; color: var(--color-ink); outline-offset: -3px;
+}
+.orders-page .order-ticket + .order-ticket { border-top: 1px solid var(--color-edge); }
+.orders-page .order-ticket:hover { background: var(--color-raised); }
+.orders-page .order-ticket[aria-pressed=true] {
+  background: var(--color-accent-soft); box-shadow: inset 3px 0 var(--color-accent);
+}
+.ticket-name { flex: 1; min-width: 0; }
+.ticket-name strong, .ticket-name small, .ticket-summary {
+  display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.ticket-name strong { font-size: 14px; font-weight: 600; }
+.ticket-name small, .ticket-summary, .ticket-meta { font-size: 12px; color: var(--color-ink-secondary); }
+.ticket-name small { font-family: var(--font-mono); margin-top: 2px; }
+.ticket-summary { font-size: 13px; line-height: 1.65; }
+.ticket-match strong { font-size: 12px; margin-right: 8px; }
+.ticket-match mark { color: var(--color-warning); background: var(--color-warning-soft); font-weight: 600; border-radius: 3px; }
+.orders-page .ticket-meta { gap: 6px 15px; flex-wrap: wrap; }
+.orders-page .ticket-meta > span { gap: 4px; white-space: nowrap; }
+.orders-page :is(.ticket-state, .orders-phase) {
+  display: inline-flex; flex: none; white-space: nowrap; gap: 5px; font-weight: 550; font-size: 12px;
+  min-height: 24px; padding: 2px 9px; border-radius: var(--radius-pill);
+  background: var(--order-bg, var(--color-inset)); color: var(--order-fg, var(--color-ink-secondary));
+}
+.orders-page :is(.ticket-state, .orders-phase)::before {
+  content: ""; width: 6px; height: 6px; background: currentColor; border-radius: 50%;
+}
+.orders-page :is([data-state=execution], [data-state=in_progress], [data-state=verifying]) {
+  --order-bg: var(--color-accent-soft); --order-fg: var(--color-accent-text);
+}
+.order-ticket[aria-pressed=true] .ticket-state:is([data-state=in_progress], [data-state=verifying]) { --order-bg: var(--color-card); }
+.orders-page :is([data-state=awaiting_review], [data-state=waiting], [data-state=ready], [data-state=rework]) {
+  --order-bg: var(--color-warning-soft); --order-fg: var(--color-warning);
+}
+.orders-page :is([data-state=accepted], [data-state=completed]) {
+  --order-bg: var(--color-success-soft); --order-fg: var(--color-success);
+}
+.orders-page [data-state=blocked] { --order-bg: var(--color-danger-soft); --order-fg: var(--color-danger); }
+.orders-empty { padding: 40px 16px; text-align: center; display: grid; justify-items: center; gap: 10px; color: var(--color-ink-secondary); }
+.orders-empty h2 { font-size: 15px; font-weight: 550; color: var(--color-ink); }
+.orders-empty p { font-size: 13px; }
+
+/* The details pane owns the only full-length path, checklist and command lists. */
+.orders-detail { padding: var(--orders-pad); scroll-margin-top: 12px; outline-offset: -2px; }
+.orders-page .orders-back { display: none; }
+.order-heading {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: center;
+  padding-bottom: 16px; border-bottom: 1px solid var(--color-edge);
+}
+.order-identity { min-width: 0; flex: 1; }
+.order-identity > div { flex-wrap: wrap; }
+.order-identity h2 {
+  font-size: 17px; font-weight: 650; display: -webkit-box;
+  -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.order-instance { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.order-identity p {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 3px;
+  font-size: 12px; color: var(--color-ink-secondary);
+}
+.order-identity p > * + *::before { content: "·"; padding-right: 8px; }
+.order-identity code { white-space: nowrap; }
+.order-identity code, .order-section-title code, .order-id code, .order-history code { font: 12px var(--font-mono); }
+.order-section-title { flex-wrap: wrap; margin: 18px 0 8px; font-size: 12px; color: var(--color-ink-secondary); }
+.order-section-title h3 { font-size: 14px; color: var(--color-ink); font-weight: 600; margin-right: auto; }
+.order-section-title span + span { border-left: 1px solid var(--color-edge-strong); padding-left: 8px; }
+.order-issue, .order-previous-error {
+  margin-top: 14px; border-radius: var(--radius-xs); padding: 10px 12px;
+  font-size: 13px; color: var(--color-danger); background: var(--color-danger-soft);
+}
+.order-previous-error { background: var(--color-inset); color: var(--color-ink-secondary); padding: 0 12px; }
+.order-previous-error summary { line-height: 22px; padding-block: 10px; }
+.order-previous-error[open] { padding-bottom: 12px; }
+.order-issue .order-text { margin-top: 5px; }
+.order-read-only, .order-attempt { margin-bottom: 12px; display: block; color: var(--color-ink-secondary); font-size: 13px; }
+.orders-detail .task-content > .agent-message, .order-goal { margin: 0 0 18px; }
+.orders-detail .agent-message { font-size: 14px; }
+.order-goal summary { color: var(--color-accent-text); font-size: 13px; }
+.order-goal summary span { font-size: 14px; line-height: 1.75; color: var(--color-ink); }
+.order-goal b { flex: none; font-weight: 500; margin-left: auto; }
+.order-goal[open] summary :is(span, b:first-of-type), .order-goal:not([open]) b:last-of-type { display: none; }
+.orders-detail .task-fold { border-bottom: 0; }
+.orders-detail .task-fold > summary { gap: 8px; min-height: 48px; }
+.orders-detail .task-fold > summary:hover { color: var(--color-accent-text); }
+.orders-detail .task-fold:not([open]) > summary svg:last-child { transform: none; }
+.orders-detail .task-fold summary span { text-align: end; min-width: 0; max-width: 57%; overflow-wrap: anywhere; }
+.orders-detail .task-fold summary span[data-failed=true] { color: var(--color-danger); }
+.orders-detail .approval-detail-box { margin: 0 0 14px; }
+.orders-detail .order-id { flex-wrap: wrap; gap: 4px 8px; }
+.orders-detail .approval-kv:first-child, .order-permissions { grid-column: 1 / -1; }
+.order-permissions summary { min-height: 36px; padding-block: 8px; color: var(--color-accent-text); }
+.order-permissions details > code { display: block; white-space: pre-wrap; font: 12px/1.75 var(--font-mono); }
+.orders-detail .order-id .orders-link { min-height: 30px; }
+.order-delivery { border-top: 1px solid var(--color-edge); }
+.order-submission > .order-text, .order-submission .order-issue { margin-bottom: 16px; }
+.order-history section { padding: 10px 12px; border-radius: var(--radius-sm); background: var(--color-inset); }
+.order-history section + section { margin-top: 12px; }
+.order-history h4 { font-size: 13px; font-weight: 600; }
+.orders-detail .code-block { max-width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; word-break: normal; }
+
+@container review (max-width: 825px) {
+  .orders-page .page-inner, .orders-layout { gap: 14px; }
+  .orders-layout { grid-template-columns: minmax(0, 1fr); }
+  .orders-list { position: static; max-height: none; }
+  .orders-rows { overflow: visible; }
+  .order-heading { grid-template-columns: auto minmax(0, 1fr); gap: 8px 12px; }
+  .orders-page .orders-back { display: flex; grid-column: 1 / -1; grid-row: 1; justify-self: start; }
+  .orders-page .order-goal > summary, .order-previous-error summary, .order-permissions summary { min-height: 44px; }
+  .orders-page .order-member-log { grid-column: 2; grid-row: 1; justify-self: end; }
+  .orders-toggle { width: 44px; height: 44px; }
+  .orders-overview { gap: 18px; }
+  .orders-page .order-ticket { padding: 13px 15px; gap: 7px; }
+  .orders-page .orders-switch button { min-height: 46px; }
+  .orders-page :is(.orders-select, .orders-search, .orders-clear, .orders-link) { min-height: 44px; }
+  .orders-page .orders-clear { width: 44px; }
+  .orders-search input, .orders-select select { font-size: 16px; }
+}
+@container review (max-width: 620px) {
+  .orders-overview { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .orders-overview-title h1 { font-size: 17px; }
+  .orders-overview-title .orders-link { width: 100%; }
+  .orders-meter b { font-size: 15px; }
+  .orders-meter progress { margin-top: 5px; }
+  .order-heading { gap: 6px 10px; padding-bottom: 12px; }
+  .orders-detail .approval-detail-box { grid-template-columns: minmax(0, 1fr); }
+  .orders-detail .task-fold > summary { gap: 5px; font-size: 13px; }
+  .orders-detail .task-fold summary span { font-size: 12px; max-width: 43%; }
+  .orders-page .order-goal summary { flex-wrap: wrap; gap: 4px; }
+  .order-goal summary span { width: 100%; }
+}
+@container review (max-width: 370px) {
+  .orders-page .page-scroll { padding: 10px; }
+  .orders-page .orders-tools { gap: 6px; }
+  .orders-search input::placeholder { font-size: 12px; }
+  .orders-page .orders-select { padding-inline: 6px; gap: 4px; }
+  .orders-select > svg:first-child { display: none; }
+  .orders-page .ticket-meta { column-gap: 11px; }
+  .orders-page .order-ticket { padding-inline: 12px; }
+  .orders-overview-title { column-gap: 5px; }
+  .orders-page .stage-header { padding-inline: 10px; }
+}
+@media (max-height: 480px) {
+  .orders-list { position: static; max-height: none; }
+  .orders-rows { overflow: visible; }
+}

@@ -7,8 +7,8 @@ import { RoutingFacts } from "./RoutingFacts";
 
 // Match the dispatcher's assignment block, leaving any revision request and
 // the original Markdown (including references inside code blocks) intact.
-export function taskText(detail: ProjectDetailResponse, order: WorkOrder) {
-  const member = detail.brief?.selected_members.find(m => m.instance_id === order.instance_id);
+export function taskText(detail: ProjectDetailResponse, order: WorkOrder, historical = false) {
+  const member = historical ? undefined : detail.brief?.selected_members.find(m => m.instance_id === order.instance_id);
   const spec = detail.specs.find(s => s.version === order.spec_version);
   const source = order.goal.trim();
   const body = spec?.clauses.filter(c => c.owner_instance_id === order.instance_id).map(c => c.details).join("\n").trim();
@@ -35,8 +35,8 @@ export function taskText(detail: ProjectDetailResponse, order: WorkOrder) {
   return lines.slice(start).join("\n").trim() || (rationale && source.startsWith(rationale) ? rationale : source);
 }
 
-export function taskPreview(detail: ProjectDetailResponse, order: WorkOrder) {
-  const lines = taskText(detail, order).split("\n");
+export function taskPreview(detail: ProjectDetailResponse, order: WorkOrder, historical = false) {
+  const lines = taskText(detail, order, historical).split("\n");
   const line = lines.find(s => s.trim() && !/^#{1,6}\s/.test(s)) ?? lines[0];
   return line.replace(/^#{1,6}\s+/, "").replace(/\*\*|`/g, "").trim();
 }
@@ -46,20 +46,26 @@ export function FileList({paths}: {paths: string[]}) {
     <div key={i}><FileCode2 size={14} aria-hidden/><code dir="auto">{path}</code></div>)}</div>;
 }
 
-export function TaskContent({detail, order}: {detail: ProjectDetailResponse; order: WorkOrder}) {
-  const member = detail.brief?.selected_members.find(m => m.instance_id === order.instance_id);
-  const content = taskText(detail, order);
+export function TaskContent({detail, order, orderView}: {
+  detail: ProjectDetailResponse; order: WorkOrder; orderView?: "current" | "history";
+}) {
+  const historical = orderView === "history";
+  const member = historical ? undefined : detail.brief?.selected_members.find(m => m.instance_id === order.instance_id);
+  const content = taskText(detail, order, historical);
   const spec = detail.specs.find(s => s.version === order.spec_version);
   const criteria = new Map(spec?.acceptance_criteria.map(c => [c.id, c.description]));
   const report = detail.view.latest_review;
   const event = routedEvent(detail.events, order);
   const route = event ? routingSummary(event) : null;
   const tier = order.routing_tier && routingTierLabels[order.routing_tier];
-  const checks = new Map(report?.spec_version === order.spec_version && !staleReview(detail) &&
+  const checks = new Map(!historical && report?.spec_version === order.spec_version && !staleReview(detail) &&
     (!report.reviewed_attempts || report.reviewed_attempts[order.order_id] === order.attempt_id)
     ? report.criteria_statuses.map(c => [c.criterion_id, c]) : []);
   return <div className="task-content">
-    <AgentMessage text={content}/>
+    {orderView && (content.length > 165 || content.split("\n").length > 4) ? <details className="order-goal">
+      <summary><span>{taskPreview(detail, order, historical)}</span><b>展开全文</b><b>收起全文</b><ChevronDown size={14} aria-hidden/></summary>
+      <AgentMessage text={content}/>
+    </details> : <AgentMessage text={content}/>}
     {(route || tier || order.routing_reason || order.task_guidance) && <details className="task-fold">
       <summary><Route size={16} aria-hidden/>派工与模型 <span>{route?.label || (tier ? "建议" + tier + "档" : "任务提示")}</span><ChevronDown size={15}/></summary>
       <dl className="approval-detail-box">
@@ -84,8 +90,9 @@ export function TaskContent({detail, order}: {detail: ProjectDetailResponse; ord
     <details className="task-fold">
       <summary><FileCode2 size={16} aria-hidden/>分工与文件范围 <span>{order.write_scope.length ? order.write_scope.length + " 个路径" : "只读"}</span><ChevronDown size={15}/></summary>
       {member?.rationale && content !== member.rationale.trim() && <AgentMessage text={member.rationale}/>}
+      {orderView && !order.write_scope.length && <p className="order-read-only">此工单没有可写入的文件路径。</p>}
       <FileList paths={order.write_scope}/>
-      <code className="task-reference">{order.order_id}</code>
+      {!orderView && <code className="task-reference">{order.order_id}</code>}
     </details>
   </div>;
 }
