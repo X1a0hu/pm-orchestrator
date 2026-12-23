@@ -66,6 +66,14 @@ export function currentOrders(detail: ProjectDetailResponse) {
   return detail.view.work_orders.filter(order => order.spec_version === detail.view.current_spec_version);
 }
 
+// Match the host's verification cursor. A discussion can outlive a page
+// refresh, but it must neither advance QA nor hide a real execution error.
+function verificationBackground(event: ProjectEvent) {
+  const type = event.event_type;
+  return type === "queue.changed" || type.startsWith("conversation.") || type.startsWith("consult.") ||
+    type === "harness.activity" && event.payload.lane === "discussion";
+}
+
 // SSE can deliver the resume and worker events before the corresponding GET.
 // Only follow the uninterrupted start of this exact QA order. A failure,
 // approval or any unfamiliar transition immediately ends the display override.
@@ -77,7 +85,7 @@ function verificationHandoff(events: ProjectEvent[], index: number, qa: WorkOrde
     const event = events[i];
     const {event_type: type, actor, payload} = event;
     if (event.project_id !== qa.project_id) return null;
-    if (isDiscussion(event) || type === "queue.changed") continue;
+    if (verificationBackground(event)) continue;
     if (type === "project.resumed") {
       const ids = payload.order_ids;
       return (i === index || started) && actor === "pm" && payload.phase === "verification" && payload.snapshot === qa.base_snapshot &&
@@ -111,19 +119,18 @@ export function verificationSetup(detail: ProjectDetailResponse | null) {
   if (blocked.length !== 1 || qa.project_id !== detail.view.project_id || qa.role_id !== "qa" || qa.phase !== "verification" ||
       qa.spec_version !== detail.view.current_spec_version || qa.base_snapshot !== detail.view.current_snapshot) return null;
   const events = detail.events ?? [];
-  const last = events.at(-1);
+  let index = events.length - 1;
+  while (index >= 0 && events[index].project_id === qa.project_id && verificationBackground(events[index])) index--;
+  const event = events[index];
+  if (!event || event.project_id !== qa.project_id) return null;
   const marker = detail.verification_preparation;
-  if (marker && last && last.project_id === detail.view.project_id && last.seq === marker.after_seq &&
+  if (marker && event.seq === marker.after_seq &&
       Number.isSafeInteger(marker.after_seq) && Number.isFinite(Date.parse(marker.created_at)) &&
       marker.order_id === qa.order_id && qa.attempt_id && marker.attempt_id === qa.attempt_id &&
       marker.snapshot === qa.base_snapshot && marker.spec_version === qa.spec_version) {
     return {qa, start: marker, comparing: false, label: "正在准备验收", summary: "PM 已收到请求，正在核对验收条件"};
   }
-  let index = events.length - 1;
-  while (index >= 0 && (isDiscussion(events[index]) || events[index].event_type === "queue.changed")) index--;
-  const event = events[index];
-  if (!event) return null;
-  if (event.actor === "pm" && event.project_id === qa.project_id && typeof event.payload.source_run_id === "string" &&
+  if (event.actor === "pm" && typeof event.payload.source_run_id === "string" &&
       event.payload.source_run_id && event.payload.spec_version === qa.spec_version && event.payload.candidate_snapshot === qa.base_snapshot) {
     if (event.event_type === "baseline.recheck_started") return {qa, start: event, comparing: true, label: "基线复测中",
       summary: "正在隔离副本中复测改动前的基线，完成后将继续独立验收"};

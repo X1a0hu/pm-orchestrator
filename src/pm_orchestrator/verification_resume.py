@@ -162,6 +162,17 @@ def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
     return receipts in (['qa.report_retry'], ['qa.regression', 'qa.report_retry'])
 
 
+def _background(event: m.ProjectEvent) -> bool:
+    kind = event.event_type
+    return (kind.startswith(('conversation.', 'consult.')) or kind == 'queue.changed'
+            or kind == 'harness.activity' and event.payload.get('lane') == 'discussion')
+
+
+def verification_cursor(events: list[m.ProjectEvent]) -> int | None:
+    """Follow the last execution event even while a read-only discussion is active."""
+    return next((e.seq for e in reversed(events) if not _background(e)), None)
+
+
 def verification_stop(detail, events, writer, result, qa, grants) -> Literal['launch', 'report'] | None:
     """Each additional attempt must follow a PM resume of just this same verifier."""
     attempts = {g.attempt_id for g in grants}
@@ -175,10 +186,9 @@ def verification_stop(detail, events, writer, result, qa, grants) -> Literal['la
     prior_baselines = {b.run_id for b in detail.baseline_runs if b.spec_version == qa.spec_version}
     segments = [[]]
     for event in events:
-        kind, p = event.event_type, event.payload
-        if (kind.startswith(('conversation.', 'consult.')) or kind == 'queue.changed'
-                or kind == 'harness.activity' and p.get('lane') == 'discussion'):
+        if _background(event):
             continue
+        kind, p = event.event_type, event.payload
         if event.project_id != qa.project_id:
             return None
         if kind in ('baseline.recheck_started', 'baseline.completed', 'baseline.recheck_skipped'):

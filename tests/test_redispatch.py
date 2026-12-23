@@ -26,6 +26,7 @@ from pm_orchestrator import (
 from pm_orchestrator import models as m
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.registry import RoleRegistry
+from pm_orchestrator.verification_resume import verification_cursor
 
 URL = "/api/projects/p"
 
@@ -562,6 +563,14 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     return result
 
 
+def test_verification_cursor_never_skips_execution_errors_or_unknown_events():
+    chat = m.ProjectEvent(seq=3, project_id="p", event_type="conversation.started", actor="pm")
+    assert verification_cursor([chat]) is None
+    for kind in ("work.blocked", "project.error", "project.stopped", "approval.requested", "unfamiliar"):
+        change = m.ProjectEvent(seq=2, project_id="p", actor="system", event_type=kind, payload={"lane": "discussion"})
+        assert verification_cursor([change, chat]) == 2
+
+
 def _check_async_verification_ack(pm, client, monkeypatch, before, action):
     """Hold the worker at submit so both the 202 and a fresh GET see the same preparation."""
     queued = []
@@ -578,6 +587,9 @@ def _check_async_verification_ack(pm, client, monkeypatch, before, action):
     url = URL + "/resume"
     expected = before["view"]["work_orders"][-1]
     original = pm.store.list_events("p")
+    follow_up = m.ProjectEvent(project_id="p", actor="pm", event_type="conversation.completed",
+                               payload={"mode": "chat", "follow_up": True})
+    background = [pm.store.append_event(follow_up)]
     with monkeypatch.context() as patch:
         patch.setattr(server.ProjectJobs, "run", defer)
         patch.setattr(recovery, "resume", changed)
@@ -588,6 +600,14 @@ def _check_async_verification_ack(pm, client, monkeypatch, before, action):
         assert marker["created_at"] and marker["after_seq"] == original[-1].seq
         assert marker["order_id"] == expected["order_id"] and marker["attempt_id"] == expected["attempt_id"]
         assert marker["spec_version"] == expected["spec_version"] and marker["snapshot"] == expected["base_snapshot"]
+        for actor, kind, payload in [
+            ("pm", "conversation.started", {"mode": "chat", "follow_up": True}),
+            ("qa", "consult.started", {}),
+            ("consult:qa", "harness.activity", {"lane": "discussion"}),
+            ("system", "queue.changed", {"action": "cancel", "queued_id": "q" * 16}),
+        ]:
+            event = m.ProjectEvent(project_id="p", actor=actor, event_type=kind, payload=payload)
+            background.append(pm.store.append_event(event))
         for detail in (admitted, client.get(URL).raise_for_status().json()):
             assert detail["executing"] and detail["verification_preparation"] == marker
             assert not detail["resume_available"] and "verification_resume" not in detail
@@ -598,7 +618,7 @@ def _check_async_verification_ack(pm, client, monkeypatch, before, action):
     after = client.get(URL).raise_for_status().json()
     assert "verification_preparation" not in after and not after["executing"]
     assert before["verification_resume"] == after["verification_resume"]
-    assert pm.store.list_events("p") == original
+    assert pm.store.list_events("p") == original + background
 
 
 def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):

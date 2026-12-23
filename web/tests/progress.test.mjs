@@ -101,6 +101,25 @@ test("an admitted resume starts at acknowledgement without reusing earlier activ
   assert.equal(executionProgress(detail).stage, "正在复测改动前的基线");
 });
 
+test("follow-up messages and queue updates leave preparation intact until the next execution event", () => {
+  const detail = admitted();
+  let seq = detail.verification_preparation.after_seq;
+  for (const item of [event("conversation.started"), event("consult.started", "qa"),
+    event("harness.activity", "consult:qa", {lane: "discussion"}), event("queue.changed", "system")]) {
+    detail.events.push({...item, seq: ++seq, project_id: "p"});
+    const progress = executionProgress(detail);
+    assert.equal(progress.stage, "正在准备验收");
+    assert.equal(progress.start, detail.verification_preparation);
+    assert.equal(progress.blocked, 0);
+    assert.equal(progress.last, undefined);
+  }
+  for (const change of [event("project.error", "system", {lane: "discussion"}), event("work.blocked", "consult:qa"),
+    event("harness.activity", "qa", {lane: "execution"}), event("approval.requested"), event("unknown")]) {
+    const events = [...detail.events, {...change, seq: seq + 1, project_id: "p"}];
+    assert.equal(executionProgress({...detail, events}).blocked, 1);
+  }
+});
+
 test("a mismatched, expired or completed acknowledgement cannot mask an actual problem", () => {
   for (const change of [
     d => {d.executing = false;}, d => {d.candidate_changed = true;}, d => {d.view.pending_approvals = [{}];},
@@ -161,7 +180,8 @@ test("only a matching baseline result can bridge the final eligibility check bef
 test("a live baseline comparison starts a new timer and retains the old QA block only as history", () => {
   const detail = comparison();
   const started = detail.events.at(-1);
-  detail.events.push(event("queue.changed"), event("conversation.started"), event("harness.activity", "pm", {lane: "discussion"}));
+  detail.events.push(...[event("queue.changed"), event("conversation.started"), event("harness.activity", "pm", {lane: "discussion"})]
+    .map(item => ({...item, project_id: "p"})));
   assert.equal(verificationSetup(detail).qa, detail.view.work_orders[2]);
   const progress = executionProgress(detail);
   assert.equal(progress.start, started);

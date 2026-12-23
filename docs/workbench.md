@@ -145,7 +145,7 @@ Codex / Antigravity 单次调用默认连续 5 分钟无有效活动或累计 30
 
 **已启用自动交付的工作区在验收和自动测试通过后会部署并推送。**
 
-会话详情中的 `verification_resume.reason` 为 `report` 时表示报告无效，省略或为 `launch` 时表示启动失败。调用 `POST /api/projects/{id}/resume` 时，带上请求头 `X-PM-Session-Created-At`（会话的 `created_at`）和请求体 `{"verification_key":"…"}`（`verification_resume.key`）。异步受理后，`verification_preparation` 仅用于展示首条进度到达前的状态。文件、模型、模块开关或交付设置变化后，重新读取会话并核对。旧确认不能重复提交。
+会话详情中的 `verification_resume.reason` 为 `report` 时表示报告无效，省略或为 `launch` 时表示启动失败。调用 `POST /api/projects/{id}/resume` 时，带上请求头 `X-PM-Session-Created-At`（会话的 `created_at`）和请求体 `{"verification_key":"…"}`（`verification_resume.key`）。异步受理后，`verification_preparation` 仅用于展示首条执行进度到达前的状态。并发追问和队列消息不会改变验收进度。文件、模型、模块开关或交付设置变化后，重新读取会话并核对。旧确认不能重复提交。
 
 ### 其他断点和排队消息
 

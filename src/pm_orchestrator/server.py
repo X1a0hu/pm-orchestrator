@@ -56,6 +56,7 @@ from pm_orchestrator.project_session import WorkspacePathError, WorkspacePaths, 
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.state import QueueChangedError, StateStore
 from pm_orchestrator.verification import plan_warnings
+from pm_orchestrator.verification_resume import verification_cursor
 from pm_orchestrator.workspace import WorkspaceManager, _opaque_path
 from pm_orchestrator.workspace_catalog import has_database, list_workspaces
 from pm_orchestrator.workspace_history import load_selection, recent_with, resolve_saved, save_selection, valid_paths
@@ -341,7 +342,7 @@ class ProjectJobs:
         if detail.executing and detail.view.status == 'blocked':
             with self.guard:
                 marker = self._preparing.get(pid)
-            if marker and detail.events and detail.events[-1].seq == marker.after_seq:
+            if marker and verification_cursor(detail.events) == marker.after_seq:
                 detail.verification_preparation = marker
         return detail
 
@@ -419,10 +420,11 @@ class ProjectJobs:
             if verification and lane == 'execution' and placeholder and placeholder.events:
                 qa = next((o for o in placeholder.view.work_orders if o.order_id in placeholder.current_order_ids
                            and o.role_id == 'qa' and o.status == 'blocked' and o.attempt_id), None)
-                if qa:
+                cursor = verification_cursor(placeholder.events)
+                if qa and cursor is not None:
                     marker = m.VerificationPreparation(
                         order_id=qa.order_id, attempt_id=qa.attempt_id, spec_version=qa.spec_version,
-                        snapshot=qa.base_snapshot, after_seq=placeholder.events[-1].seq)
+                        snapshot=qa.base_snapshot, after_seq=cursor)
                     with self.guard:
                         self._preparing[pid] = marker
                     placeholder.verification_preparation = marker
