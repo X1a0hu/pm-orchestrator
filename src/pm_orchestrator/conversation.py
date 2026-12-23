@@ -802,7 +802,8 @@ def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
                 if attempt and issues and set(issues) <= {'tools', 'environment'}:
                     repaired = dispatch.sandbox_assignment(pm, brief, plan, inventory)
                     if repaired and not dispatch.intake_issues(pm, repaired, plan, inventory):
-                        pm._event(pid, 'team.sandboxed', issues=issues, files=len(repaired.selected_members[0].write_scope))
+                        pm._event(pid, 'team.sandboxed', issues=issues,
+                                  files=sum(len(a.write_scope) for a in repaired.selected_members))
                         pm._message(pid, 'status', 'PM 已修正派工。成员可在隔离副本中编辑已确认的现有文件，'
                                     '自测仅在沙盒运行，写回前由宿主核对改动。')
                         brief, issues = repaired, []

@@ -71,9 +71,21 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
     This is a new, host-checked proposal for known existing targets, never a
     change to an approved preview, work order, operation or running lease.
     """
-    if plan.dispatch_preview or len(brief.selected_members) != 1:
+    members = list(brief.selected_members)
+    writers = [i for i, actor in enumerate(members) if actor.role_id != 'qa']
+    if plan.dispatch_preview or len(writers) != 1 or len(members) > 2:
         return None
-    member = brief.selected_members[0]
+    index, = writers
+    # _prepare_team may have attached an independent verifier. Preserve it
+    # in place, including its route, checks and scope. Never repair two writers.
+    if len(members) == 2:
+        qa = members[1 - index]
+        if (not pm.features.qa_enabled or not pm.features.work_orders_enabled
+                or not _is_verifier(pm.registry.get(qa.role_id)) or qa.write_scope or qa.deliverable_owner_for
+                or not qa.allowed_tools or set(qa.allowed_tools) - _READ - {'run_command'}
+                or qa.allowed_environments != ['isolated']):
+            return None
+    member = members[index]
     tools = set(member.allowed_tools or [])
     if (member.role_id not in {'implementer', 'ui'} or member.read_only
             or 'read_file' not in tools or not {'apply_patch', 'edit_file'}.intersection(tools)
@@ -116,13 +128,13 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
                 if re.search(r'(?m)^\s*(?:import|export)\s', text):
                     command = f'node --input-type=module --check < {target}'
             checks.append(command)
-    replacement = member.model_copy(update={
+    members[index] = member.model_copy(update={
         'allowed_tools': list(dict.fromkeys('edit_file' if name == 'apply_patch' else name
                                             for name in member.allowed_tools)),
         'allowed_environments': ['isolated'],
         'allowed_commands': checks,
     })
-    return brief.model_copy(update={'selected_members': [replacement]})
+    return brief.model_copy(update={'selected_members': members})
 
 
 def _candidate_targets(left: list[str], right: list[str] | None) -> list[str]:

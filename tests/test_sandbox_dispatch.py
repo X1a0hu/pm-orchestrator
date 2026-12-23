@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 from pm_orchestrator import (
     conversation,
+    cross_review,
     dispatch,
     harnesses,
     recovery,
@@ -28,6 +29,7 @@ SCRIPTS = [f"src/web/{name}.js" for name in ("app", "planner", "itinerary", "ser
 TESTS = ["tests/test_workbench.py", "tests/test_web.py"]
 FILES = ["src/web/index.html", "src/web/styles.css", "src/web/credits.html", *SCRIPTS, *TESTS]
 CHECKS = [*(f"node --check {p}" for p in SCRIPTS), *(f"python -m pytest -q {p}" for p in TESTS)]
+WITH_QA = FeatureSettings(qa_enabled=True, work_orders_enabled=True)
 
 
 def proposal(**changes):
@@ -52,7 +54,7 @@ def proposal(**changes):
 
 
 @pytest.fixture
-def sandbox(tmp_path, monkeypatch):
+def sandbox(tmp_path, monkeypatch, request):
     for path in FILES:
         target = tmp_path / path
         target.parent.mkdir(exist_ok=True, parents=True)
@@ -68,7 +70,7 @@ def sandbox(tmp_path, monkeypatch):
     (tmp_path / "other.txt").write_text("unchanged")
     (tmp_path / ".env").write_text("PRIVATE=hidden")
     config = m.ProjectHarnessConfig(default_backend="codex", default_model="writer")
-    pm = create_orchestrator(tmp_path, harness_config=config, features=FeatureSettings())
+    pm = create_orchestrator(tmp_path, harness_config=config, features=getattr(request, "param", FeatureSettings()))
     monkeypatch.setattr(harnesses, "codex_sandbox", lambda: True)
     plan = m.DraftPlan(
         revision=1, token="t", snapshot=pm.workspace.compute_snapshot(), content="edit", write_scope=FILES
@@ -150,6 +152,109 @@ def test_redispatch_before_execution_in_one_confirmed_batch(sandbox, tmp_path, m
         c.snapshot_hash == detail.view.current_snapshot and c.sandboxed for c in delivery.self_check_commands
     )
     assert detail.view.status == "completed" and detail.view.code_accepted
+
+
+@pytest.mark.parametrize("sandbox", [WITH_QA], indirect=True)
+@pytest.mark.parametrize("qa_first", [False, True])
+def test_one_writer_repaired_with_independent_qa_unchanged(sandbox, qa_first, monkeypatch):
+    pm, plan = sandbox
+    attempts, planned = [], []
+
+    def intake(**kwargs):
+        brief = proposal()
+        brief.change_intent = m.ChangeIntent.REFACTOR
+        brief.risk_signals = [m.RiskCategory.CORE_FLOW]
+        if qa_first:
+            assert conversation._prepare_team(pm.registry, brief, pm.features)
+            brief.selected_members.reverse()
+        attempts.append(brief)
+        return brief
+
+    def plan_team(brief, *, direct_spec, **kwargs):
+        assert direct_spec is None
+        planned.append(brief)
+
+    monkeypatch.setattr(pm.runner, "run_pm_intake", intake)
+    monkeypatch.setattr(pm, "_plan_and_execute", plan_team)
+    conversation.execute(pm, "p", plan)
+    assert len(attempts) == 2 and len(planned) == 1
+    brief = planned[0]
+    assert brief.change_intent == m.ChangeIntent.REFACTOR and brief.risk_signals == [m.RiskCategory.CORE_FLOW]
+    assert [a.instance_id for a in brief.selected_members] == (["qa", "dev"] if qa_first else ["dev", "qa"])
+    dev, qa = sorted(brief.selected_members, key=lambda member: member.role_id)
+    assert qa == attempts[0].selected_members[0 if qa_first else 1] and qa.review_focus == ["A"]
+    assert "edit_file" in dev.allowed_tools and "write_file" not in dev.allowed_tools
+    assert dev.write_scope == FILES and dev.allowed_environments == ["isolated"]
+    event, = [e for e in pm.store.list_events("p") if e.event_type == "team.sandboxed"]
+    assert event.payload["files"] == len(FILES) and not pm.store.list_grants("p")
+
+
+@pytest.mark.parametrize("sandbox", [WITH_QA], indirect=True)
+@pytest.mark.parametrize("extra", [
+    {"allowed_tools": None}, {"allowed_tools": ["read_file", "write_file"]}, {"write_scope": ["tests/**"]},
+    {"allowed_environments": ["production"]}, {"role_id": "implementer"}, {"deliverable_owner_for": ["A"]},
+])
+def test_sandbox_repair_rejects_other_writers_and_ambiguous_qa(sandbox, extra):
+    pm, plan = sandbox
+    brief = proposal()
+    assert conversation._prepare_team(pm.registry, brief, pm.features)
+    brief.selected_members[1] = brief.selected_members[1].model_copy(update=extra)
+    assert dispatch.sandbox_assignment(pm, brief, plan, set(FILES)) is None
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node needed for real ES module checks")
+@pytest.mark.parametrize("reviewer,passing", [("reader", True), ("author", True), ("reader", False)])
+def test_automatic_repair_still_requires_independent_passing_qa(tmp_path, monkeypatch, reviewer, passing):
+    from test_cross_review import Team
+
+    label, js = "src/label.txt", "src/app.js"
+    (tmp_path / "src").mkdir()
+    (tmp_path / label).write_text("submit\n")
+    (tmp_path / js).write_text('export const title = "label";\n')
+    config = m.ProjectHarnessConfig(default_backend="codex", default_model="author",
+        role_bindings={"qa": {"backend": "custom_api", "model": reviewer}})
+    team = Team(commands=["test -s src/label.txt" if passing else "test -s src/missing.txt"])
+    pm = create_orchestrator(tmp_path, llm=team, harness_config=config, features=WITH_QA)
+    plan = m.DraftPlan(revision=1, token="t", snapshot=pm.workspace.compute_snapshot(), content="edit",
+                       write_scope=[label, js])
+
+    def intake(**kwargs):
+        brief = proposal(read_scope=[label, js], write_scope=[label, js], allowed_commands=[f"node --check {js}"])
+        brief.acceptance_criteria[0].verifiable_by = "qa"
+        return brief
+
+    def invoke(self, root, messages, schema, writable):
+        assert self.actor == "dev" and writable
+        cross_review.observe_model("author")
+        (root / label).write_text("save\n")
+        return schema(summary="edited", criteria_claimed=["A"], requested_operations=[{
+            "tool_name": "run_command", "operation": f"node --input-type=module --check < {js}",
+            "target_environment": "isolated", "criteria_ids": ["A"], "diff_summary": "label",
+            "impact": "test", "rollback_plan": "discard",
+        }])
+
+    monkeypatch.setattr(pm.runner, "run_pm_intake", intake)
+    monkeypatch.setattr(harnesses, "codex_sandbox", lambda: True)
+    monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
+    with pm.store as store:
+        store.create_project("p", "edit", plan.snapshot, workspace_path=str(tmp_path), harness_config=config)
+        store.save_workflow("p", m.Workflow(mode="plan", revision=1, plan=plan))
+        conversation.confirm_plan(store, "p", plan)
+        conversation.execute(pm, "p", plan)
+        detail = store.get_project_detail("p")
+    pm.runner.close()
+    assert sum(e.event_type == "team.sandboxed" for e in detail.events) == 1
+    assert (tmp_path / label).read_text() == "save\n"
+    assert all(g.revoked_at and (g.role_id == "implementer" or not g.write_scope) for g in detail.grants)
+    assert detail.view.code_accepted == (reviewer != "author" and passing)
+    if reviewer == "author":
+        assert not team.calls and "独立模型" in detail.view.latest_review.summary
+    else:
+        assert team.calls == [("qa", reviewer), ("final", reviewer)]
+        receipt, = next(d.self_check_commands for d in detail.deliverables if d.role_id == "qa")
+        assert receipt.sandboxed and receipt.exit_code == (0 if passing else 1)
+        if passing:
+            assert detail.view.latest_review.criteria_statuses[0].assurance == "independent"
 
 
 @pytest.mark.parametrize(
