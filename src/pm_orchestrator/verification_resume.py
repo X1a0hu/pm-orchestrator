@@ -5,6 +5,7 @@ from typing import Literal
 from pm_orchestrator import models as m
 from pm_orchestrator.cross_review import Authors
 from pm_orchestrator.harnesses import preset_effort
+from pm_orchestrator.interfaces import InvalidQAReport
 from pm_orchestrator.rework import matches_closed_grant
 
 
@@ -112,9 +113,11 @@ def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
     # Current records have a typed failure from the validator, emitted only
     # after a second failed response on an unchanged, read-only copy.
     if (failure != rest[-1] or data.get('failure_kind') != 'qa_report_invalid' or data.get('transient') is not True
+            or qa.blocked_reason != InvalidQAReport.reason
             or data.get('snapshot') != qa.base_snapshot or data.get('attempt_id') != qa.attempt_id):
         return False
     receipts = []
+    commands = []
     for event in rest[:-1]:
         p = event.payload
         if event.actor != qa.instance_id:
@@ -139,10 +142,20 @@ def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
             return False
         elif event.event_type == 'qa.regression':
             checks = p.get('checks')
-            if (not isinstance(checks, list) or not checks or p.get('unavailable') != []
-                    or any(not isinstance(c, dict) or c.get('exit_code') != 0 or c.get('sandboxed') is not True
+            contract = detail.specs[-1].preservation_contract
+            if (event is not rest[0] or not isinstance(checks, list) or not checks or p.get('unavailable') != []
+                    or not contract or 'run_command' not in qa.allowed_tools or qa.read_scope is not None
+                    or any(not isinstance(c, dict) or not isinstance(c.get('command'), str)
+                           or c['command'] not in contract.regression_checks
+                           or (qa.allowed_commands is not None and c['command'] not in qa.allowed_commands)
+                           or type(c.get('exit_code')) is not int or c['exit_code'] != 0 or c.get('sandboxed') is not True
                            or c.get('verification_eligible') is not True for c in checks)):
                 return False
+            commands = [c['command'] for c in checks]
+        elif event.event_type == 'qa.report_retry' and (
+                p.get('host_commands') != commands or p.get('checks_unavailable') is not False
+                or len(commands) != len(set(commands))):
+            return False
         receipts.append(event.event_type)
     if receipts and receipts[-1] == 'model.observed':
         receipts.pop()

@@ -646,6 +646,10 @@ def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
     assert raw.events[-1].payload["diagnostic"] == "extra_forbidden"
     assert not recovery.resume_orders(raw, snapshot)
     for edit in [
+        lambda d: d.events[-1].payload.pop("failure_kind"),
+        lambda d: d.events[-1].payload.update(failure_kind="other"),
+        lambda d: next(e for e in d.events if e.event_type == "qa.report_retry").payload.update(host_commands=["other"]),
+        lambda d: next(e for e in d.events if e.event_type == "qa.report_retry").payload.update(checks_unavailable=True),
         lambda d: d.events[-1].payload.update(attempt_id="other"),
         lambda d: d.events[-1].payload.update(snapshot="other"),
         lambda d: d.events[-1].payload.update(transient=False),
@@ -655,7 +659,43 @@ def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
         altered = raw.model_copy(deep=True)
         edit(altered)
         assert not recovery.resolve_resume(altered, pm.workspace, snapshot=snapshot, features=WITH_QA), edit
+    _check_report_receipts(pm, raw, snapshot)
     return missing
+
+
+def _check_report_receipts(pm, raw, snapshot):
+    # Replay a read-only verifier whose host ran a signed command before its
+    # first response. The retry's command list binds the diagnostic receipt.
+    detail = raw.model_copy(deep=True)
+    qa = detail.view.work_orders[-1]
+    command = "python -m pytest -q " + TESTS[0]
+    contract = detail.specs[-1].preservation_contract
+    contract.baseline_checks = contract.regression_checks = [command]
+    routed = next(e for e in detail.events if e.event_type == "work.routed" and e.payload["attempt_id"] == qa.attempt_id)
+    retry = next(e for e in detail.events if e.event_type == "qa.report_retry")
+    retry.payload.update(host_commands=[command])
+    check = {"command": command, "exit_code": 0, "sandboxed": True, "verification_eligible": True}
+    receipt = m.ProjectEvent(project_id="p", actor=qa.instance_id, event_type="qa.regression", seq=routed.seq + 1,
+        payload={"order_id": qa.order_id, "attempt_id": qa.attempt_id, "snapshot": snapshot,
+                 "checks": [check], "unavailable": []})
+    position = detail.events.index(routed) + 1
+    for event in detail.events[position:]:
+        event.seq += 1
+    detail.events.insert(position, receipt)
+
+    def offer():
+        return recovery.resolve_resume(detail, pm.workspace, snapshot=snapshot, features=WITH_QA)
+
+    assert offer().verification.reason == "report"
+    for changed in [{"exit_code": 1}, {"exit_code": False}, {"sandboxed": False},
+                    {"verification_eligible": False}, {"command": "other"}]:
+        receipt.payload["checks"] = [check | changed]
+        assert not offer(), changed
+    receipt.payload["checks"] = [check]
+    receipt.payload["unavailable"] = ["missing"]
+    assert not offer()
+    detail.events.pop(position)
+    assert not offer()
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")

@@ -13,6 +13,23 @@ class Reply(BaseModel):
     ok: bool
 
 
+def test_readonly_report_accepts_one_answer_with_a_fence_but_never_picks_between_two():
+    def parse(raw):
+        return h._validated_output(raw, h._ExternalExecutionReport, "antigravity", readonly=True)
+
+    good = json.dumps({"summary": "{} [sample]", "criteria_claimed": ["A"], "verification_passed": True})
+    bad = json.dumps({"summary": "private", "verification_passed": False})
+    assert parse(good).verification_passed
+    assert not parse("检查结果\n```json\n" + bad + "\n```").verification_passed
+    for output in ["", good + bad, bad + good, good + "\n```json\n" + bad + "\n```",
+                   "```json\n" + good + "\n```\n" + bad, "[" + good + "]", good + "{",
+                   '{"summary":"private","verification_passed":false,"verification_passed":true}',
+                   '{"summary":"private","unknown":{"same":1,"same":2}}']:
+        with pytest.raises(h._InvalidOutput) as exc:
+            parse(output)
+        assert exc.value.diagnostic == "json_invalid" and "private" not in str(exc.value)
+
+
 CLI = r'''
 import json, os, sys, time
 from pathlib import Path

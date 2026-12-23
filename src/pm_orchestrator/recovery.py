@@ -18,7 +18,7 @@ from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.handoff import resumable_request
 from pm_orchestrator.harness_rpc import HarnessTimeout
 from pm_orchestrator.harnesses import check_review_backends, selected_backend
-from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
+from pm_orchestrator.interfaces import InvalidQAReport, OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.spec_review import review_targets, saved_disputes
 from pm_orchestrator.qa_recheck import QARecheck, ValidatedRecheck, _ReviewIdentity as _ReviewIdentity, validate_recheck
 from pm_orchestrator.rework import (
@@ -450,7 +450,9 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
             continue
         if (order.status != m.WorkOrderStatus.BLOCKED or not failure or failure.seq <= start.seq
                 or failure.actor != order.instance_id or failure.payload.get("reason") != order.blocked_reason
-                or failure.payload.get("failure_kind") == "qa_report_invalid"):
+                # A damaged or incomplete report checkpoint must never fall
+                # back to a generic, unkeyed retry of the original assignment.
+                or failure.payload.get("failure_kind") == "qa_report_invalid" or order.blocked_reason == InvalidQAReport.reason):
             return []
         # Earlier releases did not record a typed timeout. Only accept the exact
         # staging-runner interruption, never a partial match on user or tool text.

@@ -607,6 +607,15 @@ class StagingWorkspace:
             self.temp.cleanup()
             raise
 
+    def check_unchanged(self) -> None:
+        remaining = self.staging_before.copy()
+        for name, path, _ in _files(self.root, reject=True):
+            with path.open("rb") as stream:
+                if hashlib.file_digest(stream, "sha256").hexdigest() != remaining.pop(name, None):
+                    raise PolicyViolationError("Read-only call modified staging")
+        if remaining:
+            raise PolicyViolationError("Read-only call deleted files")
+
     def __exit__(self, *args):
         self.temp.cleanup()
 
@@ -775,10 +784,29 @@ class _InvalidOutput(OrchestratorError):
         super().__init__(f"{backend}: 无法读取有效的 {schema.__name__} 输出")
 
 
-def _validated_output(raw, schema, backend):
+def _single_execution_json(raw: str) -> str:
+    """Allow prose or a fence around one answer, never select one of two reports."""
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("Duplicate field in report")
+        return fields
+
+    start = re.search(r"[\[{]", raw)
+    if not start or start[0] != "{":
+        raise ValueError("Expected a single report")
+    _, end = json.JSONDecoder(object_pairs_hook=unique_fields).raw_decode(raw, start.start())
+    if re.search(r"[\[{}\]]", raw[end:]):
+        raise ValueError("Ambiguous execution report")
+    return raw[start.start():end]
+
+
+def _validated_output(raw, schema, backend, *, readonly=False):
     try:
+        if readonly and schema is _ExternalExecutionReport:
+            raw = _single_execution_json(raw)
         return _structured(raw, schema)
-    except (ValueError, KeyError, TypeError) as exc:
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise _InvalidOutput(backend, schema, exc) from None
 
 
@@ -873,11 +901,7 @@ class _ExternalRunner(AgentRunner):
     def complete_json(self, messages, schema, **kwargs):
         with (nullcontext(self.readonly_stage) if self.readonly_stage else StagingWorkspace(self.workspace, self.read_scope)) as stage:
             result = self._invoke(stage.root, messages, schema, False)
-            for name, path, _ in _files(stage.root, reject=True):
-                if hashlib.sha256(path.read_bytes()).hexdigest() != stage.staging_before.pop(name, None):
-                    raise PolicyViolationError("Read-only call modified staging")
-            if stage.staging_before:
-                raise PolicyViolationError("Read-only call deleted files")
+            stage.check_unchanged()
             return result
 
     def _invoke(self, root, messages, schema, writable, *, lease=None, images=(), budget_end=None):
@@ -1013,7 +1037,7 @@ class _ExternalRunner(AgentRunner):
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
             else:
-                return _validated_output(raw, schema, self.backend)
+                return _validated_output(raw, schema, self.backend, readonly=not writable)
         elif self.backend == HarnessBackend.ANTIGRAVITY:
             activity("turn.started", channel="sdk")
         if images:
@@ -1037,7 +1061,8 @@ class _ExternalRunner(AgentRunner):
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > _OUTPUT_LIMIT:
                         raise OrchestratorError("Invalid Codex output file")
                     result = output.read_text()
-                return _validated_output(result if isinstance(result, str) else _json(result), schema, self.backend)
+                return _validated_output(result if isinstance(result, str) else _json(result), schema, self.backend,
+                                         readonly=not writable)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
 
@@ -1128,16 +1153,15 @@ class _ExternalRunner(AgentRunner):
         def unchanged():
             checkpoint()
             self._check_grant(order)
-            # This branch requires a grant with no write scope. PromotionGate
-            # rejects any edits to the copy and cannot promote them.
-            PromotionGate.promote(stage.root, stage.staging_before, self.workspace, {}, order, spec, phase)
+            stage.check_unchanged()
             if self.workspace.compute_snapshot() != order.base_snapshot:
                 raise CandidateChangedError("QA 报告生成期间候选已变化，已停止重试")
 
         unchanged()
         if self.event_sink:
             self.event_sink("qa.report_retry", order.instance_id, {"order_id": order.order_id,
-                "attempt_id": order.attempt_id, "snapshot": order.base_snapshot, "diagnostic": diagnostic})
+                "attempt_id": order.attempt_id, "snapshot": order.base_snapshot, "diagnostic": diagnostic,
+                "host_commands": [c.command for c in regression or []], "checks_unavailable": bool(unavailable)})
         # One fresh read-only request. Never feed the rejected response back to
         # the model or repeat host checks, operations or an interrupted turn.
         correction = ("\n上次报告没有通过格式校验（" + diagnostic + "）。请依据同一份已提供的材料重报。"
