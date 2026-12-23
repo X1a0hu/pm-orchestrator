@@ -765,6 +765,7 @@ def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
     files = pm.workspace.list_files()
     inventory = set(files)
     risks: list[m.RiskCategory] = []
+    previous_issues: list[str] = []
     refactor = False
     if resume_dispatch:
         previous = next((e.payload for e in reversed(pm.store.list_events(pid))
@@ -772,14 +773,14 @@ def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
                          and e.payload.get('token') == plan.token), {})
         risks = [m.RiskCategory(r) for r in previous.get('risks', [])]
         refactor = previous.get('refactor', False)
-        if feedback := ''.join(dispatch.INTAKE_FEEDBACK.get(code, '') for code in previous.get('issues', [])):
+        previous_issues = [code for code in previous.get('issues', []) if code in dispatch.INTAKE_FEEDBACK]
+        if feedback := ''.join(dispatch.INTAKE_FEEDBACK[code] for code in previous_issues):
             request += '\n上次派工暂停，继续核对分工。' + feedback
 
     def pause(issues):
         pm._event(pid, 'plan.dispatch_interrupted', features=features.model_dump(), token=plan.token,
                   issues=issues, risks=list(dict.fromkeys(risks)), refactor=refactor)
 
-    previous_issues: list[str] = []
     for attempt in range(2):
         try:
             checkpoint()
@@ -798,7 +799,7 @@ def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
             refactor |= brief.change_intent == m.ChangeIntent.REFACTOR
             if _prepare_team(pm.registry, brief, features):
                 issues = dispatch.intake_issues(pm, brief, plan, inventory)
-                if previous_issues and issues and set(issues) <= {'tools', 'environment'}:
+                if attempt and issues and set(issues) <= {'tools', 'environment'}:
                     repaired = dispatch.sandbox_assignment(pm, brief, plan, inventory)
                     if repaired and not dispatch.intake_issues(pm, repaired, plan, inventory):
                         pm._event(pid, 'team.sandboxed', issues=issues, files=len(repaired.selected_members[0].write_scope))

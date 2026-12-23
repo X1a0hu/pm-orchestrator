@@ -20,6 +20,7 @@ from pm_orchestrator import (
 from pm_orchestrator import models as m
 from pm_orchestrator.agent_runner import _role_catalog
 from pm_orchestrator.features import FeatureSettings
+from pm_orchestrator.harness_rpc import HarnessTimeout
 from pm_orchestrator.interfaces import WorkspaceChangedError
 from pm_orchestrator.orchestrator import create_orchestrator
 
@@ -227,6 +228,7 @@ def test_policy_cannot_be_overridden_by_native_tool_alias(sandbox):
         (["other.txt"], None, "scope"),
         (["src/web/app.js", "other.txt"], None, "scope"),
         (["src/web/new.js"], None, "create"),
+        (["src/web/new.js"], ["src/web/*.js"], "create"),
         (["src/web/../bad"], None, "scope"),
     ],
 )
@@ -238,6 +240,49 @@ def test_scope_preflight_under_confirmation_globs(sandbox, scope, visible, issue
         allowed_tools=["read_file", "edit_file", "run_command"], allowed_commands=None,
     )
     assert dispatch.intake_issues(pm, assignment, draft, set(pm.workspace.list_files())) == ([issue] if issue else [])
+
+
+@pytest.mark.parametrize(
+    "read_scope,expected",
+    [(["src/web/*.js"], []), (["src/web/new.??"], []), (["src/*.js"], ["scope"]), (["tests/**"], ["scope"])],
+)
+def test_new_file_must_match_candidate_read_scope(sandbox, read_scope, expected):
+    pm, plan = sandbox
+    target = "src/web/new.js"
+    draft = plan.model_copy(update={"write_scope": [target]})
+    assignment = proposal(
+        write_scope=[target], read_scope=read_scope, allowed_environments=["isolated"],
+        allowed_tools=["read_file", "write_file", "run_command"], allowed_commands=None,
+    )
+    original = assignment.model_copy(deep=True)
+    assert dispatch.intake_issues(pm, assignment, draft, set(pm.workspace.list_files())) == expected
+    assert assignment == original and draft.write_scope == [target]
+
+
+def test_timeout_on_first_resumed_selection_keeps_feedback_and_retry_budget(sandbox, monkeypatch):
+    pm, plan = sandbox
+    attempts = []
+
+    def intake(**kwargs):
+        attempts.append(kwargs["user_request"])
+        if len(attempts) == 3:
+            raise HarnessTimeout("codex", "idle", True)
+        if len(attempts) == 4:
+            return proposal()
+        return proposal(allowed_tools=[])
+
+    monkeypatch.setattr(pm.runner, "run_pm_intake", intake)
+    monkeypatch.setattr(pm.runner, "run_member_execution", lambda **kw: pytest.fail("unexpected launch"))
+    conversation.execute(pm, "p", plan)
+    with pytest.raises(HarnessTimeout):
+        recovery.resume(pm, "p")
+    pauses = [e.payload for e in pm.store.list_events("p") if e.event_type == "plan.dispatch_interrupted"]
+    assert len(pauses) == 2 and pauses[0]["issues"] == pauses[1]["issues"] and "tools" in pauses[1]["issues"]
+    pm.store.update_project_status("p", status="blocked", code_accepted=False)
+    recovery.resume(pm, "p")
+    assert len(attempts) == 5 and "edit_file" in attempts[2] and attempts[2] == attempts[3]
+    assert not pm.store.list_work_orders("p") and not pm.store.list_grants("p")
+    assert sum(e.event_type == "plan.confirmed" for e in pm.store.list_events("p")) == 1
 
 
 def test_resume_rechecks_plan_once_and_keeps_risk_from_first_selection(sandbox, monkeypatch):

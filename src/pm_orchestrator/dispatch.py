@@ -125,20 +125,27 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
     return brief.model_copy(update={'selected_members': [replacement]})
 
 
-def _scope_issue(scope, read_scope, approved, files, tools):
-    """Check feasibility, without changing the scope enforced on actual writes."""
-    # A broad role default can be used for a concrete file in the approved plan.
-    shared = _shared_read_scope(scope, approved)
-    for rules, other in ((scope, approved), (approved, scope)):
+def _candidate_targets(left: list[str], right: list[str] | None) -> list[str]:
+    """Include concrete paths matching a glob, even before a new file exists. Never used as a grant."""
+    shared = _shared_read_scope(left, right)
+    if right is None:
+        return shared
+    for rules, other in ((left, right), (right, left)):
         for rule in rules:
             if rule not in shared and not any(c in rule for c in '*?[') and rule != '.' and in_scope(rule, other):
                 shared.append(rule)
+    return shared
+
+
+def _scope_issue(scope, read_scope, approved, files, tools):
+    """Check feasibility, without changing the scope enforced on actual writes."""
+    shared = _candidate_targets(scope, approved)
     if read_scope == [] or any(p in files and not in_scope(p, approved) for p in scope):
         return 'scope'
     explicit = [p for p in shared if p in files]
     if read_scope is not None and any(not in_scope(p, read_scope) for p in explicit):
         return 'read'
-    visible = _shared_read_scope(shared, read_scope)
+    visible = _candidate_targets(shared, read_scope)
     if visible and 'read_file' in tools and 'write_file' in tools:
         return None
     existing = bool(explicit) or any(in_scope(p, scope) and in_scope(p, approved)
