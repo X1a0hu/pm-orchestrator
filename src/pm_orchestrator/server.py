@@ -1193,6 +1193,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     current_features = feature_controller.settings if detail.mode == 'live' else FeatureSettings.full()
                     detail.resume_available = recovery.resolve_resume(
                         detail, workspace, snapshot=snapshot, features=current_features) is not None
+                    if not detail.resume_available and (issue := dispatch.blocked_assignment(detail)):
+                        detail.dispatch_issue = issue
+                        detail.plan_warnings = plan_warnings(detail, current_features)
                     detail.extra_rework_order_ids = recovery.available_rework(
                         detail, snapshot, features=current_features)
                 finally:

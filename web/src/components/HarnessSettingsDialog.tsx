@@ -37,6 +37,7 @@ function CapabilityCheck({status, engines}: {status: HarnessStatus; engines: Har
 }
 
 interface Props {
+  initialPage?: "engines" | "features";
   engines: HarnessesResponse | null;
   probing: boolean;
   probeError: string;
@@ -47,11 +48,11 @@ interface Props {
 }
 
 export function HarnessSettingsDialog({
-  engines, probing, probeError, onRefresh, onClose, onSave, onFeaturesChange,
+  engines, probing, probeError, onRefresh, onClose, onSave, onFeaturesChange, initialPage = "engines",
 }: Props) {
   const ref = useRef<HTMLDialogElement>(null);
   const [saving, setSaving] = useState(false);
-  const [page, setPage] = useState<"engines" | "limits" | "features">("engines");
+  const [page, setPage] = useState<"engines" | "limits" | "features">(initialPage);
   useEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();

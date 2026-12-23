@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 
 from pm_orchestrator import models as m
-from pm_orchestrator.interfaces import ApprovalRequiredError, OrchestratorError
+from pm_orchestrator.interfaces import (
+    ApprovalRequiredError,
+    OrchestratorError,
+    PolicyViolationError,
+)
 from pm_orchestrator.policy import PolicyEngine
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.workspace import WorkspaceManager
@@ -110,3 +114,50 @@ def test_candidate_can_find_browser_cache_without_sharing_home_or_credentials(tm
     monkeypatch.setattr(workspace, "_launch_command", run)
     workspace.run_command("python -m pytest -q -rs", project_id="p", role=RoleRegistry.load_default().get("qa"),
                           policy=PolicyEngine(), work_order=order)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX project interpreters')
+@pytest.mark.parametrize('command', ['pytest -q', 'python -m pytest -q tests/test_web.py', 'python3 -m pytest'])
+def test_developer_pytest_uses_verified_interpreter_in_filtered_stage(tmp_path, monkeypatch, command):
+    venv = tmp_path / '.venv'
+    (venv / 'bin').mkdir(parents=True)
+    (venv / 'pyvenv.cfg').write_text(f'home = {Path(sys.executable).resolve().parent}\n')
+    (venv / 'bin/python').symlink_to(sys.executable)
+    (venv / 'bin/pytest').write_text('#!/bin/sh\nexit 2\n')
+    (venv / 'bin/pytest').chmod(0o700)
+    (tmp_path / 'private.txt').write_text('hidden')
+    (tmp_path / 'pytest.py').write_text(
+        'import os,sys\nassert not os.path.exists("private.txt")\nprint(os.environ["PATH"])\nprint(*sys.argv[1:])\n')
+    monkeypatch.setenv('PATH', '/empty')
+    workspace = WorkspaceManager(tmp_path)
+    snapshot = workspace.compute_snapshot()
+    role = RoleRegistry.load_default().get('implementer')
+    order = m.WorkOrder(order_id='check', project_id='p', role_id=role.id, instance_id='dev',
+        phase=m.Phase.EXECUTION, title='test', goal='test', spec_version=1, status='in_progress',
+        base_snapshot=snapshot, read_scope=['pytest.py'], allowed_tools=['run_command'],
+        allowed_commands=[command], allowed_environments=['isolated'])
+    policy = PolicyEngine()
+    policy.issue(order)
+    result = workspace.run_command(command, project_id='p', role=role, work_order=order, policy=policy)
+    assert result.exit_code == 0 and result.sandboxed and result.verification_eligible
+    assert result.command == command and result.snapshot_hash == snapshot and result.attempt_id == order.attempt_id
+    assert result.stdout_excerpt.strip() == ('/empty\n' + command.partition('pytest')[2].strip()).strip()
+    with pytest.raises(PolicyViolationError, match='未授权该命令'):
+        workspace.run_command(command + ' -s', project_id='p', role=role, work_order=order, policy=policy)
+
+
+@pytest.mark.parametrize('command', ['python -m pytest && test -f flag', 'pytest "$TARGET"', 'pytest *.py', 'python -c pass'])
+def test_developer_shell_commands_are_not_rewritten(tmp_path, monkeypatch, command):
+    import subprocess
+
+    workspace = WorkspaceManager(tmp_path)
+    role = RoleRegistry.load_default().get('implementer')
+    order = m.WorkOrder(order_id='check', project_id='p', role_id=role.id, instance_id='dev',
+        phase=m.Phase.EXECUTION, title='test', goal='test', spec_version=1, base_snapshot='v', allowed_tools=['run_command'])
+
+    def run(args, *a):
+        assert args[-3:] == ['/bin/sh', '-c', command]
+        return subprocess.CompletedProcess(args, 0, '', '')
+
+    monkeypatch.setattr(workspace, '_launch_command', run)
+    workspace.run_command(command, project_id='p', role=role, work_order=order, policy=PolicyEngine())

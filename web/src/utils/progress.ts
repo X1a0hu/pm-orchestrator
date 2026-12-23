@@ -5,6 +5,8 @@ const stages: Record<string, string> = {
   "project.started": "分析需求",
   "plan.confirmed": "组建团队",
   "project.resumed": "从断点恢复",
+  "team.replanning": "PM 正在检查权限并重新派工",
+  "team.sandboxed": "已修正沙盒权限",
   "team.selected": "团队已就绪",
   "plan.dispatching": "拆分任务",
   "project.planning": "整理方案",

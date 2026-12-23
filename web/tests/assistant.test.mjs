@@ -132,6 +132,17 @@ test("a stale preview leaves edit available but cannot be confirmed", () => {
   assert.match(html, /编辑计划.*disabled="">确认并开工/s);
 });
 
+test("an old read-only dispatch shows PM guidance without offering to replay the failed execution", () => {
+  const blocked = {...detail, view: {...detail.view, status: "blocked"}, workflow: {...detail.workflow, mode: "execute", plan},
+    dispatch_issue: "上次分工没有编辑工具", plan_warnings: ["计划涉及重构，需要独立复核。"]};
+  const html = renderToStaticMarkup(createElement(ChatStage, {engines, detail: blocked, activeBotId: "pm",
+    config: {...config, features: {work_orders_enabled: false, qa_enabled: false}}}));
+  assert.match(html, /派工诊断.*上次分工没有编辑工具.*独立复核.*模块开关.*选择终审模型/s);
+  assert.match(html, /重新规划/);
+  assert.doesNotMatch(html, /继续施工|继续派工|确认并开工/);
+  assert.doesNotMatch(render({...blocked, dispatch_issue: ""}, "main"), /派工诊断/);
+});
+
 test("pin, unpin, assistant messages and explicit confirmation use distinct request bodies", async t => {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {

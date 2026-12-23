@@ -15,7 +15,7 @@ from openai import APIError, APITimeoutError, RateLimitError
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from pm_orchestrator import dispatch, memory as notes, models as m, usage
-from pm_orchestrator.agent_runner import _TASK_ROUTING, _messages, _role_catalog
+from pm_orchestrator.agent_runner import _TASK_PERMISSIONS, _TASK_ROUTING, _messages, _role_catalog
 from pm_orchestrator.cancellation import Stopped, checkpoint
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.harness_rpc import HarnessInterrupted, HarnessRateLimit, HarnessTimeout
@@ -147,7 +147,7 @@ _DISPATCH = (
     "读取、工具、命令按需收窄，命令逐条列在 allowed_commands，"
     "只能在 isolated 环境自测，未列出命令即不运行。read_only 不能执行命令。"
     "independent_qa 为真时额外安排一名 qa，write_scope 留空，只获读取和必要的隔离自测权限；"
-    "验收项 verifiable_by 填 qa。否则不安排验证成员，填交付人 ID。" + _TASK_ROUTING
+    "验收项 verifiable_by 填 qa。否则不安排验证成员，填交付人 ID。" + _TASK_PERMISSIONS + _TASK_ROUTING
 )
 
 
@@ -477,7 +477,7 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False, qu
     else:
         schema = PlanReply if can_preview else Reply
     max_consultants = pm.runner.harness_config.max_consultants if turn.consultants is None else 0
-    context = dict(available_roles=_role_catalog(pm.registry.list_roles()) if max_consultants or can_preview else [],
+    context = dict(available_roles=_role_catalog(pm.registry.list_roles(), pm.policy) if max_consultants or can_preview else [],
                    max_consultants=max_consultants, **shared)
     instruction = (_FOLLOW_UP if follow_up else _PM) + _MEMORY
     if assistant:
@@ -740,7 +740,7 @@ def confirm_plan(store, pid: str, plan: m.DraftPlan, rework_limit: int = 5):
 
 
 def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
-            features: FeatureSettings) -> m.RequirementBrief:
+            features: FeatureSettings, *, resume_dispatch: bool = False) -> m.RequirementBrief | None:
     if features.lightweight_execution:
         request = (approved + "\n当前为轻量直接执行模式（已停用工单返工流程及未启用角色）。"
                    "默认只选 1 名实现成员统一完成本次计划范围内的代码与必要测试修改。"
@@ -762,26 +762,68 @@ def _intake(pm, pid: str, flow: m.Workflow, plan: m.DraftPlan, approved: str,
     if decisions:
         request += "\n已确认的团队决策仅供参考，不增加本轮范围和权限，冲突时以本次计划为准。\n"
         request += json.dumps(notes.decision_context(decisions), ensure_ascii=False)
+    files = pm.workspace.list_files()
+    inventory = set(files)
+    risks: list[m.RiskCategory] = []
+    refactor = False
+    if resume_dispatch:
+        previous = next((e.payload for e in reversed(pm.store.list_events(pid))
+                         if e.event_type == 'plan.dispatch_interrupted' and e.actor == 'pm'
+                         and e.payload.get('token') == plan.token), {})
+        risks = [m.RiskCategory(r) for r in previous.get('risks', [])]
+        refactor = previous.get('refactor', False)
+        if feedback := ''.join(dispatch.INTAKE_FEEDBACK.get(code, '') for code in previous.get('issues', [])):
+            request += '\n上次派工暂停，继续核对分工。' + feedback
+
+    def pause(issues):
+        pm._event(pid, 'plan.dispatch_interrupted', features=features.model_dump(), token=plan.token,
+                  issues=issues, risks=list(dict.fromkeys(risks)), refactor=refactor)
+
+    previous_issues: list[str] = []
     for attempt in range(2):
         try:
             checkpoint()
             brief = pm.runner.run_pm_intake(project_id=pid, user_request=request,
-                available_roles=pm.registry.list_roles(), workspace_files=pm.workspace.list_files())
+                available_roles=pm.registry.list_roles(), workspace_files=files)
             checkpoint()
         except (HarnessInterrupted, HarnessRateLimit, HarnessTimeout, Stopped):
             # Only this read-only call can be retried before a team has been saved.
-            pm._event(pid, "plan.dispatch_interrupted", features=features.model_dump(), token=plan.token)
+            pause(previous_issues)
             raise
-        if brief.project_id == pid and _prepare_team(pm.registry, brief, features):
+        if pm.workspace.compute_snapshot() != plan.snapshot:
+            raise WorkspaceChangedError("派工期间工作区已变更，请重新规划并确认")
+        issues = ['team']
+        if brief.project_id == pid:
+            risks.extend(brief.risk_signals)
+            refactor |= brief.change_intent == m.ChangeIntent.REFACTOR
+            if _prepare_team(pm.registry, brief, features):
+                issues = dispatch.intake_issues(pm, brief, plan, inventory)
+                if previous_issues and issues and set(issues) <= {'tools', 'environment'}:
+                    repaired = dispatch.sandbox_assignment(pm, brief, plan, inventory)
+                    if repaired and not dispatch.intake_issues(pm, repaired, plan, inventory):
+                        pm._event(pid, 'team.sandboxed', issues=issues, files=len(repaired.selected_members[0].write_scope))
+                        pm._message(pid, 'status', 'PM 已修正派工。成员可在隔离副本中编辑已确认的现有文件，'
+                                    '自测仅在沙盒运行，写回前由宿主核对改动。')
+                        brief, issues = repaired, []
+        if not issues:
+            # Correcting the assignment must not silently downgrade review requirements.
+            brief.risk_signals = list(dict.fromkeys(risks))
+            if refactor:
+                brief.change_intent = m.ChangeIntent.REFACTOR
             return brief
-        pm._event(pid, "team.replanning", attempt=attempt+1)
-        if features.lightweight_execution or not features.qa_enabled:
-            request += "\n重新选角：只使用当前可用角色中的有效独立实例，至少一名有写入权限的开发者。"
-        else:
-            request += "\n重新选角：使用有效的独立实例，至少一名有写入权限的开发者，高风险必须另配独立验证者。"
-    raise OrchestratorError("未能组建满足执行要求的团队，请调整计划" if (
-        features.lightweight_execution or not features.qa_enabled
-    ) else "未能组建满足执行和独立验证要求的团队，请调整计划")
+        feedback = ''.join(dispatch.INTAKE_FEEDBACK[code] for code in issues)
+        if not attempt:
+            previous_issues = issues
+            pm._event(pid, "team.replanning", attempt=1, issues=issues)
+            pm._message(pid, "status", "派工检查未通过，PM 正在按已确认的计划重新分配任务。" + feedback)
+            request += ("\n上次派工未通过宿主检查，还没有执行任何任务。仅修正分工与执行配置，"
+                        "保留已确认的范围、验收项和风险，不改变审批要求。" + feedback)
+    # No work order, grant or external operation has been issued. The existing
+    # dispatch checkpoint can safely resume this step on the very same plan.
+    pause(issues)
+    pm.store.update_project_status(pid, status="blocked", code_accepted=False)
+    pm._message(pid, "status", "PM 重新派工后仍未通过权限检查。" + feedback + "本轮尚未开工，已保留计划，可继续派工。")
+    return None
 
 
 def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False):
@@ -814,7 +856,9 @@ def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False):
         brief = dispatch.as_brief(pid, plan, approved)
         pm._event(pid, "plan.dispatch_reused", revision=plan.revision, members=len(brief.selected_members))
     else:
-        brief = _intake(pm, pid, flow, plan, approved, features)
+        brief = _intake(pm, pid, flow, plan, approved, features, resume_dispatch=resume_dispatch)
+        if brief is None:
+            return
     members = brief.selected_members
     if flow.change_intent and flow.change_intent != m.ChangeIntent.AUTO:
         brief.change_intent = flow.change_intent

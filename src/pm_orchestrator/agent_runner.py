@@ -186,10 +186,26 @@ def _messages(role: RoleManifest | None, instruction: str, **context: Any) -> li
     ]
 
 
-def _role_catalog(roles: list[RoleManifest]) -> list[dict[str, Any]]:
+def _role_catalog(roles: list[RoleManifest], policy: PolicyEngineProtocol | None = None) -> list[dict[str, Any]]:
     fields = {"id", "name", "activate_when", "capabilities", "responsibilities", "outputs", "default_write_scope",
               "cost_preference"}
-    return [role.model_dump(include=fields) for role in roles if role.id != "pm"]
+    catalog = []
+    for role in roles:
+        if role.id == "pm":
+            continue
+        tools = {phase: policy.resolve_effective_tools(role, phase) if policy else role.requested_tools_by_phase.get(phase, [])
+                 for phase in role.phases if phase in (Phase.EXECUTION, Phase.VERIFICATION, Phase.RELEASE)}
+        catalog.append(dict(role.model_dump(include=fields), tools_by_phase=tools))
+    return catalog
+
+
+_TASK_PERMISSIONS = (
+    "allowed_tools 只能选角色 tools_by_phase 对应阶段的宿主工具。编辑已有文件用 read_file 和 edit_file，"
+    "新建文件用 write_file。apply_patch、exec_command 等原生工具名不能填入授权。"
+    "read_scope 须涵盖要改的文件和运行测试所需的源码、配置与测试依赖，写入仍限计划内。"
+    "自测使用 run_command，allowed_environments 填 [\"isolated\"]，local 不能作为验收环境。"
+    "浏览器 ES 模块在没有模块配置时用 node --input-type=module --check < 文件路径 检查语法。"
+)
 
 
 _TASK_ROUTING = (
@@ -356,8 +372,8 @@ class AgentRunner:
             "按任务指定 read_scope、allowed_tools、allowed_commands 和 allowed_environments 的最小范围。空列表表示禁止，"
             "不限制时填 null。验证者保留 diff_file 与检查所需的文件及命令，无须修改时设为只读。"
             "修改代码须有能写入的开发成员。按当前启用的角色和执行模式分工，"
-            "高风险且启用独立验证时另配验证者。已确认的范围不要重复询问。" + _TASK_ROUTING,
-            project_id=project_id, user_request=user_request, available_roles=_role_catalog(available_roles),
+            "高风险且启用独立验证时另配验证者。已确认的范围不要重复询问。" + _TASK_PERMISSIONS + _TASK_ROUTING,
+            project_id=project_id, user_request=user_request, available_roles=_role_catalog(available_roles, self.policy),
             workspace_files=workspace_files[:200], available_tiers=available_tiers,
             **self._repository(pm, Phase.INTAKE, 6, user_request=user_request),
         )
@@ -731,8 +747,8 @@ class AgentRunner:
         messages = _messages(
             pm, "分析用户反馈对现有规格、验收项和依赖的增量影响。保留既有实例 ID，"
             "只选择受影响的角色，列出回归项，并说明是否需要修订规格及原因。用 added_criteria、"
-            "updated_criteria、deprecated_criteria_ids 明确描述验收项增删改。" + _TASK_ROUTING,
-            brief=brief, spec=spec, feedback=feedback, available_roles=_role_catalog(available_roles),
+            "updated_criteria、deprecated_criteria_ids 明确描述验收项增删改。" + _TASK_PERMISSIONS + _TASK_ROUTING,
+            brief=brief, spec=spec, feedback=feedback, available_roles=_role_catalog(available_roles, self.policy),
             workspace_files=workspace_files[:200], available_tiers=available_tiers,
             **self._repository(pm, Phase.PLANNING, 6, feedback=feedback, brief=brief),
         )

@@ -199,6 +199,8 @@ class PolicyStub:
 
     def resolve_effective_tools(self, role, phase, work_order=None, environment="isolated"):
         self.phases.append(phase)
+        if work_order is None:
+            return list(role.requested_tools_by_phase[phase])
         return sorted(set(role.requested_tools_by_phase[phase]).intersection(work_order.allowed_tools))
 
     def check_operation(self, **context):

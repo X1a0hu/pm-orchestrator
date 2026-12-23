@@ -175,7 +175,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
   const [actionBusy, setActionBusy] = useState(false);
   const [streamConnected, setStreamConnected] = useState(false);
   const [newSession, setNewSession] = useState<{ path?: string; demo?: boolean } | null>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<"engines" | "features" | null>(null);
   const [modelTarget, setModelTarget] = useState<{role: string; projectId?: string} | null>(null);
   const [engines, setEngines] = useState<HarnessesResponse | null>(null);
   const [probeError, setProbeError] = useState("");
@@ -480,7 +480,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
 
       <Sidebar
         engines={engines}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={() => setSettingsOpen("engines")}
         onModels={(role, session) => setModelTarget({role, projectId: session ? detail?.view.project_id : undefined})}
         key={config?.workspace}
         open={mobileSidebarOpen}
@@ -566,7 +566,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
               onSwitchWorkspace={() => setSwitchOpen(true)}
               onDraftChange={setHasDraft}
               onOpenSettings={role => setModelTarget({role, projectId: detail?.view.project_id})}
-              onConfigureEngines={() => setSettingsOpen(true)}
+              onConfigureEngines={(page = "engines") => setSettingsOpen(page)}
               onOpenMobileSidebar={openSidebar}
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
               onInspectMember={id => { setInspectedMember(id); setDrawerOpen(true); }}
@@ -647,7 +647,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
         key={"new-project:" + config?.workspace}
         roles={roles}
         engines={engines}
-        onSettings={() => setSettingsOpen(true)}
+        onSettings={() => setSettingsOpen("engines")}
         open={newSession !== null}
         initialPath={newSession?.path}
         initialDemo={newSession?.demo}
@@ -684,8 +684,8 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
           }}
         />}
       {settingsOpen && <HarnessSettingsDialog
-        engines={engines} probing={probing} probeError={probeError}
-        onRefresh={refreshEngines} onClose={() => setSettingsOpen(false)}
+        engines={engines} probing={probing} probeError={probeError} initialPage={settingsOpen}
+        onRefresh={refreshEngines} onClose={() => setSettingsOpen(null)}
         onFeaturesChange={features => {
           setConfig(previous => previous && {...previous, features});
           void refreshAll();
@@ -694,7 +694,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
           const data = await updateCustomAPI(payload);
           setEngines(data);
           setConfig(await getConfig());
-          setSettingsOpen(false);
+          setSettingsOpen(null);
         }}
       />}
     </div>

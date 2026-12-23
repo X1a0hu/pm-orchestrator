@@ -44,6 +44,7 @@ from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError,
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json, output_schema
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
 from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
+from pm_orchestrator.verification import _is_check
 from pm_orchestrator.workspace import (
     WorkspaceManager, in_scope, _IGNORED, _PROTECTED, _linked, _opaque_path, _path_key, _sensitive, _walk_error,
     normalize_relative,
@@ -665,7 +666,7 @@ class _RequestedOperation(m.StrictModel):
 
 class _ExternalExecutionReport(_ExecutionReport):
     proposed_verification_commands: list[str] = Field(default_factory=list, max_length=12)
-    requested_operations: list[_RequestedOperation] = Field(default_factory=list, max_length=1)
+    requested_operations: list[_RequestedOperation] = Field(default_factory=list, max_length=8)
 
 
 class _HandoffExecution(_ExternalExecutionReport):
@@ -990,7 +991,10 @@ class _ExternalRunner(AgentRunner):
             "确有交付依赖时才设置 blocks_current_order=true，suggested_role_id 填对应角色或成员实例。"
             "在隔离副本内完成当前工单，未经授权不得发布或执行高风险操作。"
             "有 run_command 权限的开发成员须用 requested_operations 申请宿主在最终版本运行自测，"
-            "本机副本中的自测仅作参考。每项操作必须在 effective_tools 内，criteria_ids 标明实际覆盖的验收项。"
+            "工单逐条列出的 isolated 自测命令可一次申请最多 8 条，每条单独一项。其他操作每次只能申请一项。"
+            "本机副本中的自测仅作参考。即使副本没有 python 或项目虚拟环境，也应按授权向宿主申请 pytest 自测。"
+            "浏览器 ES 模块缺少模块配置时用 node --input-type=module --check < 文件路径 做语法检查。"
+            "每项操作必须在 effective_tools 内，criteria_ids 标明实际覆盖的验收项。"
             "target_environment 必须是准确的环境 ID，隔离测试用 isolated，不写环境描述。"
             "仅具备 run_command 权限的验证者可填写 proposed_verification_commands，"
             "每项只含一条可自动退出的独立命令，不含说明、Markdown、命令串、常驻服务或交互步骤。"
@@ -1004,6 +1008,20 @@ class _ExternalRunner(AgentRunner):
             visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
             effective_tools=sorted(allowed), writable=writable)
         return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
+
+    def _check_self_test_batch(self, operations, order, phase, allowed):
+        """Reject a mixed batch before promoting edits or launching its first command."""
+        if len(operations) <= 1:
+            return
+        if (phase != Phase.EXECUTION or order.answer_for or 'run_command' not in allowed
+                or not order.allowed_commands or not order.write_scope
+                or order.allowed_environments is not None and 'isolated' not in order.allowed_environments
+                or len({op.operation for op in operations}) != len(operations)
+                or any(op.tool_name != 'run_command' or op.target_environment != 'isolated'
+                       or op.operation not in order.allowed_commands or not _is_check(op.operation)
+                       or self.policy.is_sensitive_command(op.operation, op.target_environment)
+                       or set(op.criteria_ids) - set(order.criteria_ids) for op in operations)):
+            raise PolicyViolationError('批量自测仅限工单逐条授权的不同隔离检查，其他操作须单独申请')
 
     def run_member_execution(self, *, spec, work_order, role, approvals=None, approval_requests=None,
                              latest_baseline=None, prepared=None):
@@ -1068,6 +1086,7 @@ class _ExternalRunner(AgentRunner):
                         raise
                     raise StagedRateLimit() from exc
                 self._check_grant(order)
+                self._check_self_test_batch(report.requested_operations, order, phase, allowed)
                 PromotionGate.promote(stage.root, stage.staging_before, self.workspace, base, order, spec, phase)
             try:
                 for op in report.requested_operations:

@@ -16,7 +16,7 @@ const modules: Array<{
   {
     key: "qa_enabled",
     label: "测试角色（QA）",
-    description: "关闭后在规划、咨询与派发中屏蔽 qa，并跳过独立 QA 核验门控。",
+    description: "与工单系统同时开启可派发独立验收。关闭后，重构等需要独立复核的任务无法仅靠开发自测通过。",
   },
   {
     key: "security_enabled",
@@ -31,7 +31,7 @@ const modules: Array<{
   {
     key: "work_orders_enabled",
     label: "工单系统与多轮返工（Work Orders）",
-    description: "关闭后隐藏工单页并停用自动/追加返工循环，改为轻量直接执行。",
+    description: "关闭后改为轻量执行，停用代码返工循环。PM 仍会在开工前检查权限并自动纠正分工。",
   },
 ];
 

@@ -33,6 +33,51 @@ def operation(command="echo should-not-run", env="isolated", tool="run_command")
                 diff_summary="test", impact="test", rollback_plan="none")
 
 
+def test_multiple_authorized_self_checks_keep_each_receipt_and_failure(tmp_path, monkeypatch):
+    from pm_orchestrator.verification import command_result
+
+    runner, args = setup_order(tmp_path)
+    order = args['work_order']
+    order.allowed_commands = ['test -f src/file', 'test -f missing', 'test -s src/file']
+    order.allowed_environments = ['isolated']
+    order.status = m.WorkOrderStatus.IN_PROGRESS
+    runner.policy.issue(order)
+
+    def invoke(root, messages, schema, writable):
+        (root / 'src').mkdir()
+        (root / 'src/file').write_text('changed')
+        return schema(summary='checked', criteria_claimed=['A'],
+                      requested_operations=[operation(cmd) for cmd in order.allowed_commands])
+
+    monkeypatch.setattr(runner, '_invoke', invoke)
+    delivery, evidence = runner.run_member_execution(**args)
+    checks = delivery.self_check_commands
+    assert not evidence and [c.command for c in checks] == order.allowed_commands
+    assert [c.exit_code for c in checks] == [0, 1, 0]
+    assert all(c.sandboxed and c.attempt_id == order.attempt_id and c.criteria_ids == ['A']
+               and c.snapshot_hash == delivery.result_snapshot for c in checks)
+    assert command_result(checks, delivery.result_snapshot, 'A') == 'failed'
+
+
+@pytest.mark.parametrize('second', [operation('test -s file', 'local'), operation('test -s file', 'production'),
+    operation('test -s file', tool='deploy_release'), operation('deploy'), operation('unlisted'), operation('echo done'),
+    operation('test -s file') | {'criteria_ids': ['other']}, operation('test -f file')])
+def test_mixed_batch_cannot_promote_or_run_even_first_command(tmp_path, monkeypatch, second):
+    runner, args = setup_order(tmp_path)
+    args['work_order'].allowed_commands = ['test -f file', 'test -s file', 'deploy', 'echo done']
+
+    def invoke(root, messages, schema, writable):
+        (root / 'src').mkdir()
+        (root / 'src/file').write_text('changed')
+        return schema(summary='checked', requested_operations=[operation('test -f file'), second])
+
+    monkeypatch.setattr(runner, '_invoke', invoke)
+    monkeypatch.setattr(runner.workspace, 'run_command', lambda *a, **kw: pytest.fail('unexpected execution'))
+    with pytest.raises(PolicyViolationError, match='批量自测'):
+        runner.run_member_execution(**args)
+    assert not (tmp_path / 'src/file').exists()
+
+
 @pytest.mark.parametrize("backend", ["codex", "api"])
 @pytest.mark.parametrize("alternative", [True, False])
 def test_report_preserves_verification_requirements(tmp_path, monkeypatch, backend, alternative):

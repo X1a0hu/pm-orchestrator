@@ -29,7 +29,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError, PolicyEngineProtocol, PolicyViolationError
 from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.models import (
-    ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch,
+    ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch, Phase,
     RepositoryContext, RoleManifest, WorkOrder,
 )
 
@@ -37,6 +37,8 @@ from pm_orchestrator.models import (
 _IGNORED = {'.git', '.pm-agent', '.venv', '__pycache__', '.pytest_cache', 'node_modules'}
 _PROTECTED = {'.git', '.pm-agent'}
 _INVALID_TEXT = re.compile(r'[\x00-\x1f\ud800-\udfff]')
+# Only literal pytest invocations can be resolved without changing shell semantics.
+_PYTEST_COMMAND = re.compile(r'(?:python3?[ \t]+-m[ \t]+)?pytest(?:[ \t]+[\w./:@%+,=-]+)*')
 _BASE_ENV = {
     'PATH', 'SYSTEMROOT', 'WINDIR', 'PATHEXT', 'COMSPEC', 'TEMP', 'TMP', 'TMPDIR',
     'LANG', 'LC_ALL', 'LC_CTYPE', 'TZ', 'OS', 'NUMBER_OF_PROCESSORS',
@@ -589,6 +591,13 @@ class WorkspaceManager:
                    '/dev/urandom', '/dev/random', '/dev/zero']
         if any(self._root.is_relative_to(Path(folder).resolve()) for folder in runtime):
             raise PolicyViolationError('项目目录与命令运行时重叠，拒绝执行')
+        # Debian's Node loads this file even for --check. Do not expose the
+        # entire SSL directory, private keys, or a redirected configuration.
+        openssl = Path('/etc/ssl/openssl.cnf')
+        if openssl.is_file() and openssl.resolve() == openssl and not openssl.is_relative_to(self._root):
+            info = openssl.stat()
+            if info.st_uid == 0 and info.st_mode & 0o004 and not info.st_mode & 0o022:
+                runtime.append(str(openssl))
         for venv in (Path(sys.prefix), self._root / '.venv'):
             if venv == Path(sys.base_prefix) or _linked(venv):
                 continue
@@ -630,6 +639,11 @@ class WorkspaceManager:
                      and not k.upper().startswith(prefixes)}
         invocation: list[str] | str = command
         first = command.strip().split(maxsplit=1)
+        if (work_order.phase == Phase.EXECUTION and target_environment == 'isolated'
+                and _PYTEST_COMMAND.fullmatch(command.strip(' \t'))):
+            # Run with the same verified interpreter as QA. The receipt and the
+            # policy check still refer to the exact command on the assignment.
+            invocation = _qa_argv(command, self._root, clean_env)
         if work_order.instance_id == 'qa@baseline' or (
                 role.id == 'qa' and first and first[0] in {'python', 'python3', 'pytest', 'uv'}):
             invocation = _qa_argv(command, self._root, clean_env)

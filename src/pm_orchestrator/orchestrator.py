@@ -56,6 +56,17 @@ def _is_verifier(role: m.RoleManifest) -> bool:
     return m.Phase.VERIFICATION in role.phases and m.Phase.EXECUTION not in role.phases
 
 
+_WRITE_TOOLS = frozenset({"write_file", "edit_file", "move_file", "delete_file"})
+
+
+def _assignment_tools(policy: PolicyEngineProtocol, role: m.RoleManifest, phase: m.Phase,
+                      member: m.RoleAssignment, order: m.WorkOrder | None = None) -> list[str]:
+    """The same intersection for a proposed assignment and its eventual work order."""
+    tools = policy.resolve_effective_tools(role, phase, work_order=order)
+    return [tool for tool in tools if (member.allowed_tools is None or tool in member.allowed_tools)
+            and (tool != "run_command" or member.allowed_commands != [])]
+
+
 _TEST_DIRS = frozenset({"tests", "test", "__tests__", "e2e", "spec"})
 _TEST_FILE = re.compile(r"^(?:test_.+|.+_test\.[^.]+|.+\.(?:test|spec)\.[^.]+)$", re.IGNORECASE)
 
@@ -612,10 +623,8 @@ class PMOrchestrator:
             write_scope=[] if read_only or phase == m.Phase.RELEASE else list(member.write_scope or role.default_write_scope),
             criteria_ids=criteria, dependencies=dependencies,
             contract_ids=[c.contract_id for c in spec.contracts if member.instance_id in participants(c)])
-        order.allowed_tools = self.policy.resolve_effective_tools(role, phase, work_order=order)
-        if member.allowed_tools is not None:
-            order.allowed_tools = [tool for tool in order.allowed_tools if tool in member.allowed_tools]
-        if order.allowed_commands == [] or temporary and phase == m.Phase.RELEASE:
+        order.allowed_tools = _assignment_tools(self.policy, role, phase, member, order)
+        if temporary and phase == m.Phase.RELEASE:
             order.allowed_tools = [tool for tool in order.allowed_tools if tool != "run_command"]
         if read_only:
             permitted = READ_ONLY_TOOLS | {"run_command"} if qa_check else READ_ONLY_TOOLS
@@ -623,7 +632,7 @@ class PMOrchestrator:
             if not order.allowed_tools:
                 order.status = m.WorkOrderStatus.BLOCKED
                 order.blocked_reason = "角色没有可用于本次只读复核的工具"
-        if not set(order.allowed_tools).intersection({"write_file", "edit_file", "move_file", "delete_file"}):
+        if _WRITE_TOOLS.isdisjoint(order.allowed_tools):
             order.write_scope = []
         if not order.allowed_tools and member.allowed_tools is not None:
             order.status = m.WorkOrderStatus.BLOCKED

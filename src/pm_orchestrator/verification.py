@@ -20,14 +20,34 @@ def review_risks(paths: list[str], text: str = "") -> list[str]:
     return risks
 
 
+def _mentions_refactor(text: str) -> bool:
+    # A planning hint only. The actual review gate still uses the confirmed
+    # change intent, the brief and the audited paths, not text classification.
+    text = re.sub(r'(?:不(?:要|做|进行|涉及|需要)?|无需|避免|禁止|无需进行|非)\s*(?:任何|代码|整体|大规模)?重构'
+                  r"|\b(?:no|without|avoid|not|never|don['’]t)(?:\s+\w+){0,2}\s+refactor(?:ing)?\b", '', text,
+                  flags=re.IGNORECASE)
+    return bool(re.search(r'重构|\brefactor(?:ing)?\b', text, re.IGNORECASE))
+
+
+def _has_model_choices(config: m.ProjectHarnessConfig) -> bool:
+    from pm_orchestrator.cross_review import model_key
+
+    bindings = [config.default_binding(), *config.role_bindings.values(), *config.tier_bindings.values()]
+    return len({model_key(b.model or '') for b in bindings} - {''}) >= 2
+
+
 def plan_warnings(detail, flags) -> list[str]:
     plan = detail.workflow.plan
-    if not plan or detail.workflow.mode != "plan" or detail.mode != "live":
+    prior = detail.brief if detail.workflow.mode == 'execute' and detail.dispatch_issue else None
+    if not plan or (detail.workflow.mode != "plan" and not prior) or detail.mode != "live":
         return []
     warnings = []
     risks = review_risks(plan.write_scope, plan.content)
-    if detail.workflow.change_intent == m.ChangeIntent.REFACTOR:
+    if (detail.workflow.change_intent == m.ChangeIntent.REFACTOR or _mentions_refactor(plan.content)
+            or prior and prior.change_intent == m.ChangeIntent.REFACTOR):
         risks.append("重构")
+    elif prior and m.RiskCategory.CORE_FLOW in prior.risk_signals:
+        risks.append("核心流程")
     if flags.lightweight_execution and flags.qa_enabled:
         warnings.append("QA 已开启，工单系统已关闭。本轮只做开发自测，不会派发独立 QA。")
     if risks and (flags.lightweight_execution or not flags.qa_enabled):
@@ -35,17 +55,15 @@ def plan_warnings(detail, flags) -> list[str]:
     if "权限或安全" in risks and not flags.security_enabled:
         warnings.append("安全审查角色已关闭，建议在开工前开启。")
     config = detail.harness_config
-    if flags.work_orders_enabled:
-        from pm_orchestrator.cross_review import model_key, preview_has_reviewer
+    if flags.work_orders_enabled or risks:
+        from pm_orchestrator.cross_review import preview_has_reviewer
 
         if (preview := plan.dispatch_preview) and not getattr(detail, 'dispatch_issue', ''):
             if not preview_has_reviewer(config, preview):
                 warnings.append("派工预览中尚未找到独立于全部写入成员的终审模型。请核对作者模型，"
                                 "为 QA 或 PM 终审指定独立模型，并重新生成计划。")
-        else:
-            bindings = [config.default_binding(), *config.role_bindings.values(), *config.tier_bindings.values()]
-            if len({model_key(b.model or '') for b in bindings} - {''}) < 2:
-                warnings.append("代码审查需要与作者不同的模型。建议先为开发、QA 和 PM 指定模型，身份重复或无法确认会暂停复核。")
+        elif not _has_model_choices(config):
+            warnings.append("独立复核需要与开发成员不同的模型。请在模型选择中为 QA 或代码终审指定另一个模型。")
     return warnings
 
 

@@ -81,10 +81,13 @@ export function activityLog(detail: ProjectDetailResponse, member?: string) {
       case "plan.confirmed": add("已确认计划" + (p.revision ? " v" + p.revision : "")); break;
       case "plan.dispatching": add("PM 正在拆分任务"); break;
       case "plan.dispatch_reused": add("已沿用确认的分工"); break;
+      case "plan.dispatch_interrupted": add("派工暂停，已保留计划"); break;
       case "project.started": add("PM 正在分析需求"); break;
       case "project.planning": case "iteration.planned": add("PM 正在整理方案"); break;
       case "project.resumed": add(p.phase === "review" ? "继续评审" : "已从断点恢复"); break;
       case "team.selected": add("已确定分工" + (Array.isArray(p.members) ? " · " + p.members.length + " 名成员" : "")); break;
+      case "team.replanning": add("PM 正在核对权限并重新分工"); break;
+      case "team.sandboxed": add("已修正沙盒派工，写入范围不变"); break;
       case "team.blocked": add("分工需要调整"); break;
       case "proposal.requested": add(name + "正在准备方案"); break;
       case "proposal.submitted": add(name + "已提交方案"); break;

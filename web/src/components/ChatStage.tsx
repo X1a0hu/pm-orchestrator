@@ -100,7 +100,7 @@ interface ChatStageProps {
   onSwitchWorkspace: () => void;
   onDraftChange?: (hasDraft: boolean) => void;
   onOpenSettings: (role: string) => void;
-  onConfigureEngines: () => void;
+  onConfigureEngines: (page?: "engines" | "features") => void;
   onOpenMobileSidebar: () => void;
   onOpenBoard: () => void;
   hidden: boolean;
@@ -578,6 +578,14 @@ export function ChatStage({
   const authorRoles = useMemo(() => new Map([
     ...(detail?.brief?.selected_members ?? []), ...(detail?.view.work_orders ?? []),
   ].map(member => [member.instance_id, member.role_id])), [detail?.brief, detail?.view.work_orders]);
+  const reviewSettings = !!detail?.plan_warnings?.length && <div className="dispatch-checks" role="status">
+    {detail.plan_warnings.map(warning => <p key={warning}>{warning}</p>)}
+    <div>
+      {(!workOrdersEnabled || !qaEnabled || !securityEnabled) && <button type="button" className="btn"
+        onClick={() => onConfigureEngines("features")}>模块开关</button>}
+      <button type="button" className="btn" onClick={() => onOpenSettings("review")}>选择终审模型</button>
+    </div>
+  </div>;
 
   return (
     <section className={"main-stage chat-stage" + (isPmChannel ? "" : " is-member")} aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
@@ -784,6 +792,11 @@ export function ChatStage({
             {executionView && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
+            {replan && detail.dispatch_issue && !detail.running && <section className="execution-confirm" aria-label="派工诊断">
+              <div className="confirmation-heading"><ClipboardCheck size={17} aria-hidden/><h2>上次派工缺少写入权限</h2></div>
+              <div className="field-helper">{detail.dispatch_issue}</div>
+              {reviewSettings}
+            </section>}
             {delivery && !planning && <section className="delivery-card" aria-label="自动交付状态"
               data-status={detail.delivery?.status ?? "pending"}>
               <div role="status" aria-atomic="true">
@@ -809,7 +822,7 @@ export function ChatStage({
               <div>允许写入：{plan.write_scope.join("、")}</div>
               {detail.dispatch_issue ? <div role="alert" className="delivery-note">{detail.dispatch_issue}</div> :
                 plan.dispatch_preview && <DispatchPreviewCard preview={plan.dispatch_preview} />}
-              {detail.plan_warnings?.map(warning => <div key={warning} role="status" className="delivery-note">{warning}</div>)}
+              {reviewSettings}
               {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
               {workOrdersEnabled ? (
                 <label className="rework-row">每单自动返工上限
@@ -951,7 +964,7 @@ export function ChatStage({
                 <Square size={15} fill="currentColor"/>
               </button>}
               {detecting ? <span className="field-helper" role="status">正在检测引擎…</span> : needsSetup ? (
-                <button type="button" className="btn btn--primary" onClick={onConfigureEngines}>配置引擎</button>
+                <button type="button" className="btn btn--primary" onClick={() => onConfigureEngines()}>配置引擎</button>
               ) : mode === "auto" ? (
                 <button type="button" className="btn btn--delivery" disabled={!composerEnabled || !composerText.trim()}
                   onClick={() => void sendMessage()}><Rocket size={15}/>发送并自动交付</button>

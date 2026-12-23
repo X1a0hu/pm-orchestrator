@@ -28,6 +28,11 @@ test("a new plan hides old work while direct dispatch and reviews are underway",
   const detail = {events, view: {status: "planning", work_orders: [order("old", "accepted")]}};
   assert.equal(executionProgress(detail).stage, "拆分任务");
   assert.equal(executionProgress(detail).total, 0);
+  events.push(event("team.replanning"));
+  assert.match(executionProgress(detail).stage, /重新派工/);
+  assert.equal(executionProgress(detail).total, 0);
+  events.push(event("team.sandboxed"));
+  assert.match(executionProgress(detail).stage, /沙盒/);
   events.push(event("spec.review_started", "ui"), event("spec.review_started", "qa"));
   assert.equal(executionProgress(detail).active.length, 2);
   events.push(event("spec.feedback", "qa"));
