@@ -1,5 +1,8 @@
 """Resume a confirmed batch only at a known, locally committed checkpoint."""
 
+import hashlib
+import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -9,17 +12,18 @@ from pydantic import Field
 from pm_orchestrator import models as m
 from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.cross_review import (
-    ReviewBlocked, authors_for, blocked_reviewers, reviewer_session, spec_digest, written_reviewers,
+    ReviewBlocked, authors_for, blocked_reviewers, reviewer_session, spec_digest, verified_audit, written_reviewers,
 )
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.handoff import resumable_request
 from pm_orchestrator.harness_rpc import HarnessTimeout
-from pm_orchestrator.harnesses import check_review_backends, selected_backend
+from pm_orchestrator.harnesses import check_review_backends, preset_effort, selected_backend
 from pm_orchestrator.interfaces import OrchestratorError, WorkspaceChangedError
 from pm_orchestrator.spec_review import review_targets, saved_disputes
 from pm_orchestrator.qa_recheck import QARecheck, ValidatedRecheck, _ReviewIdentity as _ReviewIdentity, validate_recheck
 from pm_orchestrator.rework import (
-    READ_ONLY_TOOLS, ReworkPlan, matches_closed_grant, plan_rework, qa_rework, repair_progress, rework_limit_reason,
+    READ_ONLY_TOOLS, ReworkPlan, can_reverify, matches_closed_grant, plan_rework, qa_rework, repair_progress,
+    rework_limit_reason,
 )
 from pm_orchestrator.workspace import WorkspaceManager
 
@@ -31,6 +35,10 @@ class ExtraRework(m.StrictModel):
     order_ids: list[str]
     attempts: int = Field(default=1, ge=1, le=5, strict=True)
     note: str = Field(default="", max_length=1200)
+
+
+class VerificationChanged(WorkspaceChangedError):
+    """The confirmation expired before the original QA order was touched."""
 
 
 _HOST_ROOT = Path(__file__).resolve().parents[2]
@@ -590,6 +598,102 @@ class ResumePlan:
     members: list[m.RoleAssignment] | list[m.WorkOrder]
     repair: ReworkPlan | None = None
     recheck: ValidatedRecheck | None = None
+    verification: m.VerificationResume | None = None
+
+
+def _rejected_qa_launch(events: list[m.ProjectEvent], qa: m.WorkOrder, snapshot: str) -> bool:
+    """Old agy rejected both selectors before the first prompt. Require the host's exact receipts."""
+    trail = [e for e in events if not e.event_type.startswith(('conversation.', 'consult.'))
+             and e.event_type != 'queue.changed'
+             and not (e.event_type == 'harness.activity' and e.payload.get('lane') == 'discussion')]
+    if [e.event_type for e in trail] != ['work.started', 'model.bound', 'work.routed', 'harness.activity',
+                                         'work.blocked', 'harness.activity', 'project.error']:
+        return False
+    start, bound, routed, fallback, failure, final, error = trail
+    if (any(e.project_id != qa.project_id for e in trail)
+            or any(e.actor != qa.instance_id for e in trail[:5]) or final.actor != 'pm' or error.actor != 'system'
+            or any(e.payload.get('order_id') != qa.order_id for e in (start, bound, routed, failure))
+            or any(e.payload.get('attempt_id') != qa.attempt_id for e in (start, bound, routed))
+            or start.payload.get('snapshot') != snapshot or start.payload.get('version') != qa.spec_version
+            or failure.payload.get('transient') is not False or failure.payload.get('criteria_ids') != qa.criteria_ids):
+        return False
+    route = routed.payload
+    model, effort = route.get('model'), route.get('effort')
+    preset = preset_effort(route.get('backend'), model)
+    if (route.get('source') != 'independent' or not preset or effort == preset
+            or effort not in ('none', 'low', 'medium', 'high', 'xhigh', 'max')
+            or bound.payload.get('model_identity') != {
+                'backend': 'antigravity', 'model': model, 'requested_model': model,
+                'observed_models': [], 'source': 'binding'}):
+        return False
+    for event in (fallback, final):
+        p = event.payload
+        if (p.get('backend') != 'antigravity' or p.get('transport') != 'headless' or p.get('lane') != 'execution'
+                or p.get('summary') != 'transport.fallback' or p.get('step') != 1 or p.get('tool_name')
+                or p.get('effort') != effort):
+            return False
+    reason = f'invalid model selection (--model "{model}" --effort "{effort}"): --model {model} conflicts with --effort={effort}'
+    return qa.blocked_reason == failure.payload.get('reason') == error.payload.get('error') == reason
+
+
+def _pending_verification(detail: m.ProjectDetailResponse, snapshot: str, flags: FeatureSettings) -> ResumePlan | None:
+    """Continue a confirmed batch at QA, preserving the writer and its closed lease."""
+    view, flow = detail.view, detail.workflow
+    if (not flags.qa_enabled or not flags.work_orders_enabled or view.status != 'blocked'
+            or view.code_accepted or view.deployed_to_production or detail.candidate_changed or detail.workspace_busy
+            or not detail.created_at or detail.pending_turns or detail.delivery or detail.help_exchanges
+            or detail.answer_orders or not _resumable_spec(detail, snapshot, m.SpecStatus.LOCKED)):
+        return None
+    batch, orders = _confirmed_batch(detail, flow.plan)
+    if not batch or len(orders) != 2:
+        return None
+    writer, qa = orders
+    if (writer.phase != m.Phase.EXECUTION or writer.status != m.WorkOrderStatus.AWAITING_REVIEW
+            or writer.answer_for or not writer.write_scope or writer.base_snapshot != flow.plan.snapshot
+            or qa.phase != m.Phase.VERIFICATION or qa.role_id != 'qa' or qa.status != m.WorkOrderStatus.BLOCKED
+            or not can_reverify(qa) or qa.base_snapshot != snapshot or qa.dependencies != [writer.order_id]
+            or not qa.criteria_ids or not qa.attempt_id or qa.attempt_id == writer.attempt_id
+            or any(o.project_id != view.project_id or o.spec_version != view.current_spec_version or o.rework_count
+                   or o.role_id in flags.disabled_roles for o in orders)
+            or view.latest_review and view.latest_review.spec_version >= view.current_spec_version):
+        return None
+    confirmed = next(e for e in reversed(detail.events) if e.event_type == 'plan.confirmed')
+    base = batch.payload.get('batch_base_files')
+    if (confirmed.actor != 'pm' or batch.actor != 'pm' or confirmed.payload.get('lightweight') is not False
+            or confirmed.payload.get('rework_limit') != flow.rework_limit
+            or not isinstance(base, dict) or not all(isinstance(k, str) and isinstance(v, str) and v.isascii()
+                                                     for k, v in base.items())
+            or WorkspaceManager.snapshot_for(base) != flow.plan.snapshot):
+        return None
+    grants = [g for g in detail.grants if g.order_id == qa.order_id]
+    if (len(grants) != 1 or not matches_closed_grant(qa, grants[0], 'blocked') or grants[0].issued_snapshot != snapshot
+            or any(e.order_id == qa.order_id or e.attempt_id == qa.attempt_id for e in detail.evidence)):
+        return None
+    submitted = [d for d in detail.deliverables if d.order_id in (writer.order_id, qa.order_id)]
+    if len(submitted) != 1:
+        return None
+    result = submitted[0]
+    if (result.order_id != writer.order_id or result.attempt_id != writer.attempt_id or not result.changed_files
+            or result.unresolved_issues or result.help_requests
+            or result.role_id != writer.role_id or result.instance_id != writer.instance_id
+            or result.spec_version != writer.spec_version or result.base_snapshot != writer.base_snapshot
+            or result.result_snapshot != snapshot or not verified_audit(detail, batch, writer, result)):
+        return None
+    events = [e for e in detail.events if e.seq > batch.seq]
+    finishes = [e for e in events if e.event_type == 'work.finished']
+    if (len(finishes) != 1 or any(e.event_type in {'project.resumed', 'project.reviewed', 'review.invalidated',
+                                                   'work.rework', 'work.reverify', 'project.stopped'} for e in events)
+            or not _rejected_qa_launch([e for e in events if e.seq > finishes[0].seq], qa, snapshot)):
+        return None
+    checks = sum(c.environment == 'isolated' and c.sandboxed and c.verification_eligible and c.exit_code == 0
+                 and c.snapshot_hash == snapshot and c.attempt_id == writer.attempt_id for c in result.self_check_commands)
+    context = [view.project_id, detail.created_at, detail.workspace_path, detail.auto_delivery_enabled,
+               snapshot, flow.model_dump(), spec_digest(detail.specs[-1]), batch.seq, writer.model_dump(),
+               qa.model_dump(), detail.harness_config.model_dump(), flags.model_dump()]
+    key = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    offer = m.VerificationResume(key=key, changed_files=len(result.changed_files), passed_checks=checks,
+                                 criteria_count=len(qa.criteria_ids))
+    return ResumePlan('orders', [qa], verification=offer)
 
 
 def resume_backends(store, runner, detail, plan: ResumePlan) -> set[m.HarnessBackend] | None:
@@ -670,6 +774,8 @@ def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager,
         return ResumePlan("rework", active, repair=repair)
     if extra:
         raise WorkspaceChangedError("请核对当前终审、候选快照和已暂停的原工单。QA 要求同时修复的依赖需一起选择。")
+    if verification := _pending_verification(detail, snapshot, flags):
+        return verification
     orders = resume_orders(detail, snapshot)
     if any(o.role_id in disabled for o in orders):
         return None
@@ -677,20 +783,32 @@ def resolve_resume(detail: m.ProjectDetailResponse, workspace: WorkspaceManager,
 
 
 def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None = None,
-           qa_recheck: QARecheck | None = None):
-    # Re-read after acquiring the workspace lock: another project may have
-    # changed the files while this request was waiting for its execution lane.
-    detail = pm.store.get_project_detail(pid)
-    decision = resolve_resume(detail, pm.workspace, review_command=review_command, extra=extra,
-                              qa_recheck=qa_recheck, features=getattr(pm, "features", None))
-    if not decision:
-        raise WorkspaceChangedError("没有可安全恢复的断点，或工作区已变更")
+           qa_recheck: QARecheck | None = None, verification_key: str | None = None,
+           current_features: Callable[[], FeatureSettings] | None = None):
+    def checked_plan():
+        # Check under the workspace lock, and again after potentially slow engine probes.
+        detail = pm.store.get_project_detail(pid)
+        detail.auto_delivery_enabled = getattr(pm, 'auto_delivery_enabled', False)
+        flags = getattr(pm, 'features', None)
+        plan = resolve_resume(detail, pm.workspace, review_command=review_command, extra=extra,
+                              qa_recheck=qa_recheck, features=flags)
+        if verification_key is not None:
+            if (not plan or not plan.verification or plan.verification.key != verification_key
+                    or current_features and current_features() != flags):
+                raise VerificationChanged('验收条件已变化，本次未启动 QA。请刷新后核对工作区和设置。')
+        elif not plan or plan.verification:
+            raise WorkspaceChangedError("没有可安全恢复的断点，或工作区已变更")
+        return detail, plan
+
+    detail, decision = checked_plan()
     if decision.phase in {"orders", "rework", "qa_recheck"}:
         try:
             check_review_backends(resume_backends(pm.store, pm.runner, detail, decision) or set(), pm.runner)
         except ReviewBlocked as exc:
             pm._message(pid, "status", str(exc))
             return
+        if decision.verification:
+            detail, decision = checked_plan()
     if decision.recheck:
         return decision.recheck.run(pm)
     checkpoint()
@@ -743,5 +861,8 @@ def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None 
         if order.status == m.WorkOrderStatus.BLOCKED:
             order.status, order.blocked_reason = m.WorkOrderStatus.PENDING, ""
             pm.store.save_work_order(order)
-    pm._event(pid, "project.resumed", order_ids=[o.order_id for o in orders], snapshot=detail.view.current_snapshot)
+    pm._event(pid, "project.resumed", order_ids=[o.order_id for o in orders], snapshot=detail.view.current_snapshot,
+              **({'phase': 'verification'} if decision.verification else {}))
+    if decision.verification:
+        pm._message(pid, 'status', '开发改动已保留，已从独立 QA 继续验收。')
     pm._advance(brief, spec)

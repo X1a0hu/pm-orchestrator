@@ -20,6 +20,25 @@ await vite.close();
 const config = {default_backend: "custom_api", default_model: "base", role_bindings: {}};
 const deep = updateTier(config, "deep", "codex", "expert", {effort: "xhigh", service_tier: "priority"});
 
+test("a saved Antigravity variant supplies its level while other engines retain their independent tuning", () => {
+  for (const [name, level] of [["gemini-4-neon-xhigh", "xhigh"], ["claude-sonnet-5-5-medium", "medium"]]) {
+    const saved = updateModel(config, "review", "antigravity", name, {effort: "max"});
+    const html = renderToStaticMarkup(createElement(ModelDialog, {
+      engines: {harnesses: [{backend: "antigravity", authenticated: true}]}, config: saved,
+      roles: [], initialRole: "review", session: true, running: false,
+    }));
+    assert.match(html, /aria-label="模型思考强度" disabled=""/);
+    assert.ok(html.includes(level + "（随模型）"));
+    assert.doesNotMatch(html, /value="max"/);
+    assert.equal(modelLabel(null, saved, "review"), "Antigravity · " + name);
+    assert.equal(saved.role_bindings.review.effort, "max");
+    assert.equal(modelLabel(null, updateModel(config, "qa", "custom_api", name, {effort: "max"}), "qa"),
+      "Custom API · " + name + " · max");
+  }
+  const manual = updateModel(config, "review", "antigravity", "manual-model", {effort: "max"});
+  assert.equal(modelLabel(null, manual, "review"), "Antigravity · manual-model · max");
+});
+
 test("inherited Codex labels use host role caps, explicit assignments retain their requested effort", () => {
   const status = {harnesses: [], codex_effort_caps: {docs: "medium", implementer: "high"}};
   const inherited = {...deep, default_backend: "codex", default_effort: "xhigh"};

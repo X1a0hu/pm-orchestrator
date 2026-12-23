@@ -18,6 +18,7 @@ from pm_orchestrator import (
     conversation,
     cross_review,
     harnesses,
+    recovery,
     redispatch,
     server,
     spec_review,
@@ -443,12 +444,124 @@ def test_empty_attempt_evidence_and_settings_must_match(old):
         assert preview(changed) is None
 
 
+NEON = "gemini-4-neon-xhigh"
+CONFLICT = f'invalid model selection (--model "{NEON}" --effort "max"): --model {NEON} conflicts with --effort=max'
+
+
+def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path):
+    """Recreate the old launch failure using the real queue, runner events and PM error handler."""
+    def rejected(self, root, messages, schema, writable):
+        assert self.model == NEON and self.effort == "max" and not writable
+        self.event_sink("harness.activity", self.actor, {
+            "backend": "antigravity", "step": 1, "effort": "max", "summary": "transport.fallback",
+            "transport": "headless", "tool_name": "",
+        })
+        raise harnesses.OrchestratorError(CONFLICT)
+
+    with monkeypatch.context() as old_runtime:
+        old_runtime.setattr(harnesses, "preset_effort", lambda *args: None)
+        old_runtime.setattr(harnesses.AntigravityHarnessRunner, "_invoke", rejected)
+        response = client.post(URL + "/execute", json=body)
+        assert response.status_code == 500 and response.json()["detail"] == CONFLICT
+    monkeypatch.setattr(harnesses, "_codex_settings", lambda home: ("writer", "", {}))
+    before = client.get(URL).raise_for_status().json()
+    assert before["resume_available"] and not before.get("redispatch") and not delivered
+    offer = before["verification_resume"]
+    assert offer == {"changed_files": 3, "passed_checks": len(SCRIPTS), "criteria_count": 2, "key": offer["key"]}
+    raw = pm.store.get_project_detail("p")
+    snapshot = raw.view.current_snapshot
+    assert raw.view.work_orders[-1].blocked_reason == CONFLICT
+    assert raw.view.work_orders[-2].status == "awaiting_review"
+    assert raw.grants[-1].reason == "blocked" and raw.grants[-1].revoked_at
+    assert pm.workspace.compute_snapshot() == snapshot != body["plan"]["snapshot"]
+    for change in [
+        lambda d: d.events[-1].payload.update(error="other"),
+        lambda d: d.events[-2].payload.update(tool_name="run_command"),
+        lambda d: d.events[-4].payload.update(summary="turn.started"),
+        lambda d: d.events[-5].payload.update(attempt_id="other"),
+        lambda d: d.events[-5].payload.update(effort="high"),
+        lambda d: d.events[-5].payload.update(source="default"),
+        lambda d: d.events[-6].payload["model_identity"].update(model="unknown"),
+        lambda d: d.events[-7].payload.update(snapshot="elsewhere"),
+        lambda d: d.events[-8].payload.update(snapshot="different"),
+        lambda d: d.grants[-1].write_scope.append("src/web"),
+        lambda d: setattr(d.grants[-1], "revoked_at", ""),
+        lambda d: setattr(d.view.work_orders[-1], "phase", m.Phase.EXECUTION),
+        lambda d: d.view.work_orders[-1].write_scope.append("src/web"),
+        lambda d: d.view.work_orders[-1].allowed_tools.append("edit_file"),
+        lambda d: d.view.work_orders[-1].dependencies.clear(),
+        lambda d: d.deliverables[-1].changed_files.clear(),
+        lambda d: d.deliverables[-1].unresolved_issues.append("pending"),
+        lambda d: setattr(d.grants[-2], "reason", "approved"),
+        lambda d: setattr(d.view, "code_accepted", True),
+        lambda d: d.pending_turns.append(m.QueuedTurn(queued_id="a" * 16, mode="chat", text="later")),
+    ]:
+        altered = raw.model_copy(deep=True)
+        change(altered)
+        assert not recovery.resolve_resume(altered, pm.workspace, snapshot=snapshot, features=WITH_QA)
+    assert not recovery.resolve_resume(raw, pm.workspace, snapshot=snapshot, features=FeatureSettings(work_orders_enabled=True))
+    count = len(calls)
+    after = client.post(URL + "/turn", json={"text": "继续验收", "sync": True}).raise_for_status().json()
+    assert "继续验收" in after["messages"][-1]["content"] and after["verification_resume"] == offer
+    assert after["grants"] == before["grants"] and len(calls) == count
+    url = URL + "/resume"
+    action = {"sync": True, "verification_key": offer["key"]}
+    assert client.post(url, json={"sync": True}).status_code == 409
+    assert client.post(url, json=action | {"verification_key": "f" * 64}).status_code == 409
+    stamp = client.headers.pop("X-PM-Session-Created-At")
+    assert client.post(url, json=action).status_code == 409
+    client.headers["X-PM-Session-Created-At"] = stamp
+    with monkeypatch.context() as changed:
+        changed.setattr(server.delivery, "enabled", lambda *args: False)
+        assert client.post(url, json=action).status_code == 409
+    pm.store.set_project_meta("p", harness_config=configured("other"))
+    assert client.post(url, json=action).status_code == 409
+    pm.store.set_project_meta("p", harness_config=raw.harness_config)
+    (tmp_path / "other.txt").write_text("drifted")
+    assert client.post(url, json=action).status_code == 409 and not client.get(URL).json()["resume_available"]
+    (tmp_path / "other.txt").write_text("unchanged")
+    with monkeypatch.context() as offline:
+        offline.setattr(server, "probe_antigravity", lambda: SimpleNamespace(
+            available=False, authenticated=False, display_name="QA", detail="offline"))
+        assert client.post(url, json=action).status_code == 400
+    # Slow checks may race an external edit either before or after acquiring the workspace lock.
+    def drift():
+        (tmp_path / "other.txt").write_text("changed during probe")
+        return SimpleNamespace(available=True, authenticated=True)
+
+    for module in (server, harnesses):
+        with monkeypatch.context() as changed:
+            changed.setattr(module, "probe_antigravity", drift)
+            assert client.post(url, json=action).status_code == 409
+        assert (tmp_path / "other.txt").read_text() == "changed during probe"
+        (tmp_path / "other.txt").write_text("unchanged")
+        assert client.get(URL).json()["verification_resume"] == offer
+    with monkeypatch.context() as changed:
+        def disable_qa():
+            client.put("/api/features", json=WITH_QA.model_dump() | {"qa_enabled": False}).raise_for_status()
+            return SimpleNamespace(available=True, authenticated=True)
+
+        changed.setattr(harnesses, "probe_antigravity", disable_qa)
+        assert client.post(url, json=action).status_code == 409
+    client.put("/api/features", json=WITH_QA.model_dump()).raise_for_status()
+    assert client.get(URL).json()["verification_resume"] == offer
+    assert pm.store.list_grants("p") == raw.grants and len(calls) == count and not delivered
+    result = client.post(url, json=action).raise_for_status().json()
+    assert calls[count:] == [("qa", NEON, "_ExternalExecutionReport"), ("pm", NEON, "ReviewReport")]
+    assert result["grants"][:-1] == before["grants"] and result["grants"][-1]["role_id"] == "qa"
+    assert not result["grants"][-1]["write_scope"] and result["workflow"] == before["workflow"]
+    assert result["deliverables"][:-1] == before["deliverables"]
+    assert result["view"]["current_snapshot"] == snapshot and not result.get("verification_resume")
+    assert client.post(url, json=action).status_code == 409
+    return result
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")
-@pytest.mark.parametrize(
-    "reviewer,passing", [("reader", True), ("gemini-4-neon-xhigh", True), ("gemini-4-neon-xhigh", False)]
-)
+@pytest.mark.parametrize("reviewer,passing,resume", [
+    ("reader", True, False), (NEON, True, False), (NEON, False, False), (NEON, True, True), (NEON, False, True),
+])
 def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
-    old, client, monkeypatch, tmp_path, reviewer, passing
+    old, client, monkeypatch, tmp_path, reviewer, passing, resume
 ):
     pm, original = old
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
@@ -528,7 +641,7 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
         if schema is m.ReviewReport:
             assert self.model == reviewer and not writable
             if reviewer != "reader":
-                assert self.backend == "antigravity" and self.effort == "max"
+                assert self.backend == "antigravity" and self.effort == "xhigh"
             return schema(
                 review_id="fake",
                 project_id="p",
@@ -587,7 +700,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
 
     monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
     monkeypatch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", invoke)
-    result = client.post(URL + "/execute", json=body).raise_for_status().json()
+    result = (_check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path) if resume
+              else client.post(URL + "/execute", json=body).raise_for_status().json())
     assert result["harness_config"] == before["harness_config"]
     assert delivered == ([result["view"]["current_snapshot"]] if passing and reviewer != "reader" else [])
     if not passing:
@@ -600,7 +714,7 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     assert result["workflow"]["plan"]["revision"] == 2 and result["workflow"]["plan"]["token"] != original.token
     assert result["workflow"]["plan"]["write_scope"] == original.write_scope
     assert result["view"]["work_orders"][0] == before["view"]["work_orders"][0]
-    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3
+    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3 + int(resume)
     assert all(g["revoked_at"] for g in result["grants"])
     assert result["specs"][-1]["acceptance_criteria"] == [
         {"id": "A", "description": "label", "verifiable_by": "qa", "mandatory": True},

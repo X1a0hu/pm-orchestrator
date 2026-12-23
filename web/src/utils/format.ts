@@ -1,8 +1,14 @@
-import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ProjectEvent, RoutingTier, WorkOrder } from "../types/api";
+import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ProjectEvent, ReasoningEffort, RoutingTier, WorkOrder } from "../types/api";
 
 const engines: Record<HarnessBackend, string> = {
   codex: "Codex", antigravity: "Antigravity", custom_api: "Custom API",
 };
+
+// Match the host even before the catalog arrives or when a model ID was typed manually.
+export function presetEffort(backend: HarnessBackend, model?: string | null) {
+  if (backend !== "antigravity") return undefined;
+  return /^(?:gemini|claude)-[\w.-]+-(none|low|medium|high|xhigh|max)$/.exec(model?.trim() ?? "")?.[1] as ReasoningEffort | undefined;
+}
 
 // The engine picker advertises Gemini support. Historical routes keep the
 // actual engine and model names, including non-Gemini Antigravity models.
@@ -64,7 +70,8 @@ export function modelDisplay(data: HarnessesResponse | null, config: ProjectHarn
   const levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const effortLabel = cap && effort && levels.indexOf(cap) < levels.indexOf(effort) ? "角色上限 " + cap : effort;
   const tier = (binding ? binding.service_tier : config.default_service_tier) ?? engine?.default_service_tier;
-  const full = [engines[backend], model, effortLabel, tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
+  const full = [engines[backend], model, presetEffort(backend, model) ? null : effortLabel,
+    tier === "priority" ? "Fast" : null].filter(Boolean).join(" · ");
   return {full, short: model || engines[backend]};
 }
 

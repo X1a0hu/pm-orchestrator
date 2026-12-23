@@ -3,7 +3,7 @@ import { RefreshCw, RotateCcw, X, Zap } from "lucide-react";
 import { getModels, type ModelCatalog } from "../api/client";
 import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ReasoningEffort, RoleAssignment, RoleManifest, RoutingTier } from "../types/api";
 import { roleTargets, routingTiers, updateModel, updateTier, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
-import { engineChoiceLabel, modelLabel, roleLabel, routingTierLabels } from "../utils/format";
+import { engineChoiceLabel, modelLabel, presetEffort, roleLabel, routingTierLabels } from "../utils/format";
 import { advisorTargets } from "../utils/consultation";
 
 // Pickers for the same engine share a pending request and update together.
@@ -88,11 +88,12 @@ export function ModelPicker({ engines, backend, label, value, onChange, tuning, 
     return supported?.length ? supported : commonEfforts[backend];
   };
   const efforts = levels(value);
+  const preset = presetEffort(backend, value || fallback);
   const fast = capabilities(value)?.fast !== false;
   const {effort, service_tier: tier} = tuning;
   function selectModel(id: string) {
     onChange(id, {
-      effort: effort && levels(id).includes(effort) ? effort : null,
+      effort: !preset && !presetEffort(backend, id) && effort && levels(id).includes(effort) ? effort : null,
       service_tier: tier === "priority" && capabilities(id)?.fast === false ? "default" : tier,
     });
   }
@@ -126,12 +127,15 @@ export function ModelPicker({ engines, backend, label, value, onChange, tuning, 
       autoFocus required maxLength={256} value={value} onChange={e => selectModel(e.target.value.trim())} />}
     <div className="model-tuning">
       <label className="field field-label">思考强度
-        <select className="select" aria-label={label + "思考强度"} disabled={disabled}
-          value={effort ?? ""} onChange={e => onChange(value, {...tuning, effort: (e.target.value as ReasoningEffort) || null})}>
-          <option value="">引擎默认{status?.default_effort ? " · " + status.default_effort : ""}</option>
-          {effort && !efforts.includes(effort) && <option value={effort} disabled>{effort}（未确认）</option>}
-          {efforts.map(id => <option key={id} value={id}>{effortNames[id]} · {id}</option>)}
+        <select className="select" aria-label={label + "思考强度"} disabled={disabled || !!preset}
+          value={preset ?? effort ?? ""} onChange={e => onChange(value, {...tuning, effort: (e.target.value as ReasoningEffort) || null})}>
+          {preset ? <option value={preset}>{effortNames[preset]} · {preset}（随模型）</option> : <>
+            <option value="">引擎默认{status?.default_effort ? " · " + status.default_effort : ""}</option>
+            {effort && !efforts.includes(effort) && <option value={effort} disabled>{effort}（未确认）</option>}
+            {efforts.map(id => <option key={id} value={id}>{effortNames[id]} · {id}</option>)}
+          </>}
         </select>
+        {preset && <span className="field-helper">此模型已包含思考强度。需要调整时，请在模型列表选择其他档位。</span>}
       </label>
       {backend === "codex" && <div className="field">
         <span className="field-label">速度</span>

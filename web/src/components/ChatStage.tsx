@@ -14,7 +14,7 @@ import { stopProject, type MessageHit } from "../api/client";
 import { MessageContext } from "./MessageSearch";
 import { messageCursor } from "../api/projectSync";
 import { EarlierHistory } from "./EarlierHistory";
-import { currentOrders, redispatchPlan, resumeLabel } from "../utils/progress";
+import { currentOrders, redispatchPlan, resumeLabel, verificationResume } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
@@ -312,6 +312,10 @@ export function ChatStage({
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
   const retryPlan = redispatchPlan(detail, config?.features);
+  const verification = verificationResume(detail, config?.features);
+  const previousFailure = verification && detail
+    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked")?.blocked_reason : null;
+  const waitingForAction = !!(retryPlan || verification);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
   const confirmationRef = useRef<HTMLDivElement>(null);
@@ -359,7 +363,9 @@ export function ChatStage({
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
   const canEditPlan = canManagePlan && !!plan && !hasDraft && !editing && mode !== "auto" && !detail?.workspace_busy;
   const canExecute = canEditPlan && !detail?.dispatch_issue;
-  const canRedispatch = canManagePlan && !!retryPlan && !hasDraft && !consultants && !editing && mode !== "auto";
+  const recoveryHint = hasDraft || consultants ? "请先处理输入框里的草稿或咨询对象。" :
+    mode === "auto" ? "请先关闭输入框的自动交付模式。" : "";
+  const canRecover = canManagePlan && waitingForAction && !recoveryHint && !editing;
   const canDeliver = canManagePlan && !!delivery?.action && !detail?.workspace_busy && !discussing;
   const queueFollowUp = detail?.workflow.mode === "execute" &&
     (firstQueued?.mode === "chat" || (firstQueued?.mode === "assistant" && !canIterate));
@@ -410,7 +416,7 @@ export function ChatStage({
   }
 
   async function confirmPlan(retry = false) {
-    if (retry ? !canRedispatch : !canExecute) return;
+    if (retry ? !retryPlan || !canRecover : !canExecute) return;
     setSubmitting(true);
     setComposerError("");
     try {
@@ -427,10 +433,11 @@ export function ChatStage({
 
   async function resumeExecution() {
     if (!detail?.resume_available || !canManagePlan) return;
+    if (detail.verification_resume && (!verification || !canRecover)) return;
     setSubmitting(true);
     setComposerError("");
-    try { await onDialog({resume: true}); setSelectedMode("chat"); }
-    catch (err) { setComposerError(String(err)); }
+    try { await onDialog({resume: true, verification_key: verification?.key}); setSelectedMode("chat"); }
+    catch (err) { setComposerError(String(err)); if (verification) onRefresh(); }
     finally { setSubmitting(false); }
   }
 
@@ -452,7 +459,7 @@ export function ChatStage({
   const composerPlaceholder = detecting ? "可以先写下需求…" : needsSetup ? "输入需求，配置引擎后发送…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" : consultants?.length ? "想请这些成员一起看什么？" :
     shouldQueue ? "补充消息，排队发送…" : plan && mode === "assistant" ? "继续追问，或选「规划」修改计划…" :
-    retryPlan && mode === "chat" ? "开工请确认上方派工…" :
+    verification && mode === "chat" ? "点击上方「继续验收」恢复任务…" : retryPlan && mode === "chat" ? "开工请确认上方派工…" :
     mode === "assistant" ? "向 PM 提问，或输入 @ 点名成员…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
@@ -532,7 +539,7 @@ export function ChatStage({
     ? "idle"
     : detail.running
     ? "working"
-    : retryPlan || status === "clarifying" ||
+    : waitingForAction || status === "clarifying" ||
       status === "waiting_user" ||
       status === "waiting_approval"
     ? "waiting"
@@ -568,7 +575,7 @@ export function ChatStage({
     <span className="model-full">{modelPillText}</span><span className="model-short">{shortModel}</span><ChevronDown size={14}/>
   </button>;
   const modeLabel = mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话";
-  const stageStatus = planning ? "PM 正在规划" : retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
+  const stageStatus = planning ? "PM 正在规划" : verification ? "可继续验收" : retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
     plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel;
   const starters = !detail && mode !== "auto" && <Starters
     scenarios={config?.demo_scenarios ?? []} offline={needsSetup} busy={busy}
@@ -671,12 +678,12 @@ export function ChatStage({
               const current = !done && (index === 0 || item.step === detail.current_step || (release && status === "completed"));
               const warn =
                 current &&
-                (retryPlan || detail.view.status === "clarifying" ||
+                (waitingForAction || detail.view.status === "clarifying" ||
                   detail.view.status === "waiting_user" ||
                   detail.view.status === "waiting_approval");
               const bad =
                 current &&
-                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !retryPlan) ||
+                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !waitingForAction) ||
                   detail.view.status === "reconciling_operation");
               const cls = bad
                 ? "step-pill step-pill--bad"
@@ -703,7 +710,7 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              {executing ? "研发进行中" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
+              {executing ? "研发进行中" : verification ? "待验收" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
               <span
@@ -750,6 +757,7 @@ export function ChatStage({
               const found = located?.seq === priorCount + index + 1;
               const round = human && rounds.get(msg.message_id);
               const isError = msg.kind === "error";
+              const launchError = isError && !found && msg.role === "system" && msg.content === previousFailure;
               const roleId = authorRoles.get(msg.actor) ?? msg.actor;
               const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
               const questions = Array.isArray(msg.metadata?.questions)
@@ -768,14 +776,18 @@ export function ChatStage({
                     date={msg.created_at} text={msg.content || questions.join("\n")}/>}
                   <div
                     className={
-                      isError
+                      isError && !launchError
                         ? "bubble bubble--error"
                         : human
                         ? "bubble bubble--user"
                         : msg.kind === "plan" ? "bubble bubble--bot plan-document" : "bubble bubble--bot"
                     }
                   >
-                    {human || isError ? <div>{msg.content}</div> :
+                    {launchError ? <div className="review-summary"><details
+                      onToggle={event => { if (event.currentTarget.open) followBottom.current = false; }}>
+                      <summary>上次验收未启动 · 查看原始错误<ChevronDown size={14} aria-hidden/></summary>
+                      <div>{msg.content}</div>
+                    </details></div> : human || isError ? <div>{msg.content}</div> :
                       msg.kind === "review_summary" && msg.metadata.lightweight && msg.metadata.code_accepted && msg.content.length > 220
                         ? <ReviewSummary text={msg.content} detail={detail}/>
                         : <AgentMessage text={msg.content || questions.join("\n")} />}
@@ -803,9 +815,32 @@ export function ChatStage({
             })}
 
             <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />
-            {executionView && !retryPlan && detail.view.work_orders.length > 0 && (
+            {executionView && !waitingForAction && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
+            {verification && <section className="execution-confirm redispatch-card" aria-label="恢复独立验收">
+              <div className="confirmation-heading"><ClipboardCheck size={16} aria-hidden/>
+                <h2>开发改动已保留</h2><span>待验收 · {shortHash(detail.view.current_snapshot)}</span>
+              </div>
+              <p>上次 QA 因模型和思考强度冲突未能启动。参数已修正，可直接继续独立验收。</p>
+              <dl className="redispatch-team">
+                <div><dt>已修改</dt><dd>{verification.changed_files} 个文件</dd></div>
+                <div><dt>开发自测通过</dt><dd>{verification.passed_checks} 项</dd></div>
+                <div><dt>待验收</dt><dd>{verification.criteria_count} 项</dd></div>
+              </dl>
+              <details onToggle={event => { if (event.currentTarget.open) followBottom.current = false; }}>
+                <summary>查看改动文件和验收要求</summary>
+                <ul>{detail.deliverables.find(d => d.result_snapshot === detail.view.current_snapshot && d.changed_files.length &&
+                  d.spec_version === detail.view.current_spec_version)?.changed_files.map(path => <li key={path}>{path}</li>)}</ul>
+                <ul>{detail.specs.at(-1)?.acceptance_criteria.map(c => <li key={c.id}>{c.id} · {c.description}</li>)}</ul>
+              </details>
+              <div className="delivery-note">如需返工，PM 会按原计划调度。{deliveryEnabled && "验收和自动测试通过后，将部署到生产环境并推送代码。"}</div>
+              {recoveryHint && <p className="field-helper">{recoveryHint}</p>}
+              <div className="dialog-options">
+                <button type="button" className="btn btn--primary" disabled={!canRecover}
+                  onClick={() => void resumeExecution()}><Play size={14} aria-hidden/>继续验收</button>
+              </div>
+            </section>}
             {retryPlan && detail.redispatch ? <section className="execution-confirm redispatch-card" aria-label="重新派工确认">
               <div className="confirmation-heading"><RefreshCw size={16} aria-hidden/>
                 <h2>按原计划重新派工</h2><span>工作区未变化 · {shortHash(retryPlan.snapshot)}</span>
@@ -830,11 +865,10 @@ export function ChatStage({
               </details>
               {retryLimit}
               {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
-              {hasDraft || consultants ? <p className="field-helper">请先处理输入框里的草稿或咨询对象。</p> :
-                mode === "auto" && <p className="field-helper">关闭自动交付模式后可按原计划重新派工。</p>}
+              {recoveryHint && <p className="field-helper">{recoveryHint}</p>}
               <div className="dialog-options">
                 <button type="button" className="btn" onClick={() => onOpenSettings("review")}>选择终审模型</button>
-                <button type="button" className="btn btn--primary" disabled={!canRedispatch}
+                <button type="button" className="btn btn--primary" disabled={!canRecover}
                   onClick={() => void confirmPlan(true)}><Play size={14} aria-hidden/>确认并重新派工</button>
               </div>
             </section> : replan && detail.dispatch_issue && !detail.running && <section className="execution-confirm" aria-label="派工诊断">
@@ -928,7 +962,7 @@ export function ChatStage({
           </div>}
           {isPmChannel && live && detail?.workspace_busy && !detail.running &&
             <div className="execution-strip" role="status">工作区正忙，空闲后会自动刷新。</div>}
-          {isPmChannel && live && detail?.resume_available && !approvalPending && !detail.running &&
+          {isPmChannel && live && detail?.resume_available && !detail.verification_resume && !approvalPending && !detail.running &&
             <div className="execution-strip">
               <span>{resumePhase}已暂停 · 可从断点继续</span>
               <button type="button" className="resume-execution" disabled={!canManagePlan}
@@ -1034,7 +1068,7 @@ export function ChatStage({
               onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>
               <ClipboardCheck size={14}/>查看计划
             </button>}
-            {live && detail && !scopeLocked && mode !== "auto" && !plan && !hasDraft && !editing &&
+            {live && detail && !scopeLocked && mode !== "auto" && !plan && !verification && !hasDraft && !editing &&
               !(replan && detail.dispatch_issue && !retryPlan) && (
               <button type="button" className="plan-action create-plan" disabled={!canManagePlan || !!detail.workspace_busy}
                 title="请 PM 根据已有讨论生成计划" onClick={() => void sendMessage(true)}>

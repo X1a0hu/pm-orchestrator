@@ -30,13 +30,21 @@ export function isDiscussion(event: ProjectEvent) {
 }
 
 // Only a server-verified offer can supersede the old batch's status in the current conversation.
+function idleBatch(detail: ProjectDetailResponse, features?: FeatureSettings) {
+  return detail.mode === "live" && detail.session_state === "active" && detail.workflow.mode === "execute" &&
+    detail.view.status === "blocked" && !detail.view.pending_approvals.length && !detail.running && !detail.executing &&
+    !detail.discussing && !detail.pending_turns?.length && !detail.candidate_changed && !detail.workspace_busy &&
+    detail.delivery?.status !== "running" && features?.work_orders_enabled !== false && features?.qa_enabled !== false;
+}
+
 export function redispatchPlan(detail: ProjectDetailResponse | null, features?: FeatureSettings) {
-  if (!detail?.redispatch || !detail.dispatch_issue || detail.mode !== "live" || detail.session_state !== "active" ||
-    detail.workflow.mode !== "execute" || detail.view.status !== "blocked" || detail.view.pending_approvals.length ||
-    detail.resume_available || detail.running || detail.executing || detail.discussing || detail.pending_turns?.length ||
-    detail.candidate_changed || detail.workspace_busy || detail.delivery?.status === "running" ||
-    features?.work_orders_enabled === false || features?.qa_enabled === false) return null;
-  return detail.workflow.plan;
+  return detail?.redispatch && detail.dispatch_issue && !detail.resume_available && idleBatch(detail, features)
+    ? detail.workflow.plan : null;
+}
+
+export function verificationResume(detail: ProjectDetailResponse | null, features?: FeatureSettings) {
+  return detail?.verification_resume?.key && detail.resume_available && detail.workflow.plan && idleBatch(detail, features)
+    ? detail.verification_resume : null;
 }
 
 export function currentOrders(detail: ProjectDetailResponse) {
@@ -58,6 +66,7 @@ export function currentOrders(detail: ProjectDetailResponse) {
 }
 
 export function resumeLabel(detail: ProjectDetailResponse) {
+  if (verificationResume(detail)) return "验收";
   if (!currentOrders(detail).length) {
     for (let i = detail.events.length - 1; i >= 0; i--) {
       const type = detail.events[i].event_type;
@@ -83,7 +92,8 @@ export function executionProgress(detail: ProjectDetailResponse) {
   for (const event of round) {
     const type = event.event_type;
     if (type === "project.resumed") start = event;
-    if (type === "project.resumed" && event.payload.phase === "review") stage = "继续评审";
+    if (type === "project.resumed" && event.payload.phase === "verification") stage = "继续验收";
+    else if (type === "project.resumed" && event.payload.phase === "review") stage = "继续评审";
     else if (stages[type]) stage = stages[type];
     if (type === "spec.review_started") reviewers.add(event.actor);
     if (["spec.feedback", "spec.signature_reused", "spec.review_failed"].includes(type)) reviewers.delete(event.actor);

@@ -299,7 +299,7 @@ export async function getProject(projectId: string, signal?: AbortSignal, create
 export function sendDialog(projectId: string, action: import("../types/api").DialogAction, createdAt?: string) {
   const route = "queue_action" in action ? "queue" : "deliver" in action ? "deliver" : "resume" in action ? "resume" : "plan" in action ? "execute" : "turn";
   const body = "deliver" in action ? {sync: false} :
-    "resume" in action ? {sync: false, extra_rework: action.extra_rework} : action;
+    "resume" in action ? {sync: false, extra_rework: action.extra_rework, verification_key: action.verification_key} : action;
   return requestDetail(`/api/projects/${encodeURIComponent(projectId)}/${route}`,
     {method: "POST", body: JSON.stringify(body)}, createdAt);
 }

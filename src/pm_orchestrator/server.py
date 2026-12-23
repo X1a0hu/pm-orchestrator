@@ -44,7 +44,8 @@ from pm_orchestrator.harness_login import HarnessLogins, LoginRequest
 from pm_orchestrator.harness_rpc import DiscussionSessions, HarnessInterrupted, HarnessTimeout
 from pm_orchestrator.harnesses import (
     CODEX_EFFORT_CAPS, CUSTOM_API_PRESETS, CustomAPIConfigStore, RoutingAgentRunner, gemini_catalog, list_harness_models,
-    Sub2APICatalog, check_engine, check_review_sandbox, codex_catalog, codex_sandbox, probe_antigravity, probe_codex,
+    Sub2APICatalog, check_engine, check_review_sandbox, codex_catalog, codex_sandbox, preset_effort, probe_antigravity,
+    probe_codex,
 )
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
 from pm_orchestrator.interfaces import OrchestratorError, PolicyViolationError, ProjectNotFoundError, WorkspaceChangedError
@@ -209,6 +210,7 @@ class Resume(m.StrictModel):
     sync: bool = False
     extra_rework: recovery.ExtraRework | None = None
     qa_recheck: recovery.QARecheck | None = None
+    verification_key: str | None = Field(default=None, pattern=r'^[0-9a-f]{64}$')
 
 
 SCENARIOS = {
@@ -355,6 +357,12 @@ class ProjectJobs:
             token = stop_signal.set(cancel)
             try:
                 action()
+            except recovery.VerificationChanged as exc:
+                # No new work started. Keep the old launch receipts intact for a fresh confirmation.
+                if sync:
+                    raise HTTPException(409, str(exc)) from exc
+                self.store.save_message(m.ConversationMessage(message_id=f'msg-{uuid4().hex}', project_id=pid,
+                    role='system', actor='system', kind='status', content=str(exc)))
             except QueueChangedError as exc:
                 # Another tab changed the queue before the user message was committed.
                 # No discussion started and the project status must remain unchanged.
@@ -702,6 +710,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if backend == m.HarnessBackend.CODEX:
                 return codex_catalog(sub2api_catalog.refresh())
             names = list_harness_models(backend, config)
+            if backend == m.HarnessBackend.ANTIGRAVITY:
+                options = {name: {'efforts': [level], 'fast': False} for name in names
+                           if (level := preset_effort(backend, name))}
+                return {'models': names, 'options': options}
             if config and (catalog := gemini_catalog(config, names)):
                 return catalog
             return {'models': names}
@@ -1206,8 +1218,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         detail.view.code_accepted = False
                         detail.delivery_ready = False
                     current_features = feature_controller.settings if detail.mode == 'live' else FeatureSettings.full()
-                    detail.resume_available = recovery.resolve_resume(
-                        detail, workspace, snapshot=snapshot, features=current_features) is not None
+                    continuation = recovery.resolve_resume(detail, workspace, snapshot=snapshot, features=current_features)
+                    detail.resume_available = continuation is not None
+                    if continuation:
+                        detail.verification_resume = continuation.verification
                     if not detail.resume_available and (issue := dispatch.blocked_assignment(detail)):
                         detail.dispatch_issue = issue
                         detail.plan_warnings = plan_warnings(detail, current_features)
@@ -1456,12 +1470,13 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     def resume_batch(project_id: str, body: Resume, response: Response,
                      history_limit: HistoryLimit = None, created_at: SessionCreatedAt = None) -> m.ProjectDetailResponse:
         return resume_project(project_id, body.sync, response, history_limit, created_at,
-                              extra=body.extra_rework, qa_recheck=body.qa_recheck)
+                              extra=body.extra_rework, qa_recheck=body.qa_recheck, verification_key=body.verification_key)
 
-    def resume_project(project_id, sync, response, history_limit, created_at, *, review_command="", extra=None, qa_recheck=None):
+    def resume_project(project_id, sync, response, history_limit, created_at, *, review_command="", extra=None,
+                       qa_recheck=None, verification_key=None):
         def validate(view, store):
             validate_conversation(view, store)
-            detail = store.get_project_detail(project_id)
+            detail = delivery.present(store.get_project_detail(project_id), delivery_config)
             if not detail.workspace_path or not Path(detail.workspace_path).is_dir():
                 raise HTTPException(409, '工作区不存在，无法安全续跑')
             flags = feature_controller.settings
@@ -1471,6 +1486,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 with _check_workspace(detail.workspace_path) as workspace:
                     plan = recovery.resolve_resume(detail, workspace, review_command=review_command, extra=extra,
                                                    qa_recheck=qa_recheck, features=flags)
+                    verification = plan.verification if plan else None
+                    if (verification_key != (verification.key if verification else None)
+                            or verification and created_at != detail.created_at):
+                        raise HTTPException(409, '验收断点、工作区或模型设置已变化，请刷新后重新核对')
                     if (plan and plan.phase in {'cross_review', 'qa_recheck', 'orders', 'rework'}
                             and hasattr(RoutingAgentRunner, 'model_bindings')):
                         # PM discussion and code review can use different engines.
@@ -1495,7 +1514,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 raise HTTPException(409, 'Codex 沙箱实测未通过，无法续跑')
         return mutate(project_id, sync, response, validate,
                       lambda pm: recovery.resume(pm, project_id, review_command=review_command, extra=extra,
-                                                 qa_recheck=qa_recheck),
+                                                 qa_recheck=qa_recheck, verification_key=verification_key,
+                                                 current_features=lambda: feature_controller.settings),
                       history_limit=history_limit, created_at=created_at, on_admit=lambda store: store.pause_queue(project_id))
 
     @app.post('/api/projects/{project_id}/answer', responses={202: {'model': m.ProjectDetailResponse}})

@@ -22,6 +22,9 @@ codex = binary.name == "codex"
 with (binary.parent / "calls").open("a") as log:
     print(sys.argv[1], file=log)
 if sys.argv[1] not in ("app-server", "acp"):
+    if case == "preset-fallback":
+        assert sys.argv[sys.argv.index("--model") + 1] == "gemini-4-neon-xhigh"
+        assert "--effort" not in sys.argv
     if case == "effort-fallback":
         if codex:
             assert 'model_reasoning_effort="high"' in sys.argv and 'service_tier="default"' in sys.argv
@@ -45,7 +48,7 @@ def ask(method, result):
     send(id=req["id"], result=result)
     return req["params"]
 
-if case == "unavailable" or (case == "effort-fallback" and codex):
+if case in ("unavailable", "preset-fallback") or (case == "effort-fallback" and codex):
     sys.exit(1)
 ask("initialize", {"protocolVersion": 1})
 if codex:
@@ -74,7 +77,7 @@ else:
     assert params["cwd"] == os.getcwd() and params["mcpServers"] == []
     mode = ask("session/set_mode", {})["modeId"]
     assert mode == ("accept-edits" if case == "writable" else "plan")
-    assert ask("session/set_model", {})["modelId"] == "chosen"
+    assert ask("session/set_model", {})["modelId"] == ("gemini-4-neon-xhigh" if case == "preset" else "chosen")
     if case == "effort":
         assert ask("session/set_config_option", {}) == {"sessionId":"s","configId":"effort","value":"high"}
     req = read()
@@ -142,3 +145,22 @@ def test_rpc(tmp_path, monkeypatch, backend, case):
             assert events[-1]["summary"] == "turn.completed"
     assert (folder / "calls").read_text().splitlines() == expected
     assert "do-not-forward" not in str(events)
+
+
+@pytest.mark.parametrize("case", ["preset", "preset-fallback"])
+@pytest.mark.parametrize("choice", [None, "max", "xhigh"])
+def test_antigravity_variant_uses_a_single_selector_on_both_transports(tmp_path, monkeypatch, case, choice):
+    folder = tmp_path / case
+    folder.mkdir()
+    binary = folder / "agy"
+    binary.write_text(f"#!{sys.executable}\n" + CLI)
+    binary.chmod(0o700)
+    monkeypatch.setenv("PM_ANTIGRAVITY_BIN", str(binary))
+    events = []
+    runner = h.AntigravityHarnessRunner(None, WorkspaceManager(tmp_path / "test"),
+        model="gemini-4-neon-xhigh", effort=choice, timeout_seconds=4,
+        event_sink=lambda _, actor, payload: events.append(payload))
+    assert runner.complete_json([{"content": "a" * 70000}], Reply).ok
+    assert {event["effort"] for event in events} == {"xhigh"}
+    expected = ["acp"] if case == "preset" else ["acp", "--input-format"]
+    assert (folder / "calls").read_text().splitlines() == expected

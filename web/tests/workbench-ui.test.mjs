@@ -79,6 +79,14 @@ test("a verified redispatch appears as pending in the PM and selected session, l
   assert.match(html, /PM 主助手.*data-tone="waiting">待确认.*上次受阻.*旧单只读.*待处理 1/s);
   assert.equal(html.match(/>待确认</g)?.length, 2);
   assert.match(html, /重新派工待确认/);
+  const retry = {...ready, redispatch: undefined, dispatch_issue: "", resume_available: true,
+    verification_resume: {key: "b".repeat(64), changed_files: 10, passed_checks: 5, criteria_count: 15},
+    view: {...ready.view, work_orders: [{...order, role_id: "qa", instance_id: "qa", blocked_reason: "old error"}]}};
+  const qa = roster(retry);
+  assert.match(qa, /PM 主助手.*data-tone="waiting">待验收.*模型参数已修正.*待处理 1.*可继续验收/s);
+  assert.equal(qa.match(/>待验收</g)?.length, 3);
+  assert.doesNotMatch(qa, /重新派工待确认|old error/);
+  assert.doesNotMatch(roster({...retry, candidate_changed: true}), /待验收|可继续验收/);
   for (const changed of [{redispatch: undefined}, {candidate_changed: true}, {workspace_busy: true}, {running: true},
     {pending_turns: [{}]}, {resume_available: true}, {session_state: "archived"}]) {
     const stale = roster({...ready, ...changed});

@@ -860,6 +860,15 @@ class RedispatchOffer(StrictModel):
     criteria_count: int
 
 
+class VerificationResume(StrictModel):
+    """A failed verifier launch on a specific, already submitted candidate."""
+
+    key: str
+    changed_files: int
+    passed_checks: int
+    criteria_count: int
+
+
 class ProjectDetailResponse(StrictModel):
     history: HistoryWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: str = ""
@@ -881,6 +890,7 @@ class ProjectDetailResponse(StrictModel):
     executing: bool = False
     discussing: bool = False
     resume_available: bool = False
+    verification_resume: VerificationResume | None = Field(default=None, exclude_if=lambda v: v is None)
     workflow: Workflow = Field(default_factory=Workflow)
     title: str = ""
     session_state: SessionState = "active"

@@ -662,7 +662,7 @@ export type QueueAction = {workspace: string; created_at: string; queued_id: str
   {queue_action: "cancel" | "pause"}
 );
 export type DialogAction = Turn | QueueAction | { plan: DraftPlan; rework_limit?: number; redispatch_key?: string } |
-  { resume: true; extra_rework?: ExtraRework } | { deliver: true };
+  { resume: true; extra_rework?: ExtraRework; verification_key?: string } | { deliver: true };
 
 export interface Delivery {
   status: "running" | "failed" | "completed";
@@ -727,6 +727,7 @@ export interface ProjectDetailResponse {
   executing: boolean;
   discussing: boolean;
   resume_available?: boolean;
+  verification_resume?: {key: string; changed_files: number; passed_checks: number; criteria_count: number};
   workspace_busy?: boolean;
   current_step: number;
   awaiting_input: AwaitingInput | null;

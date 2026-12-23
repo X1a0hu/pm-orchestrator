@@ -264,6 +264,95 @@ def test_host_regression_cannot_expand_a_qa_grant(tmp_path, monkeypatch, rights,
         assert evidence[0].passed and receipt.sandboxed and receipt.exit_code == 0
 
 
+def _qa_pair(ws, policy, contract, permissions=None):
+    from pm_orchestrator.harnesses import AntigravityHarnessRunner
+
+    order = m.WorkOrder(project_id='p', order_id='q', instance_id='reviewer', role_id='qa', phase='verification',
+        title='verify', goal='test', allowed_tools=['run_command', 'read_file'], criteria_ids=['A'], spec_version=1,
+        base_snapshot=ws.compute_snapshot(), status='in_progress').model_copy(update=permissions or {})
+    grant = policy.issue(order)
+    spec = m.UnifiedSpec(project_id='p', version=1, status='locked', summary='verify', preservation_contract=contract,
+        clauses=[{'clause_id': 'c', 'title': 'scope', 'details': 'scope', 'owner_instance_id': 'reviewer'}],
+        acceptance_criteria=[{'id': 'A', 'description': 'test', 'verifiable_by': 'qa'}])
+    options = {'spec': spec, 'work_order': order, 'role': RoleRegistry.load_default().get('qa')}
+    return AntigravityHarnessRunner(policy, ws), grant, options
+
+
+@pytest.mark.parametrize('permissions,expected', [({}, 2), ({'allowed_commands': ['python -m pytest -q tests/test_one.py']}, 1),
+    ({'read_scope': ['tests']}, 0), ({'allowed_environments': []}, 0), ({'allowed_commands': []}, 0),
+    ({'allowed_tools': ['read_file']}, 0), ({'answer_for': 'someone'}, 0)])
+def test_host_pairs_only_signed_isolated_pytest_files_before_qa(tmp_path, monkeypatch, permissions, expected):
+    ws, policy = WorkspaceManager(tmp_path), PolicyEngine()
+    monkeypatch.setenv('PATH', str(Path(sys.executable).parent), prepend=os.pathsep)
+    checks = ['python -m pytest -q tests/test_one.py', 'python -m pytest -q tests/unit/test_two.py']
+    for name, passes in [('test_one', True), ('unit/test_two', False), ('test_extra', False)]:
+        ws.write_file(f'tests/{name}.py', f'def test_value(): assert {passes}', write_scope=['tests'])
+    unsafe = ['python -m pytest -q tests/test_one.py && echo noop', 'python -m pytest -q tests/../test_one.py',
+              'python -m pytest -q tests/missing.py', 'pytest -k name', 'echo hi']
+    runner, grant, options = _qa_pair(ws, policy, {
+        'baseline_checks': checks + unsafe,
+        'regression_checks': [*checks, *checks, *unsafe, 'python -m pytest -q tests/test_extra.py']}, permissions)
+
+    def inspect(root, messages, schema, writable):
+        records = json.loads(messages[1]['content'])['host_regression'] or []
+        assert [c['command'] for c in records] == checks[:expected]
+        assert [c['exit_code'] for c in records] == [0, 1][:expected]
+        assert all(c['attempt_id'] == grant.attempt_id and c['snapshot_hash'] == grant.issued_snapshot
+                   and c['sandboxed'] for c in records)
+        return schema(summary='checked', verification_passed=True, criteria_claimed=['A'],
+                      proposed_verification_commands=checks[:1] if expected else [])
+
+    monkeypatch.setattr(runner, '_invoke', inspect)
+    delivery, evidence = runner.run_member_execution(**options)
+    assert [c.command for c in delivery.self_check_commands] == checks[:expected]
+    if expected:
+        assert evidence[0].passed is (expected == 1)
+        assert evidence[0].commands == delivery.self_check_commands
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'drift', 'denied'])
+def test_qa_cannot_certify_a_missing_regression_or_retry_a_denial(tmp_path, monkeypatch, failure):
+    from pm_orchestrator.interfaces import CommandExecutionError
+
+    ws, policy = WorkspaceManager(tmp_path), PolicyEngine()
+    commands = ['python -m pytest -q tests/test_one.py', 'python -m pytest -q tests/test_two.py']
+    for command in commands:
+        ws.write_file(command.split()[-1], 'def test_ok(): pass', write_scope=['tests'])
+    runner, grant, options = _qa_pair(ws, policy, {'baseline_checks': commands, 'regression_checks': commands})
+    seen = []
+
+    def run(command, **options):
+        seen.append(command)
+        assert options['timeout_seconds'] is None
+        if command == commands[0]:
+            if failure == 'denied':
+                raise PolicyViolationError('denied')
+            if failure == 'drift':
+                (tmp_path / 'other.txt').write_text('changed')
+            raise CommandExecutionError('timed out')
+        return m.CommandExecutionRecord(command=command, attempt_id=grant.attempt_id, sandboxed=True,
+                                        snapshot_hash=grant.issued_snapshot, exit_code=0)
+
+    def inspect(root, messages, schema, writable):
+        assert failure == 'timeout' and not writable
+        context = json.loads(messages[1]['content'])
+        assert context['host_regression_errors'] == {commands[0]: 'timed out'}
+        assert [c['command'] for c in context['host_regression']] == commands[1:]
+        return schema(summary='checked', verification_passed=True, criteria_claimed=['A'],
+                      proposed_verification_commands=commands)
+
+    monkeypatch.setattr(ws, 'run_command', run)
+    monkeypatch.setattr(runner, '_invoke', inspect)
+    if failure != 'timeout':
+        with pytest.raises(CandidateChangedError if failure == 'drift' else PolicyViolationError):
+            runner.run_member_execution(**options)
+        assert seen == commands[:1]
+        return
+    delivery, evidence = runner.run_member_execution(**options)
+    assert seen == commands and 'timed out' in delivery.unresolved_issues[0]
+    assert not evidence[0].passed and [c.command for c in evidence[0].commands] == commands[1:]
+
+
 @pytest.mark.parametrize('limits,commands', [({}, True), ({'read_only': True}, False),
     ({'allowed_commands': []}, False), ({'allowed_tools': ['read_file']}, False),
     ({'allowed_environments': ['production']}, False), ({'allowed_environments': []}, False)])

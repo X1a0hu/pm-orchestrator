@@ -38,6 +38,31 @@ def test_codex_capabilities_only_enrich_available_models(monkeypatch):
     assert result["options"] == {"active": {"efforts": ["ultra"], "fast": True}}
 
 
+@pytest.mark.parametrize('name,level', [('gemini-4-neon-xhigh', 'xhigh'), ('gemini-4-carbon-medium', 'medium'),
+    ('claude-sonnet-5-5-low', 'low'), ('gemini-pro-orchestrator', None), ('custom-high', None)])
+def test_antigravity_variant_pins_actual_effort_without_editing_saved_settings(tmp_path, monkeypatch, name, level):
+    monkeypatch.setattr('pm_orchestrator.server.list_harness_models', lambda *args: [name])
+    with TestClient(create_app(tmp_path, auth_token='test'), headers={'Authorization': 'Bearer test'}) as client:
+        result = client.get('/api/harnesses/antigravity/models').raise_for_status().json()
+        assert result['models'] == [name]
+        assert result['options'] == ({name: {'efforts': [level], 'fast': False}} if level else {})
+    binding = m.RoleHarnessBinding(backend='antigravity', model=name, effort='max')
+    settings = m.ProjectHarnessConfig(default_backend='antigravity', default_model=name, default_effort='max',
+        role_bindings={'qa': binding, 'review': binding}, tier_bindings={'deep': binding})
+    expected = level or 'max'
+    router = h.RoutingAgentRunner(None, h.WorkspaceManager(tmp_path), settings)
+    try:
+        assert router.effective_binding('pm', 'pm').effort == expected
+        assert router.effective_binding('qa', 'qa').effort == expected
+        assert router.effective_binding('ui', 'writer', 'deep').effort == expected
+        assert next(router.model_bindings()).effort == expected
+        assert router._runner('p', review=True).effort == expected
+        assert settings.default_effort == settings.role_bindings['review'].effort == 'max'
+        assert h.preset_effort('custom_api', name) is None and h.preset_effort('codex', name) is None
+    finally:
+        router.close()
+
+
 def test_reasoning_settings_validation_and_routing(tmp_path):
     with pytest.raises(ValueError):
         m.ProjectHarnessConfig(default_backend="antigravity", default_service_tier="priority")

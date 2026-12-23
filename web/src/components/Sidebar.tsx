@@ -9,7 +9,7 @@ import type {
 } from "../types/api";
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { activeAdvisors, advisorStatus } from "../utils/consultation";
-import { currentOrders, redispatchPlan } from "../utils/progress";
+import { currentOrders, redispatchPlan, verificationResume } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
 import type { Skin } from "../utils/skin";
 import { SkinPicker } from "./SkinPicker";
@@ -64,7 +64,7 @@ function closeSessionMenu() {
 
 type Member = {instanceId: string; roleId: string; status: string; statusText?: string; subtitle: string; tier?: RoutingTier | null};
 
-function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean): Member[] {
+function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean, awaitingQA: boolean): Member[] {
   if (!detail) return [];
   if (detail.workflow.mode !== "execute") {
     const current = activeAdvisors(detail);
@@ -82,9 +82,10 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
   // Support orders can introduce a member after the brief has been accepted.
   for (const order of currentOrders(detail)) {
     const id = order.instance_id;
-    team.set(id, {instanceId: id, roleId: order.role_id, status: order.status,
-      statusText: awaitingRedispatch && order.status === "blocked" ? "上次受阻" : undefined,
-      subtitle: order.blocked_reason || team.get(id)?.subtitle || order.goal});
+    const retry = awaitingQA && order.role_id === "qa" && order.status === "blocked";
+    team.set(id, {instanceId: id, roleId: order.role_id, status: retry ? "waiting" : order.status,
+      statusText: retry ? "待验收" : awaitingRedispatch && order.status === "blocked" ? "上次受阻" : undefined,
+      subtitle: retry ? "模型参数已修正，可继续验收" : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
 }
@@ -171,7 +172,8 @@ export function Sidebar({
   const search = useRef<HTMLInputElement>(null);
   const primary = primarySession(projects);
   const awaitingRedispatch = !!redispatchPlan(detail, config?.features);
-  const team = useMemo(() => participants(detail, awaitingRedispatch), [detail, awaitingRedispatch]);
+  const awaitingQA = !!verificationResume(detail, config?.features);
+  const team = useMemo(() => participants(detail, awaitingRedispatch, awaitingQA), [detail, awaitingRedispatch, awaitingQA]);
   const preview = detail?.workflow.mode === "plan" && !detail.dispatch_issue && detail.workflow.plan?.dispatch_preview;
   const assigned = team.length > 0;
   const available = roles.filter(r => r.id !== "pm").map(r => ({
@@ -187,7 +189,8 @@ export function Sidebar({
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
   const last = detail?.messages.at(-1);
   const pmStatus = detail?.view.status ?? "idle";
-  const pmMood = awaitingRedispatch ? "waiting" : moodForStatus(pmStatus, detail?.running);
+  const pmMood = awaitingRedispatch || awaitingQA ? "waiting" : moodForStatus(pmStatus, detail?.running);
+  const pmLabel = awaitingQA ? "待验收" : awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus);
   const pmSelected = activeView === "chat" && activeBotId === "pm";
   const pmCaption = detail?.title || detail?.view.user_request || (primary ? "新会话" : "提问、规划与协作");
 
@@ -282,7 +285,7 @@ export function Sidebar({
             <span className="roster-item-body">
               <span className="roster-item-top">
                 <span className="roster-name">PM 主助手</span>
-                {pmMood !== "idle" ? <small data-tone={pmMood}>{awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus)}</small> :
+                {pmMood !== "idle" ? <small data-tone={pmMood}>{pmLabel}</small> :
                   last && <time className="roster-time">{new Date(last.created_at).toLocaleTimeString("zh-CN", {hour:"2-digit",minute:"2-digit"})}</time>}
               </span>
               <span className="roster-preview">{pmCaption}</span>
@@ -299,7 +302,7 @@ export function Sidebar({
         {!assigned && !preview && detail?.mode !== "demo" &&
           <RosterGroup {...common} kind="available" roster={available} startOpen={!projects.length}/>}
         <SessionTree projects={projects} workspace={config?.workspace ?? ""} selectedId={selectedProjectId}
-          selectedRedispatch={awaitingRedispatch}
+          selectedRecovery={awaitingQA ? "verification" : awaitingRedispatch ? "redispatch" : undefined}
           selectedHasPlan={detail ? detail.workflow.mode === "plan" && !!detail.workflow.plan && !detail.running : undefined}
           needle={needle} onSelect={onSelectProject} onNew={(path, demo) => { onOpenNewDialog(path, demo); onCloseMobile(); }}
           onChange={onSessionChange}/>

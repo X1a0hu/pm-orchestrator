@@ -167,6 +167,31 @@ test("only an idle host-checked retry shows the original scope, QA, final model 
   assert.match(busy, /<button[^>]*disabled=""[^>]*><svg[^]*?<\/svg>确认并重新派工<\/button>/);
 });
 
+test("a rejected QA launch has one candidate-bound action and preserves the current work", () => {
+  const offer = {key: "d".repeat(64), changed_files: 10, passed_checks: 5, criteria_count: 15};
+  const ready = {...detail, auto_delivery_enabled: true, workflow: {mode: "execute", plan},
+    view: {...detail.view, current_spec_version: 3, status: "blocked"}, resume_available: true, verification_resume: offer,
+    deliverables: [{changed_files: ["<safe>.ts"], result_snapshot: "abc", spec_version: 3}],
+    specs: [{version: 3, status: "locked", acceptance_criteria: preview.proposal.acceptance_criteria}]};
+  const html = render(ready, "main");
+  assert.match(html, /可继续验收.*开发改动已保留.*10 个文件.*开发自测通过.*5 项.*待验收.*15 项/s);
+  assert.match(html, /&lt;safe&gt;.ts.*c · 标题为保存.*部署到生产环境并推送代码/s);
+  assert.equal(html.match(/>继续验收<\/button>/g)?.length, 1);
+  const message = {role: "system", actor: "system", kind: "error", content: "old selector failure", metadata: {},
+    message_id: "history", created_at: "2026-01-01T00:00:00Z"};
+  const qa = {role_id: "qa", status: "blocked", blocked_reason: message.content, spec_version: 3};
+  const history = render({...ready, messages: [message, {...message, message_id: "other", content: "new error"}],
+    view: {...ready.view, work_orders: [qa]}}, "main");
+  assert.match(history, /上次验收未启动 · 查看原始错误.*old selector failure.*bubble--error.*new error/s);
+  assert.equal(history.match(/bubble--error/g)?.length, 1);
+  assert.doesNotMatch(html, /<safe>|重新规划|继续施工|确认并开工|重新派工|step-pill--bad/);
+  assert.doesNotMatch(render({...ready, auto_delivery_enabled: false}), /部署到生产环境并推送代码/);
+  for (const changed of [{running: true}, {candidate_changed: true}, {workspace_busy: true}, {pending_turns: [{}]},
+    {session_state: "archived"}, {resume_available: false}, {view: {...ready.view, status: "completed"}}]) {
+    assert.doesNotMatch(render({...ready, ...changed}), /恢复独立验收|继续施工/);
+  }
+});
+
 test("pin, unpin, assistant messages and explicit confirmation use distinct request bodies", async t => {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
@@ -182,6 +207,9 @@ test("pin, unpin, assistant messages and explicit confirmation use distinct requ
   await sendDialog("main", {plan}, project.created_at);
   const retry = {plan: {...plan, dispatch_preview: undefined}, redispatch_key: "a".repeat(64), rework_limit: 4};
   await sendDialog("main", retry, project.created_at);
+  const verification_key = "c".repeat(64);
+  await sendDialog("main", {resume: true, verification_key}, project.created_at);
+  await sendDialog("main", {resume: true}, project.created_at);
   assert.deepEqual(calls, [
     ...[true, false].map(primary => ["/api/workspace/primary-session", "PUT",
       {workspace: "/repo", project_id: "main", created_at: "today", primary}, undefined]),
@@ -189,6 +217,8 @@ test("pin, unpin, assistant messages and explicit confirmation use distinct requ
     ["/api/projects/main/turn", "POST", turn, "80"],
     ["/api/projects/main/execute", "POST", {plan}, "80"],
     ["/api/projects/main/execute", "POST", JSON.parse(JSON.stringify(retry)), "80"],
+    ["/api/projects/main/resume", "POST", {sync: false, verification_key}, "80"],
+    ["/api/projects/main/resume", "POST", {sync: false}, "80"],
   ]);
   assert.equal("auto_execute" in first, false);
 });

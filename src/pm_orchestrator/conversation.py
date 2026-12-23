@@ -72,7 +72,7 @@ def is_continue_request(turn: Turn) -> bool:
     """A request for the current next action, never an authorization to run it."""
     return (turn.mode in {'chat', 'assistant'} and not turn.attachments and turn.consultants is None
             and not turn.auto_execute and len(turn.text) <= 60 and bool(re.fullmatch(
-                r'(?:请|麻烦)?(?:你)?(?:继续(?:执行|施工|派工|开发|工作|上次任务|原计划|吧|下去)?|重新派工|恢复执行|continue|resume)[。！!.]*',
+                r'(?:请|麻烦)?(?:你)?(?:继续(?:执行|施工|派工|开发|工作|验收|上次任务|原计划|吧|下去)?|重新派工|恢复执行|continue|resume)[。！!.]*',
                 re.sub(r'\s+', '', turn.text), re.IGNORECASE)))
 
 
@@ -97,6 +97,10 @@ def explain_continuation(store, pid: str, turn: Turn, read_detail, *, queued_id=
     elif detail.redispatch:
         text = (f'原计划的 {detail.redispatch.criteria_count} 项验收要求已保留，工作区没有变化。'
                 '已准备好新的开发分工和独立 QA。请核对下方的范围，点击「确认并重新派工」。')
+    elif detail.verification_resume:
+        retry = detail.verification_resume
+        text = (f'开发已提交 {retry.changed_files} 个文件，独立 QA 因模型与思考强度冲突未能启动。'
+                f'参数已修正。点击「继续验收」即可从 QA 开始核验 {retry.criteria_count} 项要求，保留已完成的开发改动。')
     elif detail.resume_available:
         text = '已找到可以继续的断点。请使用输入框上方的「继续」按钮，按原批次的授权接着处理。'
     elif detail.dispatch_issue and detail.plan_warnings:

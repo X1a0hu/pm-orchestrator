@@ -40,7 +40,9 @@ from pm_orchestrator.harness_rpc import (
     HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, command_activity,
     is_rate_limit, run_primary,
 )
-from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError, PolicyViolationError, ToolCallRequest
+from pm_orchestrator.interfaces import (
+    CandidateChangedError, CommandExecutionError, OrchestratorError, PolicyViolationError, ToolCallRequest,
+)
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json, output_schema
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
 from pm_orchestrator.review_evidence import HandoffCheck, ReviewEvidence, VerificationHandoff
@@ -425,9 +427,18 @@ def resolved_model(binding: m.RoleHarnessBinding, workspace, config_store, *, ll
     return model or None
 
 
+def preset_effort(backend: HarnessBackend, model: str | None) -> str | None:
+    """Antigravity catalog variants already select a reasoning level by ID."""
+    if backend != HarnessBackend.ANTIGRAVITY or not isinstance(model, str):
+        return None
+    match = re.fullmatch(r"(?:gemini|claude)-[\w.-]+-(none|low|medium|high|xhigh|max)", model.strip(), re.ASCII)
+    return match[1] if match else None
+
+
 def selected_backend(binding: m.RoleHarnessBinding) -> HarnessBackend:
     """Validate options on a selected route before reducing it to a backend ID."""
-    if binding.backend == HarnessBackend.ANTIGRAVITY and binding.effort and not _binary(binding.backend):
+    if (binding.backend == HarnessBackend.ANTIGRAVITY and binding.effort
+            and not preset_effort(binding.backend, binding.model) and not _binary(binding.backend)):
         raise ReviewBlocked("Antigravity 指定思考强度需要安装 agy CLI，已暂停复核。")
     return binding.backend
 
@@ -803,9 +814,13 @@ class _ExternalRunner(AgentRunner):
     def __init__(self, policy, workspace, *, model=None, effort=None, service_tier=None, timeout_seconds=300,
                  total_timeout_seconds=1800, event_sink=None, actor_name="pm", pm_role=None, release_executor=None):
         super().__init__(self, policy, workspace, pm_role=pm_role, release_executor=release_executor)
-        self.model, self.timeout_seconds = model, timeout_seconds
+        preset = preset_effort(self.backend, model)
+        self.model, self.timeout_seconds = model.strip() if preset else model, timeout_seconds
         self.total_timeout_seconds = total_timeout_seconds
-        self.effort, self.service_tier = effort, service_tier
+        # Preserve the selected catalog variant even for saved, conflicting settings.
+        # Report its actual level, but never send a second selector over ACP or the CLI.
+        self.effort, self.service_tier = preset or effort, service_tier
+        self._effort_option = None if preset else effort
         self.event_sink: Callable[[str, str, dict[str, Any]], None] | None = event_sink
         self.actor = actor_name
 
@@ -951,7 +966,7 @@ class _ExternalRunner(AgentRunner):
             try:
                 raw = run_primary(self.backend, binary, _env(self.backend), root, writable, self.model,
                                   prompt, strict, deadline, _OUTPUT_LIMIT, activity, lease=lease, images=images,
-                                  effort=self.effort, service_tier=self.service_tier, usage_call=call)
+                                  effort=self._effort_option, service_tier=self.service_tier, usage_call=call)
             except TransportUnavailable:
                 fallback = "exec" if self.backend == HarnessBackend.CODEX else "headless"
                 activity("transport.fallback", channel=fallback)
@@ -979,14 +994,44 @@ class _ExternalRunner(AgentRunner):
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 raise OrchestratorError(f"{self.backend}: 无法读取有效的 {schema.__name__} 输出") from exc
 
-    def _candidate_regression(self, spec, order, role, snapshot):
-        # The host may schedule only this fixed check. Reuse the current lease so
-        # a restricted QA or answer order cannot gain a command via a second identity.
-        result = self.workspace.run_command("python -m pytest -q -rs", project_id=spec.project_id,
-            work_order=order, role=role, policy=self.policy, artifact_version=snapshot, timeout_seconds=180)
-        return result.model_copy(update={"criteria_ids": order.criteria_ids})
+    def _candidate_regressions(self, spec, order, role, snapshot, base, unavailable):
+        """Give QA current receipts, never run a worker's shell text on its behalf."""
+        contract = spec.preservation_contract
+        whole = "python -m pytest -q -rs"
+        if (whole in contract.regression_checks and (order.allowed_commands is None or whole in order.allowed_commands)
+                and any(name.startswith("tests/") and name.endswith(".py") for name in base)):
+            commands = [whole]
+        else:
+            # A signed pre/post pair may name specific pytest files. No shell,
+            # switches, globs, imports or path traversal from a generated plan.
+            commands = []
+            for command in dict.fromkeys(contract.regression_checks):
+                match = re.fullmatch(r"python -m pytest -q (tests/(?:[\w-]+/)*test_[\w-]+\.py)", command, re.ASCII)
+                if (match and match[1] in base and not _sensitive(match[1]) and spec.status == m.SpecStatus.LOCKED
+                        and command in contract.baseline_checks and not self.review_evidence
+                        and (order.allowed_commands is None or command in order.allowed_commands)
+                        and not self.policy.is_sensitive_command(command)):
+                    commands.append(command)
+            if len(commands) > 8:
+                return []  # Leave larger suites to the verifier's explicit selection.
+        records = []
+        for command in commands:
+            # Reuse this verifier's lease, snapshot, environment and policy checks.
+            try:
+                result = self.workspace.run_command(command, project_id=spec.project_id, work_order=order,
+                    role=role, policy=self.policy, artifact_version=snapshot, timeout_seconds=180 if command == whole else None)
+            except CommandExecutionError as exc:
+                # No fabricated receipt. Preserve other checks and let QA report
+                # the missing evidence. A denial, cancellation or drift still aborts.
+                self._check_grant(order)
+                if self.workspace.compute_snapshot() != snapshot:
+                    raise CandidateChangedError('检查期间项目已变化，结果不能作为验收依据') from exc
+                unavailable[command] = str(exc)
+                continue
+            records.append(result.model_copy(update={"criteria_ids": order.criteria_ids}))
+        return records
 
-    def _stage_execution(self, stage, spec, order, role, latest_baseline=None, regression=None):
+    def _stage_execution(self, stage, spec, order, role, latest_baseline=None, regression=None, unavailable=None):
         phase = order.phase or _phase_for(role, order)
         allowed = set(self.policy.resolve_effective_tools(role, phase, work_order=order)) & set(order.allowed_tools)
         self._check_grant(order)
@@ -1011,13 +1056,16 @@ class _ExternalRunner(AgentRunner):
             "target_environment 必须是准确的环境 ID，隔离测试用 isolated，不写环境描述。"
             "仅具备 run_command 权限的验证者可填写 proposed_verification_commands，"
             "每项只含一条可自动退出的独立命令，不含说明、Markdown、命令串、常驻服务或交互步骤。"
-            "host_regression 是宿主在本次候选副本的本地回归结果，仅申领实际覆盖的验收项。"
+            "latest_baseline 是修改前的记录。host_regression 是宿主在本次候选副本的实际回归结果。"
+            "已通过的同一条命令无需重复申请。核对每条回执的退出码和跳过项，仅申领实际覆盖的验收项。"
+            "host_regression_errors 列出的检查未完成，必须报告缺失的证据，本轮不会重复运行这些命令。"
             "本地测试不代表真实上游、浏览器或部署通过。"
             "QA 不能把验证请求再转交给自己。缺少授权或环境导致无法核实本工单必验项时必须报告阻断。"
             "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。"
             + _REPORT_GUIDANCE,
             spec=spec, work_order=order, context_notes=order.context_notes, changeset=self._review_changes(order),
             phase=phase, latest_baseline=latest_baseline, host_regression=regression,
+            host_regression_errors=unavailable,
             visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
             effective_tools=sorted(allowed), writable=writable)
         return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
@@ -1075,27 +1123,26 @@ class _ExternalRunner(AgentRunner):
                 raise PolicyViolationError("审批未绑定工具")
             report = _ExternalExecutionReport(summary="已执行审批操作")
         else:
-            regression = None
-            contract = spec.preservation_contract
+            regression, unavailable = [], {}
             if (phase == Phase.VERIFICATION and role.id == "qa" and not order.write_scope
                     and not order.answer_for and order.read_scope is None and "run_command" in allowed
-                    and (order.allowed_commands is None or "python -m pytest -q -rs" in order.allowed_commands)
                     and (order.allowed_environments is None or "isolated" in order.allowed_environments)
-                    and contract and "python -m pytest -q -rs" in contract.regression_checks
-                    and any(name.startswith("tests/") and name.endswith(".py") for name in base)):
-                regression = self._candidate_regression(spec, order, role, snapshot)
-                commands.append(regression)
+                    and spec.preservation_contract):
+                regression = self._candidate_regressions(spec, order, role, snapshot, base, unavailable)
+                commands.extend(regression)
+                issues.extend(f'回归检查未完成（{cmd}）：{reason}' for cmd, reason in unavailable.items())
             with (nullcontext(prepared[0]) if prepared else _execution_stage(self.workspace, order)) as stage:
                 try:
                     report = (prepared[1].result() if prepared else
-                              self._stage_execution(stage, spec, order, role, latest_baseline, regression))
+                              self._stage_execution(stage, spec, order, role, latest_baseline, regression or None,
+                                                    unavailable or None))
                     checkpoint()
                 except Stopped as exc:
-                    if commands:
+                    if commands or unavailable:
                         raise
                     raise StagedExecutionStopped() from exc
                 except HarnessRateLimit as exc:
-                    if commands:
+                    if commands or unavailable:
                         raise
                     raise StagedRateLimit() from exc
                 self._check_grant(order)
@@ -1112,6 +1159,8 @@ class _ExternalRunner(AgentRunner):
                     self.policy.check_operation(**op.model_dump(exclude={"criteria_ids"}), project_id=order.project_id,
                         work_order=order, role=role, phase=phase, artifact_version=self.workspace.compute_snapshot())
                     if op.tool_name == "run_command":
+                        if op.operation in unavailable and op.target_environment == "isolated":
+                            continue
                         execute("run_command", dict(command=op.operation, target_environment=op.target_environment,
                                                     criteria_ids=op.criteria_ids))
                 if not verifier:
@@ -1120,9 +1169,13 @@ class _ExternalRunner(AgentRunner):
                                     for command in report.proposed_verification_commands)
                 elif report.proposed_verification_commands:
                     verified_snapshot = self.workspace.compute_snapshot()
+                    passed = {c.command for c in regression if c.snapshot_hash == verified_snapshot and c.exit_code == 0
+                              and c.environment == "isolated" and c.sandboxed and c.verification_eligible}
                     for command in report.proposed_verification_commands:
                         if not command.strip():
                             raise PolicyViolationError("验证命令不能为空")
+                        if command in unavailable or command in passed:
+                            continue
                         if self._defer_verification(order, role, phase, allowed, command):
                             deferred = True
                             continue
@@ -1173,7 +1226,7 @@ class AntigravityHarnessRunner(_ExternalRunner):
         if not path:
             if not _sdk_available():
                 raise OrchestratorError("未检测到 agy CLI 或 google.antigravity SDK")
-            if self.effort:
+            if self._effort_option:
                 raise OrchestratorError("指定思考强度需要安装 agy CLI")
             return [sys.executable, "-I", str(Path(__file__).with_name("_antigravity_sdk.py"))], _json(
                 dict(prompt=prompt, schema=schema.read_text(), model=self.model, writable=writable))
@@ -1182,7 +1235,7 @@ class AntigravityHarnessRunner(_ExternalRunner):
             inputs = ["--input-format", "stream-json"]
             stdin = _json({"event": "user", "message": {"content": prompt}}) + "\n"
         return [path, *inputs, "--mode", "auto" if writable else "plan", "--sandbox",
-                *(["--effort", self.effort] if self.effort else []),
+                *(["--effort", self._effort_option] if self._effort_option else []),
                 *(["--dangerously-skip-permissions"] if writable else []), "--disable-slash-commands",
                 "--output-format", "stream-json", "--json-schema", str(schema),
                 *(["--model", self.model] if self.model else [])], stdin
@@ -1286,6 +1339,8 @@ class RoutingAgentRunner:
         """Use the same preset and inherited Codex limits in planning and execution."""
         config = self.harness_config
         binding = config.resolve(role_id, instance_id, routing_tier)
+        if preset := preset_effort(binding.backend, binding.model):
+            return binding.model_copy(update={"model": binding.model.strip(), "effort": preset})
         if config.route_source(role_id, instance_id, routing_tier) != "default":
             return binding
         return binding.model_copy(update={"effort": self._role_effort(binding, role_id)})
@@ -1325,7 +1380,8 @@ class RoutingAgentRunner:
                 # reviewer settings intact even when they happen to match it.
                 effort = (self._role_effort(binding, member.role_id)
                           if member and binding is candidates[-1] else binding.effort)
-                yield binding.model_copy(update={"model": model or None, "effort": effort})
+                yield binding.model_copy(update={"model": model or None,
+                                                 "effort": preset_effort(binding.backend, model) or effort})
 
     def _api_client(self):
         with self._settings_lock:
