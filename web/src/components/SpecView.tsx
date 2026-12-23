@@ -68,7 +68,7 @@ function SpecContent({detail, features, onOpenPm, onEvidence}: SpecContentProps)
   const {specs, spec, plan, current, historical} = specSelection(detail, selected);
   const intent = !historical && spec && detail.brief?.change_intent;
   const tickets = ticketContext(detail, features);
-  const projectBlocked = !historical && !tickets.comparing && detail.view.status === "blocked";
+  const projectBlocked = !historical && !tickets.setup && detail.view.status === "blocked";
   const next = projectBlocked && (tickets.resume ? "继续验收" : tickets.retry ? "确认派工" : "");
   if (!spec && !plan) return <div className="review-panel review-empty">
     <FileText size={26} aria-hidden/><h1>尚未生成统一方案</h1>

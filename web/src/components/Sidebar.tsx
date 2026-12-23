@@ -86,7 +86,7 @@ function participants(detail: ProjectDetailResponse | null, tickets: ReturnType<
     const retry = state === "ready";
     team.set(id, {instanceId: id, roleId: order.role_id, status: retry || state === "redispatch" ? "waiting" : order.status,
       statusText: ticketLabel(state),
-      subtitle: retry && tickets.comparing ? "正在复测改动前的基线" :
+      subtitle: retry && tickets.setup ? (tickets.setup.comparing ? "正在复测改动前的基线" : tickets.setup.summary) :
         retry ? (detail.verification_resume?.reason === "report" ? "QA 报告无效，可继续验收" : "模型参数已修正，可继续验收")
         : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
@@ -192,7 +192,7 @@ export function Sidebar({
   const provider = engines?.defaults || engines?.harnesses.some(h => h.authenticated)
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
   const last = detail?.messages.at(-1);
-  const pmStatus = tickets.comparing ? "execution" : detail?.view.status ?? "idle";
+  const pmStatus = tickets.setup ? "execution" : detail?.view.status ?? "idle";
   const pmMood = awaitingRedispatch || awaitingQA ? "waiting" : moodForStatus(pmStatus, detail?.running);
   const pmLabel = awaitingQA ? "待验收" : awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus);
   const pmSelected = activeView === "chat" && activeBotId === "pm";

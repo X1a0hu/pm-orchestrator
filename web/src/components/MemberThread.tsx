@@ -86,7 +86,7 @@ export function MemberThread({ detail, activeBotId, activeMember, connected, ins
             <h2>任务说明 <small>v{order.spec_version}</small></h2>
             <span className={status === "accepted" ? "chip chip--ok" :
               status === "blocked" ? "chip chip--bad" : "chip chip--accent"}>
-              {order === tickets.comparing?.qa ? "基线复测中" : ticketLabel(status)}
+              {order === tickets.setup?.qa ? tickets.setup.label : ticketLabel(status)}
             </span>
           </header>
           {order.blocked_reason && (status === "ready" || status === "redispatch" ?

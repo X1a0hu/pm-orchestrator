@@ -83,6 +83,21 @@ test("the spec page honors current feature switches even if it still has an earl
   }
 });
 
+test("the current spec acknowledges preparation only until the next execution update", () => {
+  const qa = {project_id: "p", role_id: "qa", order_id: "q", attempt_id: "try", phase: "verification",
+    spec_version: 2, base_snapshot: "candidate", status: "blocked"};
+  const state = {...detail, executing: true, running: true, current_order_ids: ["q"],
+    view: {...detail.view, current_snapshot: "candidate", work_orders: [qa]},
+    specs: [{...current, status: "locked", blocked_reason: "", user_decisions_needed: []}],
+    events: [{project_id: "p", seq: 1, actor: "qa", event_type: "work.blocked", payload: {}}],
+    verification_preparation: {order_id: "q", attempt_id: "try", spec_version: 2, snapshot: "candidate",
+      after_seq: 1, created_at: "2026-01-01T00:00:00Z"}};
+  assert.match(page(state), /已锁定.*正在准备验收/s);
+  assert.doesNotMatch(page(state), /项目已阻断|去对话继续验收/);
+  state.events.push({project_id: "p", seq: 2, actor: "system", event_type: "project.error", payload: {}});
+  assert.match(page(state), /项目已阻断/);
+});
+
 test("complete identifiers and related identifiers match exactly, while descriptions and people remain searchable", () => {
   const {clauses, criteria, reviews} = records();
   const ids = (rows, query, filter = "") => filterSpecRows(rows, query, filter).map(r => r.id);

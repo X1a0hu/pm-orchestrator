@@ -3,7 +3,7 @@ import { ReviewText } from "./ReviewPage";
 import { ArrowLeft, ChevronDown, CircleAlert, FileCode2, History, ShieldCheck, Terminal, UserRound } from "lucide-react";
 import type { Deliverable, ProjectDetailResponse, WorkOrder } from "../types/api";
 import { memberLabel, phaseLabel, roleLabel, shortHash } from "../utils/format";
-import { baselineRecheck } from "../utils/progress";
+import { verificationSetup } from "../utils/progress";
 import { ticketLabel, type TicketStatus } from "../utils/workOrders";
 import { BotAvatar } from "./BotAvatar";
 import { FileList, TaskContent } from "./TaskContent";
@@ -86,6 +86,7 @@ interface DetailProps {
 }
 
 export function WorkOrderDetail({detail, order, historical, status, onInspectBot, onBack}: DetailProps) {
+  const setup = verificationSetup(detail);
   const [latest, ...previous] = detail.deliverables.filter(d => d.order_id === order.order_id).reverse();
   const earlier = latest?.attempt_id && order.attempt_id && latest.attempt_id !== order.attempt_id;
   return <>
@@ -105,8 +106,8 @@ export function WorkOrderDetail({detail, order, historical, status, onInspectBot
       </button>
     </header>
     {order.blocked_reason && (status === "ready" || status === "redispatch" ? <details className="order-previous-error">
-      <summary>{status === "redispatch" ? "原工单只读 · 查看上次受阻原因" : baselineRecheck(detail)?.qa === order ?
-        "基线复测中 · 查看上次受阻原因" : detail.verification_resume?.reason === "report"
+      <summary>{status === "redispatch" ? "原工单只读 · 查看上次受阻原因" : setup?.qa === order ?
+        setup.label + " · 查看上次受阻原因" : detail.verification_resume?.reason === "report"
         ? "上次 QA 报告无效 · 查看原始错误" : "上次验收未启动 · 查看原始错误"}</summary>
       {order.blocked_reason}
     </details> : <div className="order-issue">

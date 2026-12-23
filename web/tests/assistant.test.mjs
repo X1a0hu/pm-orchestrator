@@ -204,6 +204,15 @@ test("a rejected QA launch has one candidate-bound action and preserves the curr
     assert.match(older, /终审 blocked：缺少报告/);
   }
   assert.match(badReport, /首次启动错误已修正.*bubble--error.*old selector failure.*上次终审缺少 QA 报告.*上次 QA 已启动.*报告格式有误/s);
+  const admitted = {...interrupted, executing: true, running: true, resume_available: false, verification_resume: undefined,
+    events: [{...interrupted.events[0], project_id: "main", seq: 9}],
+    view: {...interrupted.view, work_orders: [{...interrupted.view.work_orders[0], project_id: "main", phase: "verification"}]},
+    verification_preparation: {order_id: "current", attempt_id: "try", spec_version: 3, snapshot: "abc", after_seq: 9,
+      created_at: "2026-01-01T00:00:00Z"}};
+  const pending = render(admitted, "main");
+  assert.match(pending, /正在准备验收.*首次启动错误已修正.*bubble--error.*old selector failure.*上次终审缺少 QA 报告/s);
+  assert.equal(pending.match(/bubble--error/g)?.length, 1);
+  assert.doesNotMatch(pending, /PM 实时进度|继续验收<|已阻断|step-pill--bad|单阻塞/);
   assert.doesNotMatch(badReport, /上次验收未启动|思考强度冲突未能启动/);
   assert.equal(badReport.match(/>继续验收<\/button>/g)?.length, 1);
   assert.doesNotMatch(html, /<safe>|重新规划|继续施工|确认并开工|重新派工|step-pill--bad/);

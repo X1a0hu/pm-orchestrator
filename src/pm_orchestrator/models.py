@@ -870,6 +870,17 @@ class VerificationResume(StrictModel):
     criteria_count: int
 
 
+class VerificationPreparation(StrictModel):
+    """Display-only acknowledgement of the submitted resume, never a grant or another offer."""
+
+    order_id: str
+    attempt_id: str
+    spec_version: int
+    snapshot: str
+    after_seq: int
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class ProjectDetailResponse(StrictModel):
     history: HistoryWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: str = ""
@@ -892,6 +903,7 @@ class ProjectDetailResponse(StrictModel):
     discussing: bool = False
     resume_available: bool = False
     verification_resume: VerificationResume | None = Field(default=None, exclude_if=lambda v: v is None)
+    verification_preparation: VerificationPreparation | None = Field(default=None, exclude_if=lambda v: v is None)
     workflow: Workflow = Field(default_factory=Workflow)
     title: str = ""
     session_state: SessionState = "active"

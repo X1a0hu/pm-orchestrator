@@ -729,6 +729,9 @@ export interface ProjectDetailResponse {
   discussing: boolean;
   resume_available?: boolean;
   verification_resume?: {key: string; changed_files: number; passed_checks: number; criteria_count: number; reason?: "launch" | "report"};
+  verification_preparation?: {
+    order_id: string; attempt_id: string; spec_version: number; snapshot: string; after_seq: number; created_at: string;
+  };
   workspace_busy?: boolean;
   current_step: number;
   awaiting_input: AwaitingInput | null;

@@ -35,10 +35,10 @@ function Coverage({rows, passed, failed, pending}: EvidenceOverview) {
 function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, features?: FeatureSettings) {
   const {view} = detail;
   const {historical, report, reasons, rows, failed} = data;
-  const {resume, retry: retryPlan, comparing, liveLabel, resubmitting} = ticketContext(detail, features);
-  const recovery = !!(resume || retryPlan || comparing);
+  const {resume, retry: retryPlan, setup, liveLabel, resubmitting} = ticketContext(detail, features);
+  const recovery = !!(resume || retryPlan || setup);
   const pendingApproval = !!view.pending_approvals?.length;
-  const block = !comparing && (view.status === "blocked" || !historical && report?.verdict === "blocked");
+  const block = !setup && (view.status === "blocked" || !historical && report?.verdict === "blocked");
   const action = resume ? "去对话继续验收" : retryPlan ? "去对话确认派工" : pendingApproval ? "去对话处理审批" :
     block ? "回到 PM 对话" : "";
   const state = (status: string, tone: "neutral" | "accent" | "success" | "warning" | "danger", context: string) => {
@@ -56,7 +56,7 @@ function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, feat
   }
   if (retryPlan) return state("待确认派工", "warning", "PM 已准备好新的派工方案，回到对话确认后可继续。");
   if (pendingApproval) return state("待人工审批", "warning", "回到对话查看待审批的操作、影响范围和回滚方案。");
-  if (comparing) return state("基线复测中", "accent", "正在隔离副本中复测改动前的版本，完成后将继续独立验收。");
+  if (setup) return state(setup.label, "accent", setup.summary + "。");
   if (block) {
     if (detail.candidate_changed) return state("已阻断 · 文件已变更", "danger", "候选文件已变化，请核对当前版本和本轮阻断原因。");
     return state("已阻断", "danger", historical ? "本轮尚无终审结果，上次终审已归入历史记录。" :

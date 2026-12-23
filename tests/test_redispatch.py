@@ -372,6 +372,7 @@ def test_async_double_confirmation_finds_one_admitted_revision(old, client, monk
         accepted = client.post(URL + "/execute", json=body)
         assert accepted.status_code == 202 and started.wait(5)
         assert accepted.json()["executing"] and not accepted.json().get("redispatch")
+        assert "verification_preparation" not in accepted.json()
         assert accepted.json()["workflow"]["plan"]["revision"] == original.revision + 1
         assert client.post(URL + "/execute", json=body).status_code == 409
         assert attempts == [(original.revision + 1, "p")]
@@ -549,6 +550,7 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     if report_failure:
         before = _check_report_interruptions(pm, client, monkeypatch, action, snapshot)
         action = {"sync": True, "verification_key": before["verification_resume"]["key"]}
+        _check_async_verification_ack(pm, client, monkeypatch, before, action)
         assert not delivered and len(calls) == count
     result = client.post(url, json=action).raise_for_status().json()
     assert calls[count:] == [("qa", NEON, "_ExternalExecutionReport"), ("pm", NEON, "ReviewReport")]
@@ -558,6 +560,45 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     assert result["view"]["current_snapshot"] == snapshot and not result.get("verification_resume")
     assert client.post(url, json=action).status_code == 409
     return result
+
+
+def _check_async_verification_ack(pm, client, monkeypatch, before, action):
+    """Hold the worker at submit so both the 202 and a fresh GET see the same preparation."""
+    queued = []
+    run = server.ProjectJobs.run
+
+    def defer(jobs, *args, **kwargs):
+        with monkeypatch.context() as patch:
+            patch.setattr(jobs.pool, "submit", queued.append)
+            return run(jobs, *args, **kwargs)
+
+    def changed(*args, **kwargs):
+        raise recovery.VerificationChanged("验收条件已变化")
+
+    url = URL + "/resume"
+    expected = before["view"]["work_orders"][-1]
+    original = pm.store.list_events("p")
+    with monkeypatch.context() as patch:
+        patch.setattr(server.ProjectJobs, "run", defer)
+        patch.setattr(recovery, "resume", changed)
+        response = client.post(url, json=action | {"sync": False})
+        assert response.status_code == 202 and len(queued) == 1
+        admitted = response.json()
+        marker = admitted["verification_preparation"]
+        assert marker["created_at"] and marker["after_seq"] == original[-1].seq
+        assert marker["order_id"] == expected["order_id"] and marker["attempt_id"] == expected["attempt_id"]
+        assert marker["spec_version"] == expected["spec_version"] and marker["snapshot"] == expected["base_snapshot"]
+        for detail in (admitted, client.get(URL).raise_for_status().json()):
+            assert detail["executing"] and detail["verification_preparation"] == marker
+            assert not detail["resume_available"] and "verification_resume" not in detail
+            assert detail["grants"] == before["grants"] and detail["view"] == before["view"]
+            assert action["verification_key"] not in str(detail)
+        assert client.post(url, json=action).status_code == 409
+        queued.pop()()
+    after = client.get(URL).raise_for_status().json()
+    assert "verification_preparation" not in after and not after["executing"]
+    assert before["verification_resume"] == after["verification_resume"]
+    assert pm.store.list_events("p") == original
 
 
 def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):

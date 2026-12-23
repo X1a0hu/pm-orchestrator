@@ -365,6 +365,15 @@ test("the PM, board, inspector and QA task agree throughout a recovery without e
     assert.match(drawer("member:qa", features), /已阻断.*阻断原因/s);
   }
   Object.assign(state, {executing: true, running: true, resume_available: false, verification_resume: undefined});
+  state.verification_preparation = {order_id: qa.order_id, attempt_id: qa.attempt_id, spec_version: 3,
+    snapshot: "abc", after_seq: 1, created_at: project.created_at};
+  for (const page of [board(), drawer(), drawer("member:qa"), chat(state), chat(state, "qa"), render(WorkOrdersView, {detail: state})]) {
+    assert.match(page, /正在准备验收/);
+    assert.doesNotMatch(page, /去对话继续验收|已阻断|当前流程受阻|工单受阻|step-pill--bad|单阻塞|PM 实时进度|private-key/);
+  }
+  assert.match(sidebar(state), /PM 已收到请求，正在核对验收条件/);
+  assert.match(board(), /报告阻塞.*上次报告未解析/s);
+  assert.equal(workOrderList(state, {}).next, "");
   state.events.push({seq: 2, actor: "pm", project_id: "main", event_type: "baseline.recheck_started", created_at: project.created_at,
     payload: {source_run_id: "orig", spec_version: 3, candidate_snapshot: "abc"}});
   for (const page of [board(), drawer(), drawer("member:qa"), chat(state, "qa"), render(WorkOrdersView, {detail: state})]) {

@@ -244,7 +244,7 @@ function BoardContent({detail, tickets, workOrdersEnabled, onOrders, onApproval}
   const insight = pending.length ? `有 ${pending.length} 项操作等待你审批` :
     paused.length ? `${paused.map(o => name(o.instance_id)).join("、")} 已暂停返工，可在上方追加次数并复验` :
     blocked.length ? `${blocked.map(o => name(o.instance_id)).join("、")} ${workOrdersEnabled ? "的工单受阻" : "执行受阻"}` :
-    tickets.comparing ? "正在隔离副本中复测改动前的基线，完成后将继续独立验收" :
+    tickets.setup ? tickets.setup.summary :
     tickets.ready ? "开发改动已保留，回到对话即可继续独立验收" :
     tickets.retry ? "PM 已准备好新的派工方案，请回到对话确认" :
     tickets.label ? tickets.label :

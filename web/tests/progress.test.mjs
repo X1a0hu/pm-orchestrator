@@ -11,7 +11,7 @@ const vite = await createServer({
   server: { middlewareMode: true, hmr: false, ws: false, watch: null },
   optimizeDeps: { noDiscovery: true },
 });
-const { baselineRecheck, duration, executionProgress, resumeLabel, verificationResume } = await vite.ssrLoadModule("/src/utils/progress.ts");
+const { duration, executionProgress, resumeLabel, verificationResume, verificationSetup } = await vite.ssrLoadModule("/src/utils/progress.ts");
 const { ChatStage } = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
 const { AgentMessage } = await vite.ssrLoadModule("/src/components/AgentMessage.tsx");
 const { activityLabel } = await vite.ssrLoadModule("/src/utils/format.ts");
@@ -78,11 +78,91 @@ function comparison() {
   };
 }
 
+function admitted() {
+  const detail = comparison();
+  detail.events.pop();
+  Object.assign(detail.events.at(-1), {project_id: "p", seq: 12, created_at: "2026-01-01T00:00:00Z"});
+  detail.view.work_orders[2].attempt_id = "interrupted";
+  detail.verification_preparation = {order_id: "qa", attempt_id: "interrupted", snapshot: "candidate", spec_version: 3,
+    after_seq: 12, created_at: "2026-01-01T02:00:00Z"};
+  return detail;
+}
+
+test("an admitted resume starts at acknowledgement without reusing earlier activity or starting another worker", () => {
+  const detail = admitted();
+  const progress = executionProgress(detail);
+  assert.equal(progress.stage, "正在准备验收");
+  assert.equal(progress.start, detail.verification_preparation);
+  assert.equal(progress.last, undefined);
+  assert.deepEqual([progress.submitted, progress.blocked, progress.active, progress.verifying], [1, 0, [], false]);
+  assert.equal(detail.view.work_orders[2].status, "blocked");
+  assert.equal(verificationResume({...detail, resume_available: true, verification_resume: {key: "stale"}}), null);
+  detail.events.push({...comparison().events.at(-1), seq: 13});
+  assert.equal(executionProgress(detail).stage, "正在复测改动前的基线");
+});
+
+test("a mismatched, expired or completed acknowledgement cannot mask an actual problem", () => {
+  for (const change of [
+    d => {d.executing = false;}, d => {d.candidate_changed = true;}, d => {d.view.pending_approvals = [{}];},
+    d => {d.events.at(-1).project_id = "other";}, d => {d.events = [];}, d => {d.view.work_orders[1].status = "blocked";},
+    d => {d.view.work_orders[2].project_id = "other";}, d => {d.view.current_snapshot = "drifted";},
+    d => {d.events.push({...event("project.error", "system"), seq: 13, project_id: "p"});},
+    ...[{order_id: "history"}, {attempt_id: "another"}, {spec_version: 4}, {snapshot: "other"}, {after_seq: 11}, {created_at: "invalid"}]
+      .map(fields => d => Object.assign(d.verification_preparation, fields)),
+  ]) {
+    const detail = admitted();
+    change(detail);
+    assert.equal(verificationSetup(detail), null);
+    assert.ok(executionProgress(detail).blocked > 0);
+  }
+});
+
+test("streamed QA starts bridge a slow detail refresh only for the current candidate and new attempt", () => {
+  const detail = admitted();
+  const frame = (seq, type, actor, payload) => ({...event(type, actor, payload), project_id: "p", seq});
+  const resume = frame(13, "project.resumed", "pm", {phase: "verification", order_ids: ["qa"], snapshot: "candidate"});
+  const ids = {order_id: "qa", attempt_id: "new"};
+  const start = frame(14, "work.started", "qa", {...ids, version: 3, snapshot: "candidate"});
+  const routed = frame(15, "work.routed", "qa", ids);
+  const command = frame(16, "qa.regression", "qa", {...ids, snapshot: "candidate"});
+  const check = (...frames) => executionProgress({...detail, events: [...detail.events, ...frames]});
+  for (const frames of [[resume], [resume, start], [resume, start, routed, command],
+    [resume, start, routed, command, frame(17, "harness.activity", "qa", {})]]) {
+    const progress = check(...frames);
+    assert.equal(progress.start, resume);
+    assert.equal(progress.stage, "正在同步验收进度");
+    assert.deepEqual([progress.blocked, progress.verifying, progress.active], [0, false, []]);
+  }
+  for (const type of ["work.blocked", "project.error", "project.stopped", "approval.requested", "project.reviewed", "unknown"]) {
+    assert.equal(check(resume, start, frame(15, type, "qa", ids)).blocked, 1);
+  }
+  for (const patch of [{phase: "rework"}, {order_ids: ["other"]}, {order_ids: ["qa", "other"]}, {snapshot: "old"}]) {
+    assert.equal(check({...resume, payload: {...resume.payload, ...patch}}, start).blocked, 1);
+  }
+  for (const patch of [{version: 2}, {order_id: "other"}, {snapshot: "old"}, {attempt_id: "interrupted"}]) {
+    assert.equal(check(resume, {...start, payload: {...start.payload, ...patch}}).blocked, 1);
+  }
+  for (const frames of [[resume, routed], [{...resume, actor: "qa"}], [resume, {...start, project_id: "other"}],
+    [resume, start, {...routed, payload: {...ids, attempt_id: "other"}}]]) assert.equal(check(...frames).blocked, 1);
+});
+
+test("only a matching baseline result can bridge the final eligibility check before QA", () => {
+  for (const type of ["baseline.completed", "baseline.recheck_skipped"]) {
+    const detail = comparison();
+    const result = {...detail.events.at(-1), event_type: type};
+    detail.events.push(result);
+    assert.equal(executionProgress(detail).stage, "正在准备验收");
+    assert.equal(executionProgress(detail).blocked, 0);
+    result.payload = {...result.payload, candidate_snapshot: "other"};
+    assert.equal(executionProgress(detail).blocked, 1);
+  }
+});
+
 test("a live baseline comparison starts a new timer and retains the old QA block only as history", () => {
   const detail = comparison();
   const started = detail.events.at(-1);
   detail.events.push(event("queue.changed"), event("conversation.started"), event("harness.activity", "pm", {lane: "discussion"}));
-  assert.equal(baselineRecheck(detail).qa, detail.view.work_orders[2]);
+  assert.equal(verificationSetup(detail).qa, detail.view.work_orders[2]);
   const progress = executionProgress(detail);
   assert.equal(progress.start, started);
   assert.equal(progress.stage, "正在复测改动前的基线");
@@ -105,7 +185,7 @@ test("a stale or mismatched baseline start never obscures an active block", () =
   ]) {
     const detail = comparison();
     change(detail);
-    assert.equal(baselineRecheck(detail), null);
+    assert.equal(verificationSetup(detail), null);
     const progress = executionProgress(detail);
     assert.notEqual(progress.stage, "正在复测改动前的基线");
     assert.ok(progress.blocked >= 1);

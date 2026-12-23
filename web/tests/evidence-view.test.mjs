@@ -190,6 +190,21 @@ test("blocked, verified recovery offers and new failures are distinct across a l
   assert.equal(evidenceOverview(detail).failed, 1);
 });
 
+test("an admitted request preserves pending criteria and shows any subsequent error", () => {
+  const detail = blocked();
+  detail.running = detail.executing = true;
+  Object.assign(detail.view.work_orders[0], {project_id: "p", phase: "verification", base_snapshot: "snapshot"});
+  detail.events.push({seq: 6, event_type: "work.blocked", actor: "qa-worker", project_id: "p", payload: {}});
+  detail.verification_preparation = {order_id: "task", attempt_id: "try-2", spec_version: 3, snapshot: "snapshot",
+    after_seq: 6, created_at: "2026-01-01T01:01:01Z"};
+  const html = renderPage(detail);
+  assert.match(html, /正在准备验收.*正在核对验收条件.*上次终审与中断记录.*缺少 QA 的最终结论/s);
+  assert.doesNotMatch(html, /已阻断|阻断原因|去对话继续验收|回到 PM 对话|独立验证通过/);
+  assert.equal(evidenceOverview(detail).pending, 15);
+  detail.events.push({seq: 7, event_type: "project.error", actor: "system", project_id: "p", payload: {}});
+  assert.match(renderPage(detail), /已阻断.*阻断原因/s);
+});
+
 test("a live comparison keeps the original evidence inspectable without a second recovery action", () => {
   const detail = blocked();
   detail.running = detail.executing = true;

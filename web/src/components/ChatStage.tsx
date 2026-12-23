@@ -332,14 +332,14 @@ export function ChatStage({
   const executionView = !planning && (detail?.workflow.mode === "execute" || scopeLocked);
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
-  const {retry: retryPlan, resume: verification, comparing, ready, liveLabel} =
+  const {retry: retryPlan, resume: verification, setup, ready, liveLabel} =
     useMemo(() => ticketContext(detail, config?.features), [detail, config?.features]);
   const recovered = useMemo(() => resumedQANotices(detail), [detail]);
-  const pendingQA = ready || comparing?.qa;
+  const pendingQA = ready || setup?.qa;
   // A later report failure can follow an older launch error. Collapse only
   // the exact system notice from the same QA order and the matching review.
-  const reportInterrupted = verification?.reason === "report" || !!comparing?.qa.blocked_reason &&
-    !comparing.qa.blocked_reason.startsWith("invalid model selection (");
+  const reportInterrupted = verification?.reason === "report" || !!setup?.qa.blocked_reason &&
+    !setup.qa.blocked_reason.startsWith("invalid model selection (");
   const priorLaunch = reportInterrupted && pendingQA && detail?.events.find(event =>
     event.event_type === "work.blocked" && event.payload.order_id === pendingQA.order_id &&
     String(event.payload.reason).startsWith("invalid model selection ("));
@@ -471,7 +471,14 @@ export function ChatStage({
     if (detail.verification_resume && (!verification || !canRecover)) return;
     setSubmitting(true);
     setComposerError("");
-    try { await onDialog({resume: true, verification_key: verification?.key}); setSelectedMode("chat"); }
+    try {
+      await onDialog({resume: true, verification_key: verification?.key});
+      setSelectedMode("chat");
+      if (verification) {
+        followBottom.current = true;
+        setUnread(false);
+      }
+    }
     catch (err) { setComposerError(String(err)); if (verification) onRefresh(); }
     finally { setSubmitting(false); }
   }
@@ -719,7 +726,7 @@ export function ChatStage({
                   detail.view.status === "waiting_approval");
               const bad =
                 current &&
-                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !waitingForAction && !comparing) ||
+                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !waitingForAction && !setup) ||
                   detail.view.status === "reconciling_operation");
               const cls = bad
                 ? "step-pill step-pill--bad"
@@ -857,8 +864,8 @@ export function ChatStage({
               );
             })}
 
-            <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />
-            {executionView && !waitingForAction && !comparing && detail.view.work_orders.length > 0 && (
+            {(!setup || setup.comparing) && <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />}
+            {executionView && !waitingForAction && !setup && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
             {verification && <section className="execution-confirm redispatch-card" tabIndex={-1} aria-label="恢复独立验收">

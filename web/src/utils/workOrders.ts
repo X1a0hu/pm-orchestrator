@@ -1,6 +1,6 @@
 import type { FeatureSettings, ProjectDetailResponse, WorkOrder, WorkOrderStatus } from "../types/api";
 import { memberLabel, roleLabel, statusLabel } from "./format";
-import { baselineRecheck, currentOrders, executionProgress, redispatchPlan, verificationResume } from "./progress";
+import { currentOrders, executionProgress, redispatchPlan, verificationResume, verificationSetup } from "./progress";
 
 export type TicketStatus = WorkOrderStatus | "verifying" | "ready" | "redispatch";
 
@@ -26,17 +26,17 @@ export function ticketContext(detail: ProjectDetailResponse | null, features?: F
   const current = detail?.view.work_orders?.length ? currentOrders(detail) : [];
   const resume = verificationResume(detail, features);
   const ready = resume && current.find(order => order.role_id === "qa" && order.status === "blocked");
-  const comparing = baselineRecheck(detail);
+  const setup = verificationSetup(detail);
   const retry = redispatchPlan(detail, features);
   const status = (order: WorkOrder) => ticketStatus(order,
-    order === ready || order === comparing?.qa ? "verification" : retry && current.includes(order) ? "redispatch" : undefined);
+    order === ready || order === setup?.qa ? "verification" : retry && current.includes(order) ? "redispatch" : undefined);
   const progress = detail?.executing && detail.view.status === "execution" && !detail.candidate_changed &&
     !detail.view.pending_approvals?.length && current.some(o => o.status === "in_progress" && o.phase === "verification")
     ? executionProgress(detail) : null;
-  const liveLabel = comparing ? "基线复测中" :
-    progress?.verifying && !progress.blocked ? progress.resubmitting ? "正在重新生成报告" : "独立验收中" : "";
+  const liveLabel = setup?.label ?? (progress?.verifying && !progress.blocked ?
+    progress.resubmitting ? "正在重新生成报告" : "独立验收中" : "");
   const label = ready ? "可继续验收" : retry ? "重新派工待确认" : liveLabel;
-  return {current, ready, resume, comparing, retry, status, liveLabel, label, resubmitting: !!progress?.resubmitting};
+  return {current, ready, resume, setup, retry, status, liveLabel, label, resubmitting: !!progress?.resubmitting};
 }
 
 function searchOrder(order: WorkOrder, query: string, detail: ProjectDetailResponse) {

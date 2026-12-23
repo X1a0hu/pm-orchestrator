@@ -1,4 +1,4 @@
-import type { FeatureSettings, ProjectDetailResponse, ProjectEvent } from "../types/api";
+import type { FeatureSettings, ProjectDetailResponse, ProjectEvent, WorkOrder } from "../types/api";
 import { activityAction, memberLabel, statusLabel } from "./format";
 
 const stages: Record<string, string> = {
@@ -66,27 +66,73 @@ export function currentOrders(detail: ProjectDetailResponse) {
   return detail.view.work_orders.filter(order => order.spec_version === detail.view.current_spec_version);
 }
 
-// The host deliberately keeps the blocked QA order intact while comparing
-// the pre-edit tests. Only a live comparison of this candidate supersedes
-// that old status for display. It cannot authorize another resume.
-export function baselineRecheck(detail: ProjectDetailResponse | null) {
+// SSE can deliver the resume and worker events before the corresponding GET.
+// Only follow the uninterrupted start of this exact QA order. A failure,
+// approval or any unfamiliar transition immediately ends the display override.
+function verificationHandoff(events: ProjectEvent[], index: number, qa: WorkOrder) {
+  if (!qa.attempt_id) return null;
+  let attempt: string | undefined;
+  let started = false;
+  for (let i = index; i >= 0; i--) {
+    const event = events[i];
+    const {event_type: type, actor, payload} = event;
+    if (event.project_id !== qa.project_id) return null;
+    if (isDiscussion(event) || type === "queue.changed") continue;
+    if (type === "project.resumed") {
+      const ids = payload.order_ids;
+      return (i === index || started) && actor === "pm" && payload.phase === "verification" && payload.snapshot === qa.base_snapshot &&
+        Array.isArray(ids) && ids.length === 1 && ids[0] === qa.order_id ? event : null;
+    }
+    if (started || actor !== qa.instance_id) return null;
+    if (type === "harness.activity") continue;
+    if (!["work.started", "model.bound", "work.routed", "qa.regression", "qa.report_retry"].includes(type) ||
+        payload.order_id !== qa.order_id || typeof payload.attempt_id !== "string" || !payload.attempt_id ||
+        payload.attempt_id === qa.attempt_id || attempt && attempt !== payload.attempt_id ||
+        payload.snapshot !== undefined && payload.snapshot !== qa.base_snapshot) return null;
+    if (type === "work.started") {
+      if (payload.version !== qa.spec_version || payload.snapshot !== qa.base_snapshot) return null;
+      started = true;
+    }
+    attempt = payload.attempt_id;
+  }
+  return null;
+}
+
+// The host keeps the original QA checkpoint intact until it starts new work.
+// These labels only describe the current attempt and never enable an action.
+export function verificationSetup(detail: ProjectDetailResponse | null) {
   if (!detail?.executing || detail.view.status !== "blocked" || detail.candidate_changed ||
-      detail.view.pending_approvals?.length || !detail.view.current_snapshot) return null;
-  const events = detail.events ?? [];
-  let index = events.length - 1;
-  while (index >= 0 && (isDiscussion(events[index]) || events[index].event_type === "queue.changed")) index--;
-  const event = events[index];
-  if (!event || event.event_type !== "baseline.recheck_started" || event.actor !== "pm" ||
-      event.project_id !== detail.view.project_id || typeof event.payload.source_run_id !== "string" || !event.payload.source_run_id ||
-      event.payload.spec_version !== detail.view.current_spec_version ||
-      event.payload.candidate_snapshot !== detail.view.current_snapshot) return null;
+      detail.view.pending_approvals?.length || !detail.view.current_snapshot || !detail.view.project_id ||
+      !detail.view.current_spec_version) return null;
   const orders = currentOrders(detail);
   if (orders.some(order => order.status === "in_progress")) return null;
   const blocked = orders.filter(order => order.status === "blocked");
   const qa = blocked[0];
-  return blocked.length === 1 && qa.project_id === detail.view.project_id && qa.role_id === "qa" && qa.phase === "verification" &&
-    qa.spec_version === detail.view.current_spec_version && qa.base_snapshot === detail.view.current_snapshot
-    ? {qa, event} : null;
+  if (blocked.length !== 1 || qa.project_id !== detail.view.project_id || qa.role_id !== "qa" || qa.phase !== "verification" ||
+      qa.spec_version !== detail.view.current_spec_version || qa.base_snapshot !== detail.view.current_snapshot) return null;
+  const events = detail.events ?? [];
+  const last = events.at(-1);
+  const marker = detail.verification_preparation;
+  if (marker && last && last.project_id === detail.view.project_id && last.seq === marker.after_seq &&
+      Number.isSafeInteger(marker.after_seq) && Number.isFinite(Date.parse(marker.created_at)) &&
+      marker.order_id === qa.order_id && qa.attempt_id && marker.attempt_id === qa.attempt_id &&
+      marker.snapshot === qa.base_snapshot && marker.spec_version === qa.spec_version) {
+    return {qa, start: marker, comparing: false, label: "正在准备验收", summary: "PM 已收到请求，正在核对验收条件"};
+  }
+  let index = events.length - 1;
+  while (index >= 0 && (isDiscussion(events[index]) || events[index].event_type === "queue.changed")) index--;
+  const event = events[index];
+  if (!event) return null;
+  if (event.actor === "pm" && event.project_id === qa.project_id && typeof event.payload.source_run_id === "string" &&
+      event.payload.source_run_id && event.payload.spec_version === qa.spec_version && event.payload.candidate_snapshot === qa.base_snapshot) {
+    if (event.event_type === "baseline.recheck_started") return {qa, start: event, comparing: true, label: "基线复测中",
+      summary: "正在隔离副本中复测改动前的基线，完成后将继续独立验收"};
+    if (["baseline.completed", "baseline.recheck_skipped"].includes(event.event_type)) {
+      return {qa, start: event, comparing: false, label: "正在准备验收", summary: "PM 正在核对验收条件"};
+    }
+  }
+  const start = verificationHandoff(events, index, qa);
+  return start && {qa, start, comparing: false, label: "正在同步验收进度", summary: "PM 已恢复验收，正在同步最新工单"};
 }
 
 export function resumeLabel(detail: ProjectDetailResponse) {
@@ -110,7 +156,7 @@ export function executionProgress(detail: ProjectDetailResponse) {
   let first = events.length - 1;
   while (first >= 0 && !["plan.confirmed", "project.started"].includes(events[first].event_type)) first--;
   const round = events.slice(Math.max(0, first)).filter(e => !isDiscussion(e));
-  let start = round[0];
+  let start: Pick<ProjectEvent, "created_at"> | undefined = round[0];
   let stage = statusLabel(detail.view.status);
   let retry: ProjectEvent | undefined;
   const reviewers = new Set<string>();
@@ -127,13 +173,13 @@ export function executionProgress(detail: ProjectDetailResponse) {
     if (["spec.locked", "spec.reviewing", "spec.resolving", "spec.resolved", "project.resumed"].includes(type)) reviewers.clear();
   }
   const orders = currentOrders(detail);
-  const comparing = baselineRecheck(detail);
-  if (comparing) {
-    start = comparing.event;
-    stage = "正在复测改动前的基线";
+  const setup = verificationSetup(detail);
+  if (setup) {
+    start = setup.start;
+    stage = setup.comparing ? "正在复测改动前的基线" : setup.label;
   }
   const submitted = orders.filter(o => o.status === "awaiting_review" || o.status === "accepted").length;
-  const blocked = orders.filter(o => o.status === "blocked" && o !== comparing?.qa).length;
+  const blocked = orders.filter(o => o.status === "blocked" && o !== setup?.qa).length;
   const running = orders.filter(o => o.status === "in_progress");
   const workers = running.map(o => o.instance_id);
   const answering = detail.answer_orders?.find(a => a.status === "in_progress" &&
@@ -160,7 +206,7 @@ export function executionProgress(detail: ProjectDetailResponse) {
   for (const order of orders) roles.set(order.instance_id, order.role_id);
   const name = (actor: string) => actor === "pm" ? "PM" : memberLabel(roles.get(actor) ?? actor, actor);
   const active = (orders.length ? workers : [...reviewers]).map(name);
-  const last = round.at(-1);
+  const last = setup && !setup.comparing ? undefined : round.at(-1);
   const latest = last?.event_type === "harness.activity"
     ? name(last.actor) + " · " + activityAction(last)
     : "";

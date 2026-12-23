@@ -317,6 +317,7 @@ class ProjectJobs:
         self.pool = ThreadPoolExecutor(thread_name_prefix='pm-project')
         self.guard = Lock()
         self.running_projects: dict[str, dict[str, Event]] = {}
+        self._preparing: dict[str, m.VerificationPreparation] = {}
 
     @staticmethod
     def _flags(tasks):
@@ -336,9 +337,16 @@ class ProjectJobs:
 
     def detail(self, pid, history_limit=None):
         flags = self.activity(pid)
-        return self.store.get_project_detail(pid, running=flags['running'], history_limit=history_limit).model_copy(update=flags)
+        detail = self.store.get_project_detail(pid, running=flags['running'], history_limit=history_limit).model_copy(update=flags)
+        if detail.executing and detail.view.status == 'blocked':
+            with self.guard:
+                marker = self._preparing.get(pid)
+            if marker and detail.events and detail.events[-1].seq == marker.after_seq:
+                detail.verification_preparation = marker
+        return detail
 
-    def run(self, pid, sync, prepare, *, lane='execution', follow_up=False, approval=False, history_limit=None):
+    def run(self, pid, sync, prepare, *, lane='execution', follow_up=False, approval=False, history_limit=None,
+            verification=False):
         # Only a read-only follow-up may overlap an execution or its approval.
         with self.guard:
             tasks = self.running_projects.setdefault(pid, {})
@@ -349,6 +357,8 @@ class ProjectJobs:
         def release():
             with self.guard:
                 tasks.pop(lane)
+                if lane == 'execution':
+                    self._preparing.pop(pid, None)
                 if not tasks:
                     del self.running_projects[pid]
             self.broker.notify(pid)
@@ -403,9 +413,21 @@ class ProjectJobs:
 
         try:
             action = prepare()
+            placeholder = None if sync else self.detail(pid, history_limit)
+            # The 202 can precede the worker's first event. Acknowledge only
+            # a validated resume and leave its checkpoint and grants intact.
+            if verification and lane == 'execution' and placeholder and placeholder.events:
+                qa = next((o for o in placeholder.view.work_orders if o.order_id in placeholder.current_order_ids
+                           and o.role_id == 'qa' and o.status == 'blocked' and o.attempt_id), None)
+                if qa:
+                    marker = m.VerificationPreparation(
+                        order_id=qa.order_id, attempt_id=qa.attempt_id, spec_version=qa.spec_version,
+                        snapshot=qa.base_snapshot, after_seq=placeholder.events[-1].seq)
+                    with self.guard:
+                        self._preparing[pid] = marker
+                    placeholder.verification_preparation = marker
             self.broker.notify(pid)
-            if not sync:
-                placeholder = self.detail(pid, history_limit)
+            if placeholder is not None:
                 self.pool.submit(execute)
                 return placeholder
         except BaseException:
@@ -1238,7 +1260,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return _public_detail(detail)
 
     def mutate(pid, sync, response, validate, action, *, history_limit, lane='execution', follow_up=False, approval=False,
-               on_admit=None, auto_execute=False, created_at=None, consultants=None, discussion=None, queue=None):
+               on_admit=None, auto_execute=False, created_at=None, consultants=None, discussion=None, queue=None,
+               verification=False):
         root, jobs, meta = lookup(pid, created_at)
         store = jobs.store
 
@@ -1271,7 +1294,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             return job
 
         response.status_code = 200 if sync else 202
-        detail = jobs.run(pid, sync, prepare, lane=lane, follow_up=follow_up, approval=approval, history_limit=history_limit)
+        detail = jobs.run(pid, sync, prepare, lane=lane, follow_up=follow_up, approval=approval, history_limit=history_limit,
+                          verification=verification)
         return enrich(detail, root, store) if sync else _public_detail(delivery.present(detail, delivery_config))
 
     @app.post('/api/projects/{project_id}/stop')
@@ -1516,7 +1540,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                       lambda pm: recovery.resume(pm, project_id, review_command=review_command, extra=extra,
                                                  qa_recheck=qa_recheck, verification_key=verification_key,
                                                  current_features=lambda: feature_controller.settings),
-                      history_limit=history_limit, created_at=created_at, on_admit=lambda store: store.pause_queue(project_id))
+                      history_limit=history_limit, created_at=created_at, on_admit=lambda store: store.pause_queue(project_id),
+                      verification=verification_key is not None)
 
     @app.post('/api/projects/{project_id}/answer', responses={202: {'model': m.ProjectDetailResponse}})
     def answer(project_id: str, body: Answer, response: Response, history_limit: HistoryLimit = None,
