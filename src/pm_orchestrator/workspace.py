@@ -24,9 +24,11 @@ from typing import Any
 import re2
 from pathspec import GitIgnoreSpec
 from pathlib import Path, PurePosixPath, PureWindowsPath
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
 
-from pm_orchestrator.interfaces import CandidateChangedError, OrchestratorError, PolicyEngineProtocol, PolicyViolationError
+from pm_orchestrator.interfaces import (
+    CandidateChangedError, CommandExecutionError, OrchestratorError, PolicyEngineProtocol, PolicyViolationError,
+)
 from pm_orchestrator.cancellation import checkpoint
 from pm_orchestrator.models import (
     ApprovalDecision, ApprovalRequest, ChangeSet, CommandExecutionRecord, FilePatch, Phase,
@@ -127,6 +129,17 @@ def _check_argv(command: str) -> list[str]:
     return argv
 
 
+def _verified_python(root: Path) -> Path | None:
+    # A venv can be repository-controlled. Only use the host executable,
+    # never a project-supplied python binary or pytest shim.
+    venv = root / '.venv'
+    python = venv / 'bin/python'
+    if (os.name == 'posix' and not _linked(venv) and not _linked(python.parent)
+            and (venv / 'pyvenv.cfg').is_file() and python.is_file() and python.samefile(sys.executable)):
+        return python
+    return None
+
+
 def _qa_argv(command: str, root: Path, env: dict[str, str]) -> list[str]:
     """Resolve only the requested Python tool, without adding repository directories to PATH."""
     argv = _check_argv(command)
@@ -137,13 +150,7 @@ def _qa_argv(command: str, root: Path, env: dict[str, str]) -> list[str]:
         if (not shutil.which(tool, path=search) and not binary.resolve().is_relative_to(root)
                 and binary.is_file() and os.access(binary, os.X_OK)):
             return [str(binary), *argv[1:]]
-    # A venv can be repository-controlled. Only use its interpreter when the
-    # executable is the host Python, and never invoke its pytest shim.
-    venv = root / '.venv'
-    python = venv / 'bin/python'
-    if (tool in {'python', 'python3', 'pytest'} and os.name == 'posix'
-            and not _linked(venv) and not _linked(python.parent) and (venv / 'pyvenv.cfg').is_file()
-            and python.is_file() and python.samefile(sys.executable)):
+    if tool in {'python', 'python3', 'pytest'} and (python := _verified_python(root)):
         return [str(python), *(['-m', 'pytest'] if tool == 'pytest' else []), *argv[1:]]
     binary = shutil.which(str(root / tool) if '/' in tool else tool, path=search)
     if not binary and tool == 'python':
@@ -583,6 +590,44 @@ class WorkspaceManager:
             raise OrchestratorError('File not in workspace or baseline')
         return self._patch(name, base_files.get(name), current.get(name), max_chars)
 
+    def _runtime_configs(self) -> list[str]:
+        # Node and Python's mimetypes need these public files. Grant neither
+        # their parent directories nor redirected or locally writable files.
+        configs = []
+        for path in (Path('/etc/ssl/openssl.cnf'), Path('/etc/mime.types')):
+            if path.is_file() and path.resolve() == path and not path.is_relative_to(self._root):
+                info = path.stat()
+                if info.st_uid == 0 and info.st_mode & 0o004 and not info.st_mode & 0o022:
+                    configs.append(str(path))
+        return configs
+
+    def _browser_cache(self, env) -> Path | None:
+        name = env.get('PLAYWRIGHT_BROWSERS_PATH')
+        if not name or name == '0':
+            return None
+        cache = Path(name)
+        if (cache.is_absolute() and cache.resolve() == cache and cache.name == 'ms-playwright'
+                and not self._root.is_relative_to(cache) and not cache.is_relative_to(self._root)):
+            return cache
+        env.pop('PLAYWRIGHT_BROWSERS_PATH')
+        return None
+
+    def _pytest_browser_cache(self, argv, cwd, env) -> Path | None:
+        from pm_orchestrator.delivery_tests import browser_runtimes
+
+        # A PATH lookup can also return a project binary. Require the verified
+        # interpreter even when that fallback happens to have the same path.
+        python = _verified_python(self._root)
+        if not python or argv[:3] != [str(python), '-m', 'pytest'] or not (cwd / 'tests').is_dir():
+            return None
+        version = f'python{sys.version_info.major}.{sys.version_info.minor}'
+        package = python.parent.parent / 'lib' / version / 'site-packages/playwright'
+        if package.is_dir() and package.resolve() == package:
+            cache = self._browser_cache(env)
+            if cache and cache.is_dir() and any(p.name.startswith('chromium') for p in browser_runtimes(cache)):
+                return cache
+        return None
+
     def _sandbox_command(self, argv, env):
         if sys.platform != 'linux':
             raise PolicyViolationError('当前宿主缺少受支持的命令沙箱，命令未执行')
@@ -591,13 +636,7 @@ class WorkspaceManager:
                    '/dev/urandom', '/dev/random', '/dev/zero']
         if any(self._root.is_relative_to(Path(folder).resolve()) for folder in runtime):
             raise PolicyViolationError('项目目录与命令运行时重叠，拒绝执行')
-        # Debian's Node loads this file even for --check. Do not expose the
-        # entire SSL directory, private keys, or a redirected configuration.
-        openssl = Path('/etc/ssl/openssl.cnf')
-        if openssl.is_file() and openssl.resolve() == openssl and not openssl.is_relative_to(self._root):
-            info = openssl.stat()
-            if info.st_uid == 0 and info.st_mode & 0o004 and not info.st_mode & 0o022:
-                runtime.append(str(openssl))
+        runtime.extend(self._runtime_configs())
         for venv in (Path(sys.prefix), self._root / '.venv'):
             if venv == Path(sys.base_prefix) or _linked(venv):
                 continue
@@ -607,20 +646,50 @@ class WorkspaceManager:
                     runtime.append(str(path))
         if argv[0] == str(Path.home() / '.local/bin/uv') and not Path(argv[0]).resolve().is_relative_to(self._root):
             runtime.append(argv[0])
-        if 'PLAYWRIGHT_BROWSERS_PATH' in env:
-            cache = Path(env['PLAYWRIGHT_BROWSERS_PATH'])
-            if (cache.is_absolute() and cache.resolve() == cache and cache.name == 'ms-playwright'
-                    and not self._root.is_relative_to(cache) and not cache.is_relative_to(self._root)):
-                runtime.append(str(cache))
-            elif str(cache) != '0':
-                env.pop('PLAYWRIGHT_BROWSERS_PATH')
+        if cache := self._browser_cache(env):
+            runtime.append(str(cache))
         helper = Path(__file__).with_name('_command_sandbox.py').resolve()
         return [sys.executable, '-I', '-S', str(helper), json.dumps(runtime), *argv]
+
+    def _browser_pytest(self, argv, cwd, cache, timeout_seconds, validate_lease):
+        """Use a private PID namespace for Chromium children and deny network sockets even inside it."""
+        from pm_orchestrator.delivery_tests import _network_filter, browser_sandbox
+
+        # Resolve only the interpreter verified by _qa_argv. No project paths
+        # enter PATH and no other virtualenv files or host environment survive.
+        venv = self._root / '.venv'
+        env = {
+            'HOME': '/home/test', 'TMPDIR': '/tmp', 'TMP': '/tmp', 'TEMP': '/tmp', 'PATH': '/venv/bin:/usr/bin:/bin',
+            'LANG': 'C.UTF-8', 'PLAYWRIGHT_BROWSERS_PATH': '/browsers', 'PYTHONPATH': '/candidate/src',
+            'PYTHONNOUSERSITE': '1', 'PYTHONDONTWRITEBYTECODE': '1', 'PYTEST_ADDOPTS': '-o cache_dir=/tmp/pytest-cache',
+        }
+        with TemporaryFile() as rules:
+            try:
+                _network_filter(rules)
+                cmd = browser_sandbox(cwd, cache, rules.fileno(), workspace=self._root, configs=self._runtime_configs())
+                for name in ('pyvenv.cfg', 'lib'):
+                    path = venv / name
+                    if path.resolve() != path:
+                        raise PolicyViolationError('浏览器测试的虚拟环境路径不可重定向')
+                    cmd.extend(('--ro-bind', str(path), '/venv/' + name))
+            except (OSError, RuntimeError) as exc:
+                raise PolicyViolationError(f'无法准备离线浏览器测试：{exc}') from exc
+            # The verified executable may itself be a symlink to a host path
+            # outside this namespace. Bind its resolved file, never the bin tree.
+            cmd.extend(('--ro-bind', str(Path(sys.executable).resolve()), '/venv/bin/python',
+                        '--symlink', 'python', '/venv/bin/python3',
+                        '--', '/venv/bin/python', *argv[1:]))
+            validate_lease()
+            result = self._launch_command(cmd, cwd, env, 180 if timeout_seconds is None else timeout_seconds,
+                                          validate_lease, pass_fds=(rules.fileno(),))
+        if result.returncode and result.stderr.startswith('bwrap:'):
+            raise PolicyViolationError('离线浏览器沙盒启动失败，请检查命名空间和运行时配置')
+        return result
 
     @_locked
     def run_command(self, command: str, *, project_id: str, work_order: WorkOrder, role: RoleManifest,
                     policy: PolicyEngineProtocol, target_environment: str = 'isolated', artifact_version: str = '',
-                    timeout_seconds: int = 30, approvals: list[ApprovalDecision] | None = None,
+                    timeout_seconds: int | None = None, approvals: list[ApprovalDecision] | None = None,
                     approval_requests: list[ApprovalRequest] | None = None) -> CommandExecutionRecord:
         checkpoint()
         if not command.strip():
@@ -667,12 +736,20 @@ class WorkspaceManager:
             # A project-relative executable must come from the filtered copy.
             if not isinstance(invocation, str) and '/' in first[0] and not os.path.isabs(first[0]):
                 argv[0] = str(cwd / normalize_relative(first[0]))
-            invocation = self._sandbox_command(argv, clean_env)
             def validate_lease():
                 if hasattr(policy, 'check_grant'):
                     policy.check_grant(work_order, 'run_command')
-            validate_lease()
-            result = self._launch_command(invocation, cwd, clean_env, timeout_seconds, validate_lease)
+
+            if (sys.platform == 'linux' and target_environment == 'isolated' and role.id == 'qa'
+                    and work_order.phase == Phase.VERIFICATION and not work_order.answer_for
+                    and _PYTEST_COMMAND.fullmatch(command.strip(' \t'))
+                    and (cache := self._pytest_browser_cache(argv, cwd, clean_env))):
+                result = self._browser_pytest(argv, cwd, cache, timeout_seconds, validate_lease)
+            else:
+                invocation = self._sandbox_command(argv, clean_env)
+                validate_lease()
+                result = self._launch_command(invocation, cwd, clean_env, 30 if timeout_seconds is None else timeout_seconds,
+                                              validate_lease)
             validate_lease()
             if result.returncode == 126 and 'PM sandbox:' in result.stderr:
                 raise PolicyViolationError('命令隔离环境不可用，已拒绝执行：' + result.stderr[:256])
@@ -689,10 +766,12 @@ class WorkspaceManager:
                 stdout_excerpt=result.stdout[-8192:], stderr_excerpt=result.stderr[-8192:], environment=target_environment)
 
     @staticmethod
-    def _launch_command(invocation, cwd, clean_env, timeout_seconds, validate_lease):
+    def _launch_command(invocation, cwd, clean_env, timeout_seconds, validate_lease, *, pass_fds=()):
+        checkpoint()
         try:
             with subprocess.Popen(invocation, cwd=cwd, env=clean_env, stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as proc:
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds,
+                                  start_new_session=True) as proc:
                 try:
                     deadline = time.monotonic() + timeout_seconds
                     # Drain both pipes, keeping only a bounded tail even for very noisy builds.
@@ -718,5 +797,7 @@ class WorkspaceManager:
                 finally:
                     with suppress(ProcessLookupError):
                         os.killpg(proc.pid, signal.SIGKILL)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise OrchestratorError(f'Command execution failed: {exc}') from exc
+        except subprocess.TimeoutExpired as exc:
+            raise CommandExecutionError(f'隔离检查超过 {timeout_seconds} 秒，已终止') from exc
+        except OSError as exc:
+            raise CommandExecutionError(f'Command execution failed: {exc}') from exc

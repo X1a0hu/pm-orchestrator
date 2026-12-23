@@ -59,6 +59,24 @@ def test_policy_runs_before_parsing(run_check):
         run_check("printenv > marker")
 
 
+@pytest.mark.parametrize('qa', [True, False])
+def test_python_mimetypes_can_load_only_public_runtime_config(tmp_path, run_check, qa):
+    (tmp_path / 'probe.py').write_text('''
+import mimetypes
+from pathlib import Path
+assert mimetypes.guess_type('index.html')[0] == 'text/html'
+assert mimetypes.guess_type('site.css')[0] == 'text/css'
+for path in ('/etc/issue', '/etc/hosts'):
+    try:
+        Path(path).read_bytes()
+    except (PermissionError, FileNotFoundError):
+        continue
+    raise AssertionError('unrelated file visible')
+''')
+    result = run_check('python probe.py', qa=qa)
+    assert result.exit_code == 0 and result.sandboxed, result.stderr_excerpt
+
+
 @pytest.mark.skipif(os.name != "posix", reason="POSIX host tool names")
 @pytest.mark.parametrize("qa", [False, True])
 def test_venv_python_and_pytest_without_injecting_path(tmp_path, monkeypatch, run_check, qa):

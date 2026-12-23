@@ -46,6 +46,10 @@ class WorkspaceChangedError(OrchestratorError):
     """The approved snapshot no longer matches the workspace."""
 
 
+class CommandExecutionError(OrchestratorError):
+    """An isolated process could not run to completion. There is no exit receipt."""
+
+
 class ProjectNotFoundError(OrchestratorError):
     """No project with this identifier exists in the store."""
 
@@ -222,11 +226,11 @@ class WorkspaceManagerProtocol(Protocol):
         policy: PolicyEngineProtocol,
         target_environment: str = "isolated",
         artifact_version: str = "",
-        timeout_seconds: int = 30,
+        timeout_seconds: int | None = None,
         approvals: list[ApprovalDecision] | None = None,
         approval_requests: list[ApprovalRequest] | None = None,
     ) -> CommandExecutionRecord:
-        """Run shell command in isolated env stripped of production secrets, guarded by PolicyEngine."""
+        """Run an isolated, policy-checked command. Default to 30s or 180s for offline browser pytest."""
         ...
 
 

@@ -55,10 +55,16 @@ def _network_filter(file) -> None:
         lib.seccomp_release(ctx)
 
 
-def _sandbox(candidate: Path, python: Path, browsers: Path, report: Path, filter_fd: int) -> list[str]:
-    root = python.parent.parent.resolve()
-    if not python.is_file() or python.parent.name != "bin" or not (root / "pyvenv.cfg").is_file():
-        raise RuntimeError("请指定已安装旅行项目测试依赖的虚拟环境 bin/python")
+def browser_runtimes(browsers: Path) -> list[Path]:
+    """A Playwright cache can also contain unrelated projects and linked installations."""
+    return [path for path in browsers.iterdir()
+            if re.fullmatch(r"(?:chromium(?:_headless_shell)?|ffmpeg)-\d+", path.name)
+            and not path.is_symlink() and path.is_dir()]
+
+
+def browser_sandbox(candidate: Path, browsers: Path, filter_fd: int, *, workspace: Path | None = None,
+                    configs=("/etc/ssl/openssl.cnf", "/etc/ssl/certs", "/etc/mime.types")) -> list[str]:
+    """Shared read-only runtime for offline browser checks. Callers add only their own dependencies."""
     if not browsers.is_dir() or not (candidate / "tests").is_dir():
         raise RuntimeError("候选测试目录或 Playwright 浏览器缓存不存在")
     if any((candidate / name).exists() for name in (".env", ".git", ".pm-agent", "config/servers_config.json")):
@@ -67,21 +73,30 @@ def _sandbox(candidate: Path, python: Path, browsers: Path, report: Path, filter
            "--new-session", "--hostname", "pm-test", "--seccomp", str(filter_fd),
            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--dir", "/home/test",
            "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64"]
-    for path in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ld.so.cache", "/etc/ssl/openssl.cnf",
-                 "/etc/ssl/certs", "/etc/fonts", "/etc/localtime", "/etc/mime.types", "/var/cache/fontconfig"):
+    for path in ("/usr/bin", "/usr/lib", "/usr/lib64", "/usr/share", "/etc/ld.so.cache", "/etc/fonts",
+                 "/etc/localtime", "/var/cache/fontconfig", *configs):
+        if workspace is not None:
+            runtime = Path(path).resolve()
+            if runtime.is_relative_to(workspace) or workspace.is_relative_to(runtime):
+                raise RuntimeError("项目目录与命令运行时重叠，拒绝执行")
         cmd.extend(("--ro-bind-try", path, path))
     # Never mount the whole parent of a cache path. It can contain unrelated host data.
     chromium = False
-    for path in browsers.iterdir():
-        if (re.fullmatch(r"(?:chromium(?:_headless_shell)?|ffmpeg)-\d+", path.name)
-                and not path.is_symlink() and path.is_dir()):
-            chromium |= path.name.startswith("chromium")
-            cmd.extend(("--ro-bind", str(path), f"/browsers/{path.name}"))
+    for path in browser_runtimes(browsers):
+        chromium |= path.name.startswith("chromium")
+        cmd.extend(("--ro-bind", str(path), f"/browsers/{path.name}"))
     if not chromium:
         raise RuntimeError("未安装 Playwright Chromium，无法执行浏览器回归")
-    return [*cmd, "--ro-bind", str(root), "/venv", "--ro-bind", str(candidate), "/candidate",
-            "--bind", str(report), "/report.xml",
-            "--chdir", "/candidate", "--", f"/venv/bin/{python.name}"]
+    return [*cmd, "--ro-bind", str(candidate), "/candidate", "--chdir", "/candidate"]
+
+
+def _sandbox(candidate: Path, python: Path, browsers: Path, report: Path, filter_fd: int) -> list[str]:
+    root = python.parent.parent.resolve()
+    if not python.is_file() or python.parent.name != "bin" or not (root / "pyvenv.cfg").is_file():
+        raise RuntimeError("请指定已安装旅行项目测试依赖的虚拟环境 bin/python")
+    cmd = browser_sandbox(candidate, browsers, filter_fd)
+    return [*cmd, "--ro-bind", str(root), "/venv", "--bind", str(report), "/report.xml",
+            "--", f"/venv/bin/{python.name}"]
 
 
 def _read_report(report: Path, workbench: Path) -> dict:
