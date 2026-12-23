@@ -37,8 +37,8 @@ from pm_orchestrator.cross_review import (
     using_alternate_reviewer,
 )
 from pm_orchestrator.harness_rpc import (
-    HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, command_activity,
-    is_rate_limit, run_primary,
+    HarnessRateLimit, HarnessTimeout, StagedRateLimit, TransportUnavailable, TurnDeadline, antigravity_prompt,
+    command_activity, is_rate_limit, run_primary,
 )
 from pm_orchestrator.interfaces import (
     CandidateChangedError, CommandExecutionError, OrchestratorError, PolicyViolationError, ToolCallRequest,
@@ -981,7 +981,15 @@ class _ExternalRunner(AgentRunner):
             raise OrchestratorError("备用通道不支持图片，请恢复主通道或移除图片")
         with TemporaryDirectory(prefix="pm-output-") as directory:
             schema_file, output = Path(directory) / "schema.json", Path(directory) / "last.json"
-            schema_file.write_text(_json(strict))
+            # agy 1.6.3 can spend minutes without progress enforcing nested
+            # reports. Use the ACP contract on the first submission. Both paths
+            # validate the reply locally with _structured and the same schema.
+            if (self.backend == HarnessBackend.ANTIGRAVITY and binary and not writable
+                    and schema in (_ExternalExecutionReport, m.ReviewReport)):
+                prompt = antigravity_prompt(prompt, strict)
+                schema_file = None
+            else:
+                schema_file.write_text(_json(strict))
             args, stdin = self._command(root, schema_file, output, prompt, writable)
             try:
                 _stream(args, root, self.backend, stdin, self.timeout_seconds, receive, deadline=deadline)
@@ -1224,7 +1232,7 @@ class AntigravityHarnessRunner(_ExternalRunner):
     def _command(self, root, schema, output, prompt, writable):
         path = _binary(self.backend)
         if not path:
-            if not _sdk_available():
+            if schema is None or not _sdk_available():
                 raise OrchestratorError("未检测到 agy CLI 或 google.antigravity SDK")
             if self._effort_option:
                 raise OrchestratorError("指定思考强度需要安装 agy CLI")
@@ -1237,7 +1245,7 @@ class AntigravityHarnessRunner(_ExternalRunner):
         return [path, *inputs, "--mode", "auto" if writable else "plan", "--sandbox",
                 *(["--effort", self._effort_option] if self._effort_option else []),
                 *(["--dangerously-skip-permissions"] if writable else []), "--disable-slash-commands",
-                "--output-format", "stream-json", "--json-schema", str(schema),
+                "--output-format", "stream-json", *(["--json-schema", str(schema)] if schema is not None else []),
                 *(["--model", self.model] if self.model else [])], stdin
 
 

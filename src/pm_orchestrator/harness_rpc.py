@@ -326,6 +326,10 @@ def _start_acp(rpc, root, writable, model, effort):
     return sid
 
 
+def antigravity_prompt(prompt, schema):
+    return prompt + "\nReturn only a JSON object matching this JSON Schema:\n" + json.dumps(schema, ensure_ascii=False)
+
+
 def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, service_tier, call):
     sid = rpc.session = rpc.session or _start_acp(rpc, root, writable, model, effort)
     chunks = []
@@ -347,7 +351,7 @@ def _acp(rpc, root, writable, model, prompt, schema, begin, activity, effort, se
             tool = {"read": "read_file", "edit": "edit_file", "execute": "run_command"}.get(update.get("kind"), "")
             activity("item.completed" if update.get("status") == "completed" else "item.started", tool)
 
-    text = prompt + "\nReturn only a JSON object matching this JSON Schema:\n" + json.dumps(schema, ensure_ascii=False)
+    text = antigravity_prompt(prompt, schema)
     begin("acp")
     inputs = [dict(type="text", text=text), *[dict(type="image", data=a.data, mimeType=a.mime) for a in rpc.images]]
     result = rpc.call("session/prompt", dict(sessionId=sid, prompt=inputs), event)

@@ -1,3 +1,4 @@
+import json
 import sys
 
 import pytest
@@ -164,3 +165,45 @@ def test_antigravity_variant_uses_a_single_selector_on_both_transports(tmp_path,
     assert {event["effort"] for event in events} == {"xhigh"}
     expected = ["acp"] if case == "preset" else ["acp", "--input-format"]
     assert (folder / "calls").read_text().splitlines() == expected
+
+
+@pytest.mark.parametrize("schema", [h._ExternalExecutionReport, h.m.ReviewReport])
+@pytest.mark.parametrize("large,valid", [(False, True), (True, True), (False, False)])
+def test_readonly_headless_reports_use_the_acp_contract_once(tmp_path, monkeypatch, schema, large, valid):
+    runner = h.AntigravityHarnessRunner(None, WorkspaceManager(tmp_path), model="gemini-4-neon-xhigh", effort="max")
+    prompt = "核对" * (10800 if large else 1)
+    assert len(prompt.encode()) < 65536
+    submissions = []
+
+    def unavailable(*args, **kwargs):
+        raise h.TransportUnavailable("protocol unavailable")
+
+    def command(args, root, backend, stdin, timeout, receive, **kwargs):
+        assert "--json-schema" not in args and "--effort" not in args and "--sandbox" in args
+        assert args[args.index("--mode") + 1] == "plan" and "--dangerously-skip-permissions" not in args
+        if large:
+            assert "-p" not in args and args[args.index("--input-format") + 1] == "stream-json"
+            payload = json.loads(stdin)["message"]["content"]
+        else:
+            assert not stdin
+            payload = args[args.index("-p") + 1]
+        assert payload == h.antigravity_prompt(prompt, h._export_strict_schema(schema))
+        submissions.append(payload)
+        result = {"summary": "offline", "verification_passed": False}
+        if schema is h.m.ReviewReport:
+            result = {"project_id": "fixture", "review_id": "r", "spec_version": 1, "snapshot_hash": "a",
+                      "verdict": "blocked", "summary": "offline",
+                      "criteria_statuses": [{"criterion_id": "a", "status": "unverified"}]}
+        if not valid:
+            result.pop("summary")
+        receive(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": json.dumps(result)}}).encode())
+
+    monkeypatch.setattr(h, "_binary", lambda backend: "agy")
+    monkeypatch.setattr(h, "run_primary", unavailable)
+    monkeypatch.setattr(h, "_stream", command)
+    if valid:
+        assert runner.complete_json([{"content": prompt}], schema).summary == "offline"
+    else:
+        with pytest.raises(OrchestratorError, match="无法读取有效"):
+            runner.complete_json([{"content": prompt}], schema)
+    assert len(submissions) == 1
