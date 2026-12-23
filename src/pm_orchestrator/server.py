@@ -38,6 +38,7 @@ from pm_orchestrator import __version__, models as m
 from pm_orchestrator import approvals, conversation, delivery, dispatch, memory, recovery, redispatch, usage
 from pm_orchestrator.cancellation import Stopped, checkpoint, stop_signal
 from pm_orchestrator.concurrency import ConcurrencyController, ConcurrencySettings
+from pm_orchestrator.cross_review import ReviewBlocked
 from pm_orchestrator.features import FeatureController, FeatureSettings
 from pm_orchestrator.harness_login import HarnessLogins, LoginRequest
 from pm_orchestrator.harness_rpc import DiscussionSessions, HarnessInterrupted, HarnessTimeout
@@ -1169,7 +1170,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             return None
         try:
             registry = workspace_roles(Path(workspace.root_path))
-            return redispatch.prepare(detail, workspace, snapshot, flags, registry, store)
+            return redispatch.prepare(detail, workspace, snapshot, flags, registry, store, config_store=custom_api_store)
+        except ReviewBlocked as exc:
+            detail.plan_warnings = [str(exc)]
+            return None
         except (HTTPException, OSError, OrchestratorError):
             # A preview must never make the original history unreadable.
             return None
@@ -1209,6 +1213,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         detail.plan_warnings = plan_warnings(detail, current_features)
                         if proposal := retry_proposal(detail, workspace, snapshot, store):
                             detail.redispatch = proposal.offer
+                            detail.plan_warnings = plan_warnings(detail.model_copy(update={
+                                'harness_config': proposal.config}), current_features)
                     detail.extra_rework_order_ids = recovery.available_rework(
                         detail, snapshot, features=current_features)
                 finally:
@@ -1438,6 +1444,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
 
         def run(pm):
             if proposal:
+                # The action owns this runner. Do not persist resolved engine defaults to the session.
+                pm.runner.harness_config = proposal.config
                 return conversation.execute(pm, project_id, plan, redispatched=proposal.brief)
             return conversation.execute(pm, project_id, plan)
 

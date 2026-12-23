@@ -8,9 +8,18 @@ from dataclasses import dataclass
 
 from pm_orchestrator import delivery, dispatch, memory
 from pm_orchestrator import models as m
-from pm_orchestrator.cross_review import model_key, review_candidates, verified_audit
+from pm_orchestrator.cross_review import (
+    ReviewBlocked,
+    model_key,
+    review_candidates,
+    verified_audit,
+)
 from pm_orchestrator.features import FeatureSettings
-from pm_orchestrator.harnesses import selected_backend
+from pm_orchestrator.harnesses import (
+    CustomAPIConfigStore,
+    resolved_model,
+    selected_backend,
+)
 from pm_orchestrator.orchestrator import _is_verifier
 from pm_orchestrator.policy import PolicyEngine, review_paths
 from pm_orchestrator.recovery import _matches_plan, _resumable_spec
@@ -24,6 +33,28 @@ class Proposal:
     offer: m.RedispatchOffer
     brief: m.RequirementBrief
     backends: set[m.HarnessBackend]
+    config: m.ProjectHarnessConfig
+
+
+def _pin_routes(config, writer, workspace, config_store) -> m.ProjectHarnessConfig:
+    """Freeze the models for this action, without changing the saved session defaults."""
+    pinned = config.model_copy(deep=True)
+    defaults = {}
+
+    def name(binding):
+        if (binding.model or '').strip():
+            return binding.model.strip()
+        if binding.backend not in defaults:
+            defaults[binding.backend] = resolved_model(binding, workspace.root_path, config_store)
+        return defaults[binding.backend]
+
+    pinned.default_model = name(config.default_binding())
+    for role in {'pm', 'review', 'qa', writer.role_id, writer.instance_id}:
+        if binding := pinned.role_bindings.get(role):
+            binding.model = name(binding)
+    if binding := pinned.tier_bindings.get(writer.routing_tier):
+        binding.model = name(binding)
+    return pinned
 
 
 def _empty_attempt(detail: m.ProjectDetailResponse, snapshot: str) -> bool:
@@ -77,7 +108,7 @@ def _empty_attempt(detail: m.ProjectDetailResponse, snapshot: str) -> bool:
 
 
 def prepare(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, snapshot: str,
-            flags: FeatureSettings, registry: RoleRegistry, store) -> Proposal | None:
+            flags: FeatureSettings, registry: RoleRegistry, store, *, config_store=None) -> Proposal | None:
     """Bind the preview to the current settings, original plan and the one closed attempt."""
     if (not flags.work_orders_enabled or not flags.qa_enabled or not registry.has('qa')
             or not _empty_attempt(detail, snapshot)):
@@ -86,10 +117,11 @@ def prepare(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, snapsh
     member = brief.selected_members[0]
     order = detail.view.work_orders[0]
     ids = [c.id for c in brief.acceptance_criteria]
+    verifiers = {member.instance_id.casefold(), member.role_id.casefold(), 'qa'}
     if (not dispatch._ID.fullmatch(member.instance_id) or member.instance_id.casefold() in {'pm', 'qa', 'review', 'user', 'system'}
             or (registry.has(member.instance_id, include_disabled=True) and member.instance_id != member.role_id)
             or set(brief.risk_signals) - {m.RiskCategory.UI_CHANGE, m.RiskCategory.CORE_FLOW}
-            or review_risks(plan.write_scope, plan.content) or review_paths(plan.write_scope).triggered_roles
+            or review_risks(plan.write_scope, plan.content) or set(review_paths(plan.write_scope).triggered_roles) - {'qa'}
             or detail.workflow.change_intent not in {None, m.ChangeIntent.AUTO, brief.change_intent}
             or len(set(plan.write_scope)) != len(plan.write_scope) or member.routing_tier != order.routing_tier
             or set(member.allowed_tools or []) != {'apply_patch', *order.allowed_tools}
@@ -98,7 +130,7 @@ def prepare(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, snapsh
             or member.allowed_commands != order.allowed_commands or member.allowed_environments != order.allowed_environments
             or len(ids) != len(set(ids)) or sorted(ids) != sorted(order.criteria_ids) or not any(c.mandatory for c in brief.acceptance_criteria)
             or any(not dispatch._ID.fullmatch(c.id) or not c.description.strip() for c in brief.acceptance_criteria)
-            or any(c.verifiable_by not in (member.instance_id, member.role_id, 'qa') for c in brief.acceptance_criteria)
+            or any(c.verifiable_by.strip().casefold() not in verifiers for c in brief.acceptance_criteria)
             or detail.auto_delivery_enabled and not all(delivery.allowed(p) for p in plan.write_scope)):
         return None
     # Reusing a revision with a different set of decisions would change the task.
@@ -128,25 +160,25 @@ def prepare(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, snapsh
         writer.allowed_commands = [c for c in writer.allowed_commands if c.startswith('node ')]
     writer.deliverable_owner_for = ids
     writer.review_focus = []
-    writer.task_guidance = '仅编辑现有目标文件。按本次工单提交授权的隔离自测，完整回归交给独立 QA。'
+    writer.task_guidance = ('仅编辑现有目标文件。按本次工单提交授权的隔离自测，完整回归交给独立 QA。'
+                            if writer.allowed_commands else '仅编辑现有目标文件。所有命令检查交给独立 QA。')
     qa = m.RoleAssignment(role_id='qa', instance_id='qa', review_focus=ids, allowed_tools=qa_tools,
                           allowed_environments=['isolated'], rationale='在完整隔离副本中独立核验所有原验收项。',
                           task_guidance=guidance)
+    config = _pin_routes(config, writer, workspace, config_store or CustomAPIConfigStore(workspace.root_path))
     author = config.resolve(writer.role_id, writer.instance_id, writer.routing_tier)
     author_key = model_key(author.model or '')
+    if not author_key:
+        raise ReviewBlocked('无法确认开发成员的默认模型。请在会话模型设置里为开发成员明确选择模型。')
 
     def independent(primary=None):
-        for binding in review_candidates(config, [qa], primary):
-            if not binding.model:
-                return None  # An unpinned engine default could change the actual reviewer.
-            if model_key(binding.model) not in {'', author_key}:
-                return binding
-        return None
+        return next((b for b in review_candidates(config, [qa], primary)
+                     if model_key(b.model or '') not in {'', author_key}), None)
 
     qa_route = config.resolve('qa')
     verifier, reviewer = independent(qa_route), independent()
-    if not author_key or not verifier or not reviewer:
-        return None
+    if not verifier or not reviewer:
+        raise ReviewBlocked('独立复核需要与开发成员不同的模型。请为 QA 或代码终审指定另一个模型。')
     revised = brief.model_copy(update={
         'selected_members': [writer, qa],
         'acceptance_criteria': [c.model_copy(update={'verifiable_by': 'qa'}) for c in brief.acceptance_criteria],
@@ -155,9 +187,9 @@ def prepare(detail: m.ProjectDetailResponse, workspace: WorkspaceManager, snapsh
         return None
     context = [detail.view.project_id, detail.created_at, detail.workspace_path, detail.auto_delivery_enabled,
                plan.model_dump(), detail.view.latest_review.review_id, order.attempt_id, revised.model_dump(),
-               decisions, dispatch.context_key(config, flags, registry)]
+               decisions, detail.harness_config.model_dump(), dispatch.context_key(config, flags, registry)]
     key = hashlib.sha256(json.dumps(context, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
     offer = m.RedispatchOffer(key=key, writer_model=author.model, qa_model=verifier.model,
                               reviewer_model=reviewer.model, criteria_count=len(ids))
     routes = [author, qa_route, verifier, reviewer, config.resolve('pm')]
-    return Proposal(offer, revised, {selected_backend(b) for b in routes})
+    return Proposal(offer, revised, {selected_backend(b) for b in routes}, config)

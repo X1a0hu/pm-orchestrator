@@ -29,7 +29,7 @@ from pm_orchestrator.interfaces import (
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.resolution import apply_resolution
 from pm_orchestrator.spec_review import (
-    ReviewRound, focused_reviews, participants, saved_disputes, signed_content,
+    ReviewRound, focused_reviews, participants, retain_redispatch_criteria, saved_disputes, signed_content,
 )
 from pm_orchestrator.review_evidence import ReviewEvidence, VerificationHandoff
 from pm_orchestrator.rework import (
@@ -371,9 +371,7 @@ class PMOrchestrator:
             if spec.project_id != pid or spec.version != version:
                 raise OrchestratorError("方案的项目或版本不匹配")
             if redispatched:
-                original = {c.id: c.model_copy() for c in brief.acceptance_criteria}
-                additions = [c for c in spec.acceptance_criteria if c.id not in original]
-                spec.acceptance_criteria = [*original.values(), *additions]
+                retain_redispatch_criteria(brief, spec)
             elif sync_criteria:
                 spec.acceptance_criteria = [c.model_copy() for c in brief.acceptance_criteria]
             current = ReviewRound.prepare(brief, spec, turn)

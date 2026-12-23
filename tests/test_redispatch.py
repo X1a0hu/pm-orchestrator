@@ -9,11 +9,19 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+import test_sandbox_dispatch
 from fastapi.testclient import TestClient
 from test_sandbox_dispatch import FILES, SCRIPTS, TESTS, WITH_QA, proposal
 from test_sandbox_dispatch import sandbox as sandbox  # noqa: PLC0414
 
-from pm_orchestrator import conversation, cross_review, harnesses, redispatch, server
+from pm_orchestrator import (
+    conversation,
+    cross_review,
+    harnesses,
+    redispatch,
+    server,
+    spec_review,
+)
 from pm_orchestrator import models as m
 from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.registry import RoleRegistry
@@ -30,8 +38,11 @@ def configured(reviewer="reader"):
 
 
 @pytest.fixture
-def old(sandbox, monkeypatch):
-    pm, plan = sandbox
+def old(request, monkeypatch):
+    # Include the extra path before the fixture captures its first snapshot and confirmation.
+    if extra := getattr(request, "param", None):
+        monkeypatch.setattr(test_sandbox_dispatch, "FILES", [*FILES, extra])
+    pm, plan = request.getfixturevalue("sandbox")
     original = proposal()
     original.change_intent = m.ChangeIntent.REFACTOR
     original.risk_signals = [m.RiskCategory.UI_CHANGE, m.RiskCategory.CORE_FLOW]
@@ -206,6 +217,95 @@ def test_failed_probe_or_drift_during_admission_preserves_the_old_batch(old, cli
     assert pm.store.workflow("p").plan == plan and pm.get_status("p").status == "blocked"
 
 
+@pytest.mark.parametrize(
+    "old,eligible",
+    [
+        ("src/web/api.js", True),
+        ("src/web/types.ts", True),
+        ("src/web/auth.js", False),
+        ("deploy/service.js", False),
+        ("src/migration.js", False),
+    ],
+    indirect=["old"],
+)
+def test_qa_covers_api_and_schema_paths_without_impersonating_specialists(old, client, eligible):
+    detail = client.get(URL).raise_for_status().json()
+    assert bool(detail.get("redispatch")) is eligible
+    assert len(detail["workflow"]["plan"]["write_scope"]) == len(FILES) + 1
+    assert detail["dispatch_issue"] and len(detail["grants"]) == 1
+
+
+def test_unresolved_default_never_masks_an_explicit_reviewer_or_guesses_the_writer(old, client, monkeypatch):
+    pm, plan = old
+    cfg = configured()
+    cfg.default_model = None
+    pm.store.set_project_meta("p", harness_config=cfg)
+    monkeypatch.setattr(harnesses, "_codex_settings", lambda home: ("", "", {}))
+    missing = client.get(URL).raise_for_status().json()
+    assert not missing.get("redispatch") and "开发成员" in missing["plan_warnings"][0]
+    cfg.role_bindings["implementer"] = m.RoleHarnessBinding(backend="codex", model="writer")
+    pm.store.set_project_meta("p", harness_config=cfg)
+    before = client.get(URL).raise_for_status().json()
+    offer = before["redispatch"]
+    assert offer["writer_model"] == "writer" and offer["qa_model"] == offer["reviewer_model"] == "reader"
+    assert not before["plan_warnings"]
+    monkeypatch.setattr(harnesses, "_codex_settings", lambda home: ("new-qa", "", {}))
+    changed = client.get(URL).raise_for_status().json()
+    assert changed["redispatch"]["qa_model"] == "new-qa" and changed["redispatch"]["key"] != offer["key"]
+    assert client.post(URL + "/execute", json=confirmation(before)).status_code == 409
+    assert pm.store.workflow("p").plan == plan and pm.store.list_grants("p")[0].revoked_at
+
+
+def test_custom_api_default_uses_the_runtime_catalog_without_opening_a_client(old, client, monkeypatch):
+    pm, _ = old
+    cfg = configured()
+    cfg.role_bindings["review"] = m.RoleHarnessBinding(backend="custom_api")
+    pm.store.set_project_meta("p", harness_config=cfg)
+    monkeypatch.setattr(
+        harnesses.CustomAPIConfigStore, "view", lambda self, root: SimpleNamespace(configured=True, model="alt")
+    )
+    monkeypatch.setattr(server, "OpenAICompatibleClient", lambda *a: pytest.fail("unexpected client"))
+    detail = client.get(URL).raise_for_status().json()
+    assert detail["redispatch"]["qa_model"] == detail["redispatch"]["reviewer_model"] == "alt"
+    assert detail["harness_config"]["role_bindings"]["review"]["model"] is None
+    assert not detail["plan_warnings"]
+
+
+@pytest.mark.parametrize("verifier", ["QA", " DEV ", "ImpleMenter"])
+def test_old_verifier_names_and_scoped_python_checks(old, verifier):
+    pm, plan = old
+    source = pm.store.get_project_detail("p")
+    registry = RoleRegistry.load_default(disabled_roles=WITH_QA.disabled_roles)
+    for row in (source.brief, source.specs[-1]):
+        row.acceptance_criteria[0].verifiable_by = verifier
+    for member in (source.brief.selected_members[0], source.view.work_orders[0], source.grants[0]):
+        member.allowed_commands = [f"python -m pytest -q {TESTS[0]}"]
+    ready = redispatch.prepare(source, pm.workspace, plan.snapshot, WITH_QA, registry, pm.store)
+    assert ready.brief.acceptance_criteria[0].verifiable_by == "qa"
+    writer, qa = ready.brief.selected_members
+    assert writer.allowed_commands == [] and "自测" not in writer.task_guidance
+    assert TESTS[0] in qa.task_guidance and not qa.write_scope
+
+
+@pytest.mark.parametrize("conflict", ["different", "specialist"])
+def test_new_ambiguous_criteria_go_back_to_pm_before_work(old, conflict):
+    pm, plan = old
+    source = pm.store.get_project_detail("p")
+    registry = RoleRegistry.load_default(disabled_roles=WITH_QA.disabled_roles)
+    brief = redispatch.prepare(source, pm.workspace, plan.snapshot, WITH_QA, registry, pm.store).brief
+    spec = source.specs[-1].model_copy(deep=True)
+    spec.acceptance_criteria.append(m.AcceptanceCriterion(id="B", description="new check", verifiable_by="dev"))
+    if conflict == "different":
+        spec.acceptance_criteria.append(
+            m.AcceptanceCriterion(id="B", description="another check", verifiable_by="qa")
+        )
+    else:
+        spec.acceptance_criteria[-1].verifiable_by = "security"
+    spec_review.retain_redispatch_criteria(brief, spec)
+    assert spec_review.spec_issues(brief, spec) and "B" in spec.blocked_reason
+    assert ("唯一编号" if conflict == "different" else "核验人") in spec.blocked_reason
+
+
 def test_features_and_delivery_are_bound_and_chat_never_publishes(old, client, monkeypatch):
     before = client.get(URL).raise_for_status().json()
     client.put("/api/features", json=FeatureSettings().model_dump()).raise_for_status()
@@ -344,18 +444,33 @@ def test_empty_attempt_evidence_and_settings_must_match(old):
 
 
 @pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")
-@pytest.mark.parametrize("reviewer", ["reader", "gemini-4-neon-xhigh"])
+@pytest.mark.parametrize(
+    "reviewer,passing", [("reader", True), ("gemini-4-neon-xhigh", True), ("gemini-4-neon-xhigh", False)]
+)
 def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
-    old, client, monkeypatch, tmp_path, reviewer
+    old, client, monkeypatch, tmp_path, reviewer, passing
 ):
     pm, original = old
     monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
     additional = {"id": "B", "description": "regression", "verifiable_by": "qa", "mandatory": True}
+    delivered = []
+
+    def deliver(store, pid, workspace, config):
+        detail = store.get_project_detail(pid)
+        server.delivery.accepted(detail, workspace, config)
+        delivered.append(detail.view.current_snapshot)
+
     if reviewer != "reader":
         cfg = configured()
+        cfg.default_model = None
+        monkeypatch.setattr(harnesses, "_codex_settings", lambda home: ("writer", "", {}))
         cfg.role_bindings["review"] = m.RoleHarnessBinding(backend="antigravity", model=reviewer, effort="max")
         pm.store.set_project_meta("p", harness_config=cfg)
+        monkeypatch.setattr(server.delivery, "enabled", lambda *args: True)
+        monkeypatch.setattr(server.delivery, "allowed", lambda path: path in FILES)
+        monkeypatch.setattr(server.delivery, "deliver", deliver)
     before = client.get(URL).raise_for_status().json()
+    assert not before["plan_warnings"] and before["redispatch"]["writer_model"] == "writer"
     assert before["redispatch"]["qa_model"] == before["redispatch"]["reviewer_model"] == reviewer
     body = confirmation(before)
     calls = []
@@ -368,6 +483,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
         if schema is m.UnifiedSpec:
             assert not writable and ctx["version"] == 2
             assert ctx["brief"]["acceptance_criteria"][0]["verifiable_by"] == "qa"
+            # A subsequent engine-default change must not alter the admitted run.
+            monkeypatch.setattr(harnesses, "_codex_settings", lambda home: ("drifted", "", {}))
             return schema(
                 project_id="p",
                 version=2,
@@ -390,7 +507,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
                         "verifiable_by": "dev",
                         "mandatory": False,
                     },
-                    additional,
+                    additional | {"verifiable_by": " DEV "},
+                    additional | {"verifiable_by": "implementer"},
                 ],
             )
         if schema is m.SpecReview:
@@ -424,12 +542,13 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
         order = ctx["work_order"]
         if self.actor == "qa":
             assert not writable and not order["write_scope"] and self.model == reviewer
+            assert order["criteria_ids"] == ["A", "B"]
             assert (root / "other.txt").exists() and not (root / ".env").exists()
             assert all(path in order["task_guidance"] for path in TESTS)
             return schema(
                 summary="checked",
                 criteria_claimed=["A", "B"],
-                verification_passed=True,
+                verification_passed=passing,
                 proposed_verification_commands=["python -m pytest -q " + " ".join(TESTS)],
             )
         assert self.actor == "dev" and writable and self.model == "writer"
@@ -441,10 +560,11 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
         }
         (root / FILES[0]).write_text("new")
         assert not (root / "other.txt").exists()
+        expected = "new" if passing else "unmet"
         for test in TESTS:
             (root / test).write_text(
                 "from pathlib import Path\ndef test_candidate():\n"
-                '    assert Path("src/web/index.html").read_text() == "new"\n'
+                f'    assert Path("src/web/index.html").read_text() == {expected!r}\n'
                 '    assert Path("other.txt").read_text() == "unchanged"\n'
                 '    assert not Path(".env").exists()\n'
             )
@@ -468,6 +588,13 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
     monkeypatch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", invoke)
     result = client.post(URL + "/execute", json=body).raise_for_status().json()
+    assert result["harness_config"] == before["harness_config"]
+    assert delivered == ([result["view"]["current_snapshot"]] if passing and reviewer != "reader" else [])
+    if not passing:
+        assert not result["view"]["code_accepted"] and not result["view"]["deployed_to_production"]
+        assert result["evidence"][-1]["commands"][0]["exit_code"] != 0
+        assert result["view"]["status"] == "blocked" and not result.get("redispatch")
+        return
     assert result["view"]["code_accepted"], (calls, result["view"]["latest_review"])
     assert result["view"]["status"] == "completed" and not result.get("redispatch")
     assert result["workflow"]["plan"]["revision"] == 2 and result["workflow"]["plan"]["token"] != original.token

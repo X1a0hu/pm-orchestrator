@@ -151,13 +151,13 @@ test("only an idle host-checked retry shows the original scope, QA, final model 
     workflow: {...detail.workflow, mode: "execute", plan: oldPlan}, brief: preview.proposal, redispatch,
     dispatch_issue: "原工单只读"};
   const html = render(ready, "main");
-  assert.match(html, /重新派工确认.*开发.*writer.*独立 QA.*reader.*终审.*final/s);
+  assert.match(html, /重新派工确认.*开发.*writer.*独立代码验收.*reader.*终审.*final/s);
   assert.match(html, /原计划 v1 · 1 个文件 · 1 项验收.*&lt;原计划&gt;.*ui.ts.*c · 标题为保存/s);
   assert.match(html, /每单自动返工上限.*部署到生产环境并推送代码.*确认并重新派工/s);
   assert.doesNotMatch(html, /派工诊断|继续施工|确认并开工|<原计划>|step-pill--bad/);
   assert.equal(html.match(/>确认并重新派工</g)?.length, 1);
   const shared = render({...ready, auto_delivery_enabled: false, redispatch: {...redispatch, qa_model: "final"}}, "main");
-  assert.match(shared, /独立 QA 与终审.*final/s);
+  assert.match(shared, /独立代码验收与终审.*final.*沿用会话的 QA 模型设置/s);
   assert.doesNotMatch(shared, /部署到生产环境并推送代码/);
   for (const changed of [{running: true}, {candidate_changed: true}, {workspace_busy: true}, {redispatch: undefined},
     {view: {...ready.view, status: "completed"}}, {view: {...ready.view, status: "waiting_approval"}}]) {

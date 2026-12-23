@@ -7,6 +7,29 @@ from pm_orchestrator.interfaces import OrchestratorError
 from pm_orchestrator.resolution import related_contract_ids
 
 
+def retain_redispatch_criteria(brief: m.RequirementBrief, spec: m.UnifiedSpec) -> None:
+    """Preserve the old checks and keep new checks independently verifiable before sign-off."""
+    original = {c.id: c.model_copy() for c in brief.acceptance_criteria}
+    names = {name.casefold() for a in brief.selected_members for name in (a.role_id, a.instance_id)}
+    proposed = {}
+    problems = []
+    for item in spec.acceptance_criteria:
+        name = item.verifiable_by.strip().casefold()
+        if name in names:
+            item = item.model_copy(update={'verifiable_by': 'qa'})
+        elif item.id not in original:
+            # Never silently replace an additional specialist or manual review with QA.
+            problems.append(f'新增验收项 {item.id} 的核验人不在本次分工中，请核对核验要求')
+        if item.id in proposed and proposed[item.id] != item:
+            problems.append(f'验收项 {item.id} 有不同要求，请为不同要求分配唯一编号')
+        proposed[item.id] = item
+    if problems:
+        # Keep the conflicting proposal intact for the existing PM revision loop. No orders may start yet.
+        spec.blocked_reason = '\n'.join(filter(None, [spec.blocked_reason, *dict.fromkeys(problems)]))
+        return
+    spec.acceptance_criteria = [*original.values(), *(c for key, c in proposed.items() if key not in original)]
+
+
 def spec_issues(brief: m.RequirementBrief, spec: m.UnifiedSpec) -> list[str]:
     issues = list(spec.user_decisions_needed)
     if brief.change_intent == m.ChangeIntent.REFACTOR:

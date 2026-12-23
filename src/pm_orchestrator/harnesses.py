@@ -412,6 +412,19 @@ def codex_sandbox() -> bool | None:
             return False
 
 
+def resolved_model(binding: m.RoleHarnessBinding, workspace, config_store, *, llm=None) -> str | None:
+    """Resolve a configured default exactly as runtime routing does, without calling an engine."""
+    model = (binding.model or "").strip()
+    if not model and binding.backend == HarnessBackend.CUSTOM_API:
+        if llm is not None:
+            return getattr(getattr(llm, "config", None), "model", None)
+        configured = config_store.view(workspace)
+        return configured.model if configured.configured else None
+    if not model and binding.backend == HarnessBackend.CODEX:
+        model = _codex_settings(_codex_home())[0]
+    return model or None
+
+
 def selected_backend(binding: m.RoleHarnessBinding) -> HarnessBackend:
     """Validate options on a selected route before reducing it to a backend ID."""
     if binding.backend == HarnessBackend.ANTIGRAVITY and binding.effort and not _binary(binding.backend):
@@ -1305,15 +1318,7 @@ class RoutingAgentRunner:
         for binding in candidates:
             if (attachment or self._review_attachment) and binding.backend != HarnessBackend.CODEX:
                 continue
-            model = (binding.model or "").strip()
-            if not model and binding.backend == HarnessBackend.CUSTOM_API:
-                if self.llm is not None:
-                    model = getattr(getattr(self.llm, "config", None), "model", None)
-                else:
-                    configured = self.config_store.view(self.workspace.root_path)
-                    model = configured.model if configured.configured else None
-            elif not model and binding.backend == HarnessBackend.CODEX:
-                model = _codex_settings(_codex_home())[0]
+            model = resolved_model(binding, self.workspace.root_path, self.config_store, llm=self.llm)
             if (binding.backend, model) not in seen:
                 seen.add((binding.backend, model))
                 # Only the last fallback inherits the project default. Keep explicit

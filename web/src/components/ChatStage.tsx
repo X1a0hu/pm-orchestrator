@@ -814,8 +814,8 @@ export function ChatStage({
               <dl className="redispatch-team">
                 <div><dt>开发</dt><dd>{detail.redispatch.writer_model}</dd></div>
                 {detail.redispatch.qa_model === detail.redispatch.reviewer_model ?
-                  <div><dt>独立 QA 与终审</dt><dd>{detail.redispatch.reviewer_model}</dd></div> : <>
-                    <div><dt>独立 QA</dt><dd>{detail.redispatch.qa_model}</dd></div>
+                  <div><dt>独立代码验收与终审</dt><dd>{detail.redispatch.reviewer_model}</dd></div> : <>
+                    <div><dt>独立代码验收</dt><dd>{detail.redispatch.qa_model}</dd></div>
                     <div><dt>终审</dt><dd>{detail.redispatch.reviewer_model}</dd></div>
                   </>}
               </dl>
@@ -825,6 +825,7 @@ export function ChatStage({
                 <strong>仅可编辑以下现有文件</strong>
                 <ul>{retryPlan.write_scope.map(path => <li key={path}>{path}</li>)}</ul>
                 <strong>独立 QA 在完整隔离副本中核验</strong>
+                <p>如需先评审方案，该步骤沿用会话的 QA 模型设置。</p>
                 <ul>{detail.brief?.acceptance_criteria.map(c => <li key={c.id}>{c.id} · {c.description}</li>)}</ul>
               </details>
               {retryLimit}

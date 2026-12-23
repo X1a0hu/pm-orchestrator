@@ -922,6 +922,8 @@ def execute(pm, pid: str, plan: m.DraftPlan, *, resume_dispatch: bool = False,
                 or dispatch.intake_issues(pm, redispatched, plan, set(pm.workspace.list_files()))):
             raise WorkspaceChangedError('派工条件已变化，请重新规划')
         brief = redispatched
+        approved += ('\n原验收项的编号、描述和必验要求保持不变，按本次分工由 qa 独立核验。'
+                     '新增验收项使用唯一编号，核验人填 qa，不沿用旧开发成员的自验设置。')
         pm._event(pid, 'team.sandboxed', issues=['tools', 'environment'], files=len(plan.write_scope))
         pm._message(pid, 'status', '已按原计划重新派工。开发成员仅能编辑原有目标文件，独立 QA 将检查全部验收项。')
     elif plan.dispatch_preview:
