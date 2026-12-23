@@ -120,10 +120,10 @@ function SpecContent({detail, features, onOpenPm, onEvidence}: SpecContentProps)
   </>;
 }
 
-export function SpecView({detail, onOpenMobileSidebar, onOpenPm, onEvidence}: SpecViewProps) {
+export function SpecView({detail, features, onOpenMobileSidebar, onOpenPm, onEvidence}: SpecViewProps) {
   return <ReviewPage title="方案与契约" label="统一方案与跨角色接口契约" className="spec-page" detail={detail}
     onOpenMobileSidebar={onOpenMobileSidebar}>
-    {detail ? <SpecContent key={detail.view.project_id} detail={detail} onOpenPm={onOpenPm} onEvidence={onEvidence}/> :
+    {detail ? <SpecContent key={detail.view.project_id} detail={detail} features={features} onOpenPm={onOpenPm} onEvidence={onEvidence}/> :
       <div className="review-panel review-empty"><FileText size={26} aria-hidden/>
         <h1>选择一个项目会话</h1><p>从侧栏选择会话后，即可查看方案与契约。</p>
       </div>}

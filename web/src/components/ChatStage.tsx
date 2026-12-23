@@ -104,6 +104,7 @@ interface ChatStageProps {
   onOpenMobileSidebar: () => void;
   onOpenBoard: () => void;
   hidden: boolean;
+  pmActionRequest?: number;
   backgroundQueue?: boolean;
   onToggleDrawer: () => void;
   onInspectMember?: (id: string) => void;
@@ -153,6 +154,7 @@ export function ChatStage({
   onOpenMobileSidebar,
   onOpenBoard,
   hidden,
+  pmActionRequest = 0,
   backgroundQueue = false,
   onToggleDrawer,
   onInspectMember,
@@ -261,6 +263,20 @@ export function ChatStage({
     return () => resize.disconnect();
   }, [activeBotId, hidden, isPmChannel, detail?.view.project_id]);
 
+  // Only explicit links to pending PM actions take the reader away from a
+  // saved scroll position. Focus the explanation, never a confirmation button.
+  const handledRequest = useRef(pmActionRequest);
+  useLayoutEffect(() => {
+    if (hidden || !isPmChannel || handledRequest.current === pmActionRequest) return;
+    handledRequest.current = pmActionRequest;
+    const card = scrollRef.current?.querySelector<HTMLElement>(".redispatch-card, .approval-card");
+    if (!card) return;
+    anchor.current = null;
+    setUnread(false);
+    card.focus({preventScroll: true});
+    card.scrollIntoView({block: "start"});
+  }, [pmActionRequest, hidden, isPmChannel]);
+
   // A deep result can predate thousands of messages. Reuse its safe excerpt
   // until paging reaches the actual row. Keep the live SSE cursors untouched.
   const earlierHit = !!located && located.seq <= priorCount;
@@ -322,7 +338,10 @@ export function ChatStage({
     event.event_type === "work.blocked" && event.payload.order_id === pendingQA.order_id &&
     String(event.payload.reason).startsWith("invalid model selection ("));
   const launchReason = reportInterrupted ? priorLaunch && priorLaunch.payload.reason : pendingQA?.blocked_reason;
-  const pausedReview = reportInterrupted ? detail?.view.latest_review : null;
+  const lastReview = detail?.view.latest_review;
+  const pausedReview = reportInterrupted && pendingQA && lastReview && lastReview.spec_version === pendingQA.spec_version &&
+    lastReview.snapshot_hash === pendingQA.base_snapshot && lastReview.reviewed_attempts?.[pendingQA.order_id] === pendingQA.attempt_id
+    ? lastReview : null;
   const waitingForAction = !!(retryPlan || verification);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
@@ -829,7 +848,7 @@ export function ChatStage({
             {executionView && !waitingForAction && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
-            {verification && <section className="execution-confirm redispatch-card" aria-label="恢复独立验收">
+            {verification && <section className="execution-confirm redispatch-card" tabIndex={-1} aria-label="恢复独立验收">
               <div className="confirmation-heading"><ClipboardCheck size={16} aria-hidden/>
                 <h2>开发改动已保留</h2><span>待验收 · {shortHash(detail.view.current_snapshot)}</span>
               </div>
@@ -855,7 +874,7 @@ export function ChatStage({
                   onClick={() => void resumeExecution()}><Play size={14} aria-hidden/>继续验收</button>
               </div>
             </section>}
-            {retryPlan && detail.redispatch ? <section className="execution-confirm redispatch-card" aria-label="重新派工确认">
+            {retryPlan && detail.redispatch ? <section className="execution-confirm redispatch-card" tabIndex={-1} aria-label="重新派工确认">
               <div className="confirmation-heading"><RefreshCw size={16} aria-hidden/>
                 <h2>按原计划重新派工</h2><span>工作区未变化 · {shortHash(retryPlan.snapshot)}</span>
               </div>

@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowRight, ChevronDown } from "lucide-react";
 import type { InterfaceContract, ProjectDetailResponse, UnifiedSpec } from "../types/api";
-import { memberLabel } from "../utils/format";
+import { memberLabel, roleLabel } from "../utils/format";
 import { ReviewBadge, ReviewNav, ReviewSearch } from "./ReviewPage";
 
 type Section = "clauses" | "criteria" | "reviews" | "contracts";
@@ -33,7 +33,7 @@ function Examples({contract}: {contract: InterfaceContract}) {
     {(["normal", "error"] as const).map(kind => {
       const examples = contract.examples.filter(item => item.kind === kind);
       return <section key={kind}>
-        <h3>{kind === "normal" ? "正常样例" : "异常样例"}</h3>
+        <h2>{kind === "normal" ? "正常样例" : "异常样例"}</h2>
         {!examples.length && <p>未提供样例</p>}
         {examples.map((example, i) => <div key={i}>
           <strong>{example.name}</strong>
@@ -151,9 +151,10 @@ export function specRows({detail, spec, historical, onEvidence}: RecordsProps, j
       filter: mandatory ? "required" : "optional", badge: <ReviewBadge tone={mandatory ? "accent" : "neutral"}>
         {mandatory ? "必选" : "可选"}
       </ReviewBadge>,
-      terms: [mandatory ? "必选" : "可选", verifiable_by, ...owners.map(person), ...related.map(person), ...linked.map(c => c.title)],
+      terms: [mandatory ? "必选" : "可选", verifiable_by, roleLabel(verifiable_by), ...owners.map(person),
+        ...related.map(person), ...linked.map(c => c.title)],
       body: <dl>
-        <Field label="验收方法">{verifiable_by || "未指定"}</Field>
+        <Field label="验收方法">{verifiable_by ? roleLabel(verifiable_by) : "未指定"}</Field>
         {owners.length > 0 && <Field label="交付负责人">{owners.map(person).join("、")}</Field>}
         {related.length > 0 && <Field label="条款负责人">{related.map(person).join("、")}</Field>}
         <Field label="关联条款">{links("clauses", relatedIds)}</Field>

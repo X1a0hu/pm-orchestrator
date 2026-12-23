@@ -189,12 +189,20 @@ test("a rejected QA launch has one candidate-bound action and preserves the curr
   const history = render({...ready, messages: [message, {...message, message_id: "other", content: "new error"}]}, "main");
   assert.match(history, /上次验收未启动 · 查看原始错误.*old selector failure.*bubble--error.*new error/s);
   assert.equal(history.match(/bubble--error/g)?.length, 1);
-  const badReport = render({...ready, verification_resume: {...offer, reason: "report"},
-    view: {...ready.view, latest_review: {verdict: "blocked", summary: "缺少报告"},
-      work_orders: [{...qa, order_id: "current", blocked_reason: "bad report"}]},
+  const interrupted = {...ready, verification_resume: {...offer, reason: "report"},
+    view: {...ready.view, latest_review: {verdict: "blocked", summary: "缺少报告", spec_version: 3,
+      snapshot_hash: "abc", reviewed_attempts: {current: "try"}},
+      work_orders: [{...qa, order_id: "current", blocked_reason: "bad report", base_snapshot: "abc", attempt_id: "try"}]},
     events: [{event_type: "work.blocked", actor: "qa", payload: {order_id: "current", reason: "invalid model selection (old)"}}],
     messages: [{...message, content: "invalid model selection (old)"}, {...message, message_id: "unrelated"},
-      {...message, actor: "pm", role: "pm", message_id: "decision", kind: "review_summary", content: "终审 blocked：缺少报告"}]}, "main");
+      {...message, actor: "pm", role: "pm", message_id: "decision", kind: "review_summary", content: "终审 blocked：缺少报告"}]};
+  const badReport = render(interrupted, "main");
+  for (const previous of [{spec_version: 2}, {snapshot_hash: "old"}, {reviewed_attempts: {current: "older"}}]) {
+    const latest_review = {...interrupted.view.latest_review, ...previous};
+    const older = render({...interrupted, view: {...interrupted.view, latest_review}}, "main");
+    assert.doesNotMatch(older, /上次终审缺少 QA 报告/);
+    assert.match(older, /终审 blocked：缺少报告/);
+  }
   assert.match(badReport, /首次启动错误已修正.*bubble--error.*old selector failure.*上次终审缺少 QA 报告.*上次 QA 已启动.*报告格式有误/s);
   assert.doesNotMatch(badReport, /上次验收未启动|思考强度冲突未能启动/);
   assert.equal(badReport.match(/>继续验收<\/button>/g)?.length, 1);

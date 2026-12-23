@@ -90,6 +90,7 @@
   .review-heading h1 { font-size: 17px; }
 }
 @container review (max-width: 540px) {
+  .spec-page .review-nav button { min-width: 44px; }
   .review-nav { width: 100%; justify-content: space-between; gap: 7px; }
   .review-nav button { font-size: 13px; min-height: 46px; gap: 4px; }
   .review-nav button span { padding-inline: 4px; }

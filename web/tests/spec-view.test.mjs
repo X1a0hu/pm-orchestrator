@@ -13,7 +13,7 @@ const {SpecView, specSelection} = await vite.ssrLoadModule("/src/components/Spec
 const {specRows, filterSpecRows} = await vite.ssrLoadModule("/src/components/SpecRecords.tsx");
 await vite.close();
 
-const page = detail => render(createElement(SpecView, {detail, onOpenPm() {}, onEvidence() {}}));
+const page = (detail, features) => render(createElement(SpecView, {detail, features, onOpenPm() {}, onEvidence() {}}));
 const clauses = Array.from({length: 10}, (_, i) => ({
   clause_id: "C-" + (i + 1), title: "服务条款" + (i + 1), owner_instance_id: "backend", required_reviewers: ["qa"],
   details: "说明".repeat(140) + "历史记录持久化", related_criteria_ids: ["AC-" + (i + 1)],
@@ -71,6 +71,18 @@ test("a blocked project can retain a locked spec, while archived records never p
   assert.doesNotMatch(archived, /项目已阻断|代码重构|去对话答复|查看证据|回到对话/);
 });
 
+test("the spec page honors current feature switches even if it still has an earlier recovery offer", () => {
+  const ready = {...detail, mode: "live", session_state: "active", workflow: {mode: "execute", plan: {}},
+    view: {...detail.view, pending_approvals: []}, resume_available: true,
+    specs: [{...current, status: "locked", blocked_reason: "", user_decisions_needed: []}],
+    verification_resume: {key: "key", reason: "report"}};
+  assert.match(page(ready), /去对话继续验收/);
+  for (const features of [{qa_enabled: false}, {work_orders_enabled: false}]) {
+    assert.doesNotMatch(page(ready, features), /去对话继续验收/);
+    assert.match(page(ready, features), /项目已阻断.*回到对话/s);
+  }
+});
+
 test("complete identifiers and related identifiers match exactly, while descriptions and people remain searchable", () => {
   const {clauses, criteria, reviews} = records();
   const ids = (rows, query, filter = "") => filterSpecRows(rows, query, filter).map(r => r.id);
@@ -119,6 +131,10 @@ test("an unconfirmed plan remains distinct from signed versions and keeps intern
   const html = page(planning);
   assert.match(html, /计划草稿.*第 8 版.*回到对话.*方案初稿.*计划写入范围.*client/s);
   assert.doesNotMatch(html, /private-|<img|example.org|当前摘要|已阻断.*代码重构|查看证据/);
+  const longPlan = {...plan, content: "```js\nconst name = 10;\n```\n\n| 名称 | 值 |\n| --- | --- |\n| name | 10 |"};
+  const formatted = page({...planning, workflow: {mode: "plan", plan: longPlan}});
+  assert.match(formatted, /<pre tabindex="0" role="region" aria-label="代码块".*const name/i);
+  assert.match(formatted, /class="message-table" tabindex="0" role="region" aria-label="表格".*<table>/i);
   assert.equal(specSelection(planning, 2).historical, true);
   assert.doesNotMatch(page({...detail, workflow: {mode: "execute", plan}}), /计划草稿|方案初稿|private-/);
   assert.match(page({...detail, specs: []}), /尚未生成统一方案.*回到对话/s);

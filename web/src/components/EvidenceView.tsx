@@ -50,17 +50,21 @@ function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, feat
     return {status, tone, context, action, block, recovery, visibleReasons, otherReasons};
   };
   if (resume) {
-    const interruption = resume.reason === "report" ? "上次未能读取有效的 QA 验收报告。" :
-      resume.reason === "launch" ? "上次验收未能正常启动。" : "上次验收中断。";
+    // The server omits the default reason for older launch failures.
+    const interruption = resume.reason === "report" ? "上次未能读取有效的 QA 验收报告。" : "上次验收未能正常启动。";
     return state("可继续验收", "warning", interruption + "已保留 " + resume.changed_files + " 个文件的改动和 " +
       resume.passed_checks + " 项通过的自测，可回到对话继续验收。");
   }
   if (retryPlan) return state("待确认派工", "warning", "PM 已准备好新的派工方案，回到对话确认后可继续。");
   if (pendingApproval) return state("待人工审批", "warning", "回到对话查看待审批的操作、影响范围和回滚方案。");
+  if (block) {
+    if (detail.candidate_changed) return state("已阻断 · 文件已变更", "danger", "候选文件已变化，请核对当前版本和本轮阻断原因。");
+    return state("已阻断", "danger", historical ? "本轮尚无终审结果，上次终审已归入历史记录。" :
+      report?.summary || "当前流程暂停，请核对阻断原因与工单。");
+  }
   if (detail.candidate_changed) return state("需重新验证", "warning", "候选文件已变化，需要重新核对当前版本。");
   if (historical) return state("需重新验证", "warning", "规格、快照或执行轮次已变化，上次终审结果已归入历史记录。");
   if (rows.some(row => row.missing)) return state("证据待核验", "warning", "部分验收项缺少本轮可核对的实测证据，请展开对应条目查看。");
-  if (block) return state("已阻断", "danger", report?.summary || "当前流程暂停，请核对阻断原因与工单。");
   if (!report) return state("待验收", "neutral", "工单执行和验证完成后，这里会显示终审结果。");
   if (failed) return state("检查未通过", "danger", report.summary);
   if (report.verdict === "changes_requested") return state("待返工", "warning", report.summary);

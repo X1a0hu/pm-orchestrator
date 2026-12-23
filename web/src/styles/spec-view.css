@@ -68,7 +68,7 @@
 .spec-links button:hover { border-color: var(--color-accent-border); }
 .spec-examples { display: grid; gap: 16px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .spec-examples section { display: grid; align-content: start; grid-template-columns: minmax(0, 1fr); gap: 9px; }
-.spec-examples :is(h3, strong) { font-weight: 600; font-size: 13px; }
+.spec-examples :is(h2, strong) { font-weight: 600; font-size: 13px; }
 .spec-examples p { color: var(--color-ink-secondary); font-size: 13px; }
 .spec-examples pre {
   margin: 6px 0 0; padding: 12px; background: var(--color-inset); border-radius: var(--radius-xs);

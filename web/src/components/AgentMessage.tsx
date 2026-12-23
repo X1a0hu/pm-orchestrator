@@ -8,7 +8,10 @@ const components: Components = {
   a: ({ href, children }) => href && /^https?:\/\//i.test(href)
     ? <a href={href} target="_blank" rel="noopener noreferrer">{children}</a>
     : <>{children}</>,
-  table: ({ children }) => <div className="message-table"><table>{children}</table></div>,
+  pre: ({ children }) => <pre tabIndex={0} role="region" aria-label="代码块">{children}</pre>,
+  table: ({ children }) => <div className="message-table" tabIndex={0} role="region" aria-label="表格">
+    <table>{children}</table>
+  </div>,
 };
 
 export const AgentMessage = memo(function AgentMessage({ text }: { text: string }) {

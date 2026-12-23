@@ -31,7 +31,8 @@ function fixture(size = 1) {
     evidence_id: "record", project_id: "p", role_id: "qa", produced_by: "qa-worker", order_id: "task", attempt_id: "try-2",
     snapshot_hash: "snapshot", artifact_version: "snapshot", spec_version: 3, stale: false, passed: true,
     criteria_ids: criteria.map(c => c.id), summary: "<script>unexpected()</script>", expected_vs_actual: "与预期相符",
-    check_kind: "command_verification", test_cases: ["用例甲"], commands: [],
+    check_kind: "command_verification", test_cases: ["用例甲"],
+    commands: [{command: "pytest -q", exit_code: 0, environment: "isolated", snapshot_hash: "snapshot", attempt_id: "try-2"}],
   };
   return {
     mode: "live", session_state: "active", workflow: {mode: "execute", plan: {}}, current_order_ids: ["task"], events: [],
@@ -96,6 +97,41 @@ test("same-snapshot re-execution or an explicitly empty batch never reuses old r
   }
 });
 
+test("command verification needs an applicable receipt and respects an actual rerun of the same check", () => {
+  const detail = fixture();
+  const evidence = detail.evidence[0];
+  const [receipt] = evidence.commands;
+  const failed = {...receipt, exit_code: 1};
+  for (const changes of [null, {exit_code: 1}, {criteria_ids: ["AC-2"]}, {verification_eligible: false},
+    {snapshot_hash: "old"}, {attempt_id: "previous"}]) {
+    evidence.commands = changes ? [{...receipt, ...changes}] : [];
+    assert.equal(evidenceOverview(detail).passed, 0);
+  }
+  evidence.commands = [failed, {...receipt, command: "pytest -q tests"}];
+  assert.equal(evidenceOverview(detail).passed, 0);
+  evidence.commands = [failed, receipt];
+  assert.equal(evidenceOverview(detail).passed, 1);
+  evidence.check_kind = "static_inspection";
+  assert.equal(evidenceOverview(detail).passed, 0);
+  evidence.commands = [];
+  assert.equal(evidenceOverview(detail).passed, 1);
+});
+
+test("a current block takes precedence over changed files, a past review or incomplete records", () => {
+  const detail = blocked();
+  detail.view.latest_review.spec_version = 1;
+  detail.view.latest_review.summary = "旧版本摘要";
+  const page = renderPage(detail);
+  assert.match(page, /data-tone="danger">已阻断<.*本轮尚无终审结果.*上次任务返回无效结果.*上次终审记录.*旧版本摘要/s);
+  assert.doesNotMatch(page.split("上次终审记录")[0], /旧版本摘要|需重新验证/);
+  detail.candidate_changed = true;
+  assert.match(renderPage(detail), /data-tone="danger">已阻断 · 文件已变更</);
+  detail.candidate_changed = false;
+  detail.view.latest_review.spec_version = 3;
+  Object.assign(detail.view.latest_review.criteria_statuses[0], {status: "verified", assurance: "independent"});
+  assert.match(renderPage(detail), /data-tone="danger">已阻断<.*缺少可核对的本轮独立验证记录/s);
+});
+
 test("missing, unrelated, inconclusive and stale evidence cannot display an independent pass", () => {
   for (const patch of [null, {passed: false}, {inconclusive: true}, {criteria_ids: ["other"]}, {stale: true},
     {spec_version: 2}, {attempt_id: "try-1"}, {order_id: "other"}, {artifact_version: "earlier"}, {produced_by: "other"}]) {
@@ -129,6 +165,8 @@ test("blocked, verified recovery offers and new failures are distinct across a l
   assert.doesNotMatch(recovery, /internal-offer|已阻断|data-tone="danger"/);
   assert.doesNotMatch(renderPage(detail, {qa_enabled: false}), /可继续验收/);
   detail.verification_resume.reason = "launch";
+  assert.match(renderPage(detail), /未能正常启动/);
+  delete detail.verification_resume.reason;
   assert.match(renderPage(detail), /未能正常启动/);
   detail.view.pending_approvals = [{approval_id: "request"}];
   assert.doesNotMatch(renderPage(detail), /可继续验收/);

@@ -44,7 +44,7 @@ export function InlineApprovalCard({
   }
 
   return (
-    <div className="ask-card approval-card" role="group" aria-label="高危操作人工审批卡片">
+    <div className="ask-card approval-card" role="group" tabIndex={-1} aria-label="高危操作人工审批卡片">
       <div className="ask-card-kicker">
         <span className="ask-card-kicker-left">
           <ShieldIcon size={15} />

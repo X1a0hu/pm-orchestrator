@@ -139,6 +139,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [searchHit, setSearchHit] = useState<MessageHit | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
+  const [pmActionRequest, setPmActionRequest] = useState(0);
   const [evidenceTarget, setEvidenceTarget] = useState<{scope: string; id: string} | null>(null);
   const [activeBotId, setActiveBotId] = useState<string>("pm");
   const [detail, setDetail] = useState<ProjectDetailResponse | null>(null);
@@ -449,6 +450,8 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
 
   function openPm() {
     setSearchHit(null);
+    if (overlay) setDrawerOpen(false);
+    setPmActionRequest(value => value + 1);
     setActiveBotId("pm");
     setActiveView("chat");
   }
@@ -555,6 +558,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
             {/* Keep the PM draft and attachments only for the lifetime of this session. */}
             <ChatStage
               roles={roles}
+              pmActionRequest={pmActionRequest}
               searchHit={searchHit}
               onClearSearch={() => setSearchHit(null)}
               hidden={resolvedView !== "chat"}

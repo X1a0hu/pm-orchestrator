@@ -1,8 +1,8 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { ChevronDown, FileDiff } from "lucide-react";
 import type { ChangeSet, FilePatch, ProjectDetailResponse } from "../types/api";
 import type { EvidenceOverview, EvidenceRecord } from "../utils/evidence";
-import { formatTime, memberLabel, shortHash, statusLabel } from "../utils/format";
+import { formatTime, memberLabel, roleLabel, shortHash, statusLabel } from "../utils/format";
 import { criterionLabel, modelSource } from "../utils/verification";
 import { CommandChecks } from "./ExecutionLedger";
 import { ReviewBadge, ReviewSearch, ReviewText } from "./ReviewPage";
@@ -20,8 +20,9 @@ function Filters({search, label, placeholder, options, count, total}: {
   options: Record<string, string>; count: number; total: number;
 }) {
   const {query, setQuery, filter, setFilter} = search;
+  const tools = useRef<HTMLDivElement>(null);
   return <>
-    <div className="review-tools">
+    <div className="review-tools" ref={tools}>
       <ReviewSearch label={"搜索" + label} placeholder={placeholder} value={query} onChange={setQuery}/>
       <select className="review-select" value={filter} onChange={event => setFilter(event.target.value)} aria-label={"筛选" + label}>
         {Object.entries(options).map(([value, title]) => <option key={value} value={value}>{title}</option>)}
@@ -30,7 +31,9 @@ function Filters({search, label, placeholder, options, count, total}: {
     </div>
     {!count && <div className="review-empty">
       <p>没有匹配的{label}</p>
-      <button type="button" className="review-link" onClick={() => {setQuery(""); setFilter("");}}>清除筛选</button>
+      <button type="button" className="review-link" onClick={() => {
+        setQuery(""); setFilter(""); tools.current?.querySelector("input")?.focus();
+      }}>清除筛选</button>
     </div>}
   </>;
 }
@@ -83,7 +86,7 @@ export function EvidenceList({records}: {records: EvidenceRecord[]}) {
     const outcome = item.inconclusive ? "inconclusive" : item.passed ? "passed" : "failed";
     return (!search.filter || [current, outcome].includes(search.filter)) && search.matches(item.evidence_id, item.summary,
       item.order_id, item.attempt_id, item.snapshot_hash, item.produced_by, item.role_id, modelSource(item.model_identity),
-      checkType[item.check_kind], ...item.criteria_ids);
+      memberLabel(item.role_id, item.produced_by), checkType[item.check_kind], ...item.criteria_ids);
   });
   return <section className="review-panel" aria-label="实测证据列表">
     <Filters search={search} label="实测证据" placeholder="搜索编号、验收项、验证人或快照" count={visible.length} total={records.length}
@@ -99,7 +102,8 @@ export function AcceptanceList({rows, initialCriterion}: Pick<EvidenceOverview, 
   </div>;
   const exact = rows.find(({item}) => item.criterion_id.toLowerCase() === search.term);
   const visible = rows.filter(({item, rule, status}) => (!search.filter || status === search.filter) &&
-    (exact ? item === exact.item : search.matches(item.criterion_id, rule?.description, rule?.verifiable_by, item.notes, ...item.evidence_ids)));
+    (exact ? item === exact.item : search.matches(item.criterion_id, rule?.description, rule?.verifiable_by,
+      rule?.verifiable_by && roleLabel(rule.verifiable_by), item.notes, ...item.evidence_ids)));
   return <section className="review-panel" aria-label="验收项列表">
     <Filters search={search} label="验收项" placeholder="搜索验收项、说明或证据编号" count={visible.length} total={rows.length}
       options={{"": "全部状态", unverified: "未验证", failed: "失败", verified: "通过"}}/>
@@ -111,7 +115,7 @@ export function AcceptanceList({rows, initialCriterion}: Pick<EvidenceOverview, 
           <ReviewText className="evidence-notes" lines={2} text={item.notes} label={item.criterion_id + " 终审说明"}/>}
         {missing && <p className="evidence-warning">缺少可核对的本轮独立验证记录</p>}
         <div className="evidence-line">
-          {rule?.verifiable_by && <span>验证人 · {rule.verifiable_by}</span>}
+          {rule?.verifiable_by && <span>验收方式 · {roleLabel(rule.verifiable_by)}</span>}
           {!links.length && status !== "verified" && <span>暂无绑定证据</span>}
         </div>
         {links.length > 0 && <details className="evidence-links">

@@ -53,6 +53,22 @@ function historicalReason(detail: ProjectDetailResponse, orders: Map<string, Wor
   return "";
 }
 
+// Only the host can decide whether a command is a test. The UI also needs a
+// matching receipt before showing a command-based independent pass. The API
+// omits verification_eligible when true and criteria_ids for a general check.
+function hasReceipt(item: VerificationEvidence, criterion: string) {
+  if (item.check_kind === "static_inspection") return !item.commands?.length;
+  const latest = new Map<string, typeof item.commands[number]>();
+  for (const command of item.commands ?? []) {
+    if (command.verification_eligible === false ||
+        (command.criteria_ids?.length && !command.criteria_ids.includes(criterion))) continue;
+    latest.set(JSON.stringify([command.command.trim(), command.environment]), command);
+  }
+  return latest.size > 0 && Array.from(latest.values()).every(command => command.exit_code === 0 &&
+    (!command.snapshot_hash || command.snapshot_hash === item.snapshot_hash) &&
+    (!command.attempt_id || command.attempt_id === item.attempt_id));
+}
+
 export function evidenceOverview(detail: ProjectDetailResponse) {
   const {view} = detail;
   const report = view.latest_review;
@@ -76,7 +92,8 @@ export function evidenceOverview(detail: ProjectDetailResponse) {
     // The PM report is authoritative. Avoid displaying an independent pass
     // if none of its cited records can be checked against this criterion.
     const missing = item.status === "verified" && item.assurance === "independent" && !links.some(({record}) =>
-      record && !record.history && record.item.passed && !record.item.inconclusive && record.item.criteria_ids.includes(id));
+      record && !record.history && record.item.passed && !record.item.inconclusive &&
+      record.item.criteria_ids.includes(id) && hasReceipt(record.item, id));
     return {item, rule: rules.get(id), links, missing, status: missing ? "unverified" as const : item.status};
   });
   const passed = rows.filter(row => row.status === "verified").length;
