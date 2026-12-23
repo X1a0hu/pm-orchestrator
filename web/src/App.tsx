@@ -445,6 +445,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
     setActiveView(view);
   }
 
+  const sessionKey = JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId]);
   const waitingForProject = selectedProjectId !== null && !detail;
   const drawerFloating = overlay && drawerOpen && !!detail && resolvedView === "chat";
   const sidebarFloating = compact && mobileSidebarOpen;
@@ -551,7 +552,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
               primaryId={createdPrimaryId ?? primary?.project_id}
               onOpenPrimary={() => selectProject(createdPrimaryId ?? primary?.project_id ?? null)}
               onOpenBoard={() => openView("board")}
-              key={JSON.stringify([config?.workspace, detail?.workspace_path, detail?.created_at, selectedProjectId])}
+              key={sessionKey}
               config={config}
               engines={engines}
               checkingEngines={!!config?.workspace && !engines && !probeError}
@@ -595,7 +596,7 @@ function Dashboard({ skin, onSkinChange, onLogout }: {
             {resolvedView === "tasks" && <WorkOrdersView
               onGrant={grantRework}
               onOpenPm={() => { setSearchHit(null); setActiveBotId("pm"); setActiveView("chat"); }}
-              key={selectedProjectId ?? "empty"}
+              key={sessionKey}
               detail={detail}
               features={config?.features}
               onOpenMobileSidebar={openSidebar}

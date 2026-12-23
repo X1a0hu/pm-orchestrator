@@ -67,7 +67,7 @@ export function TaskContent({detail, order, orderView}: {
       <AgentMessage text={content}/>
     </details> : <AgentMessage text={content}/>}
     {(route || tier || order.routing_reason || order.task_guidance) && <details className="task-fold">
-      <summary><Route size={16} aria-hidden/>派工与模型 <span>{route?.label || (tier ? "建议" + tier + "档" : "任务提示")}</span><ChevronDown size={15}/></summary>
+      <summary><Route size={16} aria-hidden/>派工与模型 <span>{route?.label || (tier ? "建议" + tier + "档" : "任务提示")}</span><ChevronDown size={15} aria-hidden/></summary>
       <dl className="approval-detail-box">
         {!route && tier && <div className="approval-kv"><dt>派工选择</dt><dd>暂无本次派工记录</dd></div>}
         <RoutingFacts event={event} reason={order.routing_reason}/>
@@ -75,7 +75,7 @@ export function TaskContent({detail, order, orderView}: {
       </dl>
     </details>}
     {order.criteria_ids.length > 0 && <details className="task-fold">
-      <summary><ListChecks size={16} aria-hidden/>验收明细 <span>{order.criteria_ids.length} 项</span><ChevronDown size={15}/></summary>
+      <summary><ListChecks size={16} aria-hidden/>验收明细 <span>{order.criteria_ids.length} 项</span><ChevronDown size={15} aria-hidden/></summary>
       <div className="task-criteria">
         {order.criteria_ids.map(id => <div key={id}>
           <div><code>{id}</code>
@@ -88,7 +88,7 @@ export function TaskContent({detail, order, orderView}: {
       </div>
     </details>}
     <details className="task-fold">
-      <summary><FileCode2 size={16} aria-hidden/>分工与文件范围 <span>{order.write_scope.length ? order.write_scope.length + " 个路径" : "只读"}</span><ChevronDown size={15}/></summary>
+      <summary><FileCode2 size={16} aria-hidden/>分工与文件范围 <span>{order.write_scope.length ? order.write_scope.length + " 个路径" : "只读"}</span><ChevronDown size={15} aria-hidden/></summary>
       {member?.rationale && content !== member.rationale.trim() && <AgentMessage text={member.rationale}/>}
       {orderView && !order.write_scope.length && <p className="order-read-only">此工单没有可写入的文件路径。</p>}
       <FileList paths={order.write_scope}/>

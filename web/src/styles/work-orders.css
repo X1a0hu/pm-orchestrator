@@ -34,13 +34,12 @@
 .orders-overview-title { flex-wrap: wrap; min-height: 30px; }
 .orders-overview-title h1 { font-size: 20px; font-weight: 650; margin-right: 3px; }
 .orders-version { font-size: 13px; color: var(--color-ink-secondary); }
-.order-text { position: relative; display: flex; align-items: flex-start; gap: 6px; overflow-wrap: anywhere; }
+.order-text { --order-lines: 4; display: flex; align-items: flex-start; gap: 6px; overflow-wrap: anywhere; }
 .order-text p { white-space: pre-wrap; line-height: 1.75; min-width: 0; flex: 1; }
 .order-text p[data-expanded=false], .order-goal:not([open]) summary span {
-  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: var(--order-lines, 2); overflow: hidden;
 }
-.order-text:not(.orders-brief) p[data-expanded=false] { -webkit-line-clamp: 4; }
-.orders-brief { margin-top: 4px; color: var(--color-ink-secondary); font-size: 13px; }
+.orders-brief { --order-lines: 2; margin-top: 4px; color: var(--color-ink-secondary); font-size: 13px; }
 .orders-toggle { display: grid; place-items: center; width: 36px; height: 36px; color: inherit; border-radius: var(--radius-xs); }
 .orders-toggle:hover { color: var(--color-accent-text); background: var(--color-accent-soft); }
 .orders-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
@@ -155,8 +154,7 @@
   display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; margin-top: 3px;
   font-size: 12px; color: var(--color-ink-secondary);
 }
-.order-identity p > * + *::before { content: "·"; padding-right: 8px; }
-.order-identity code { white-space: nowrap; }
+.order-reference { white-space: nowrap; }
 .order-identity code, .order-section-title code, .order-id code, .order-history code { font: 12px var(--font-mono); }
 .order-section-title { flex-wrap: wrap; margin: 18px 0 8px; font-size: 12px; color: var(--color-ink-secondary); }
 .order-section-title h3 { font-size: 14px; color: var(--color-ink); font-weight: 600; margin-right: auto; }

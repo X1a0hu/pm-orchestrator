@@ -388,3 +388,23 @@ test("a prepared redispatch keeps the previous failure available without a new b
   assert.match(changed, /已阻断.*阻断说明.*旧错误/s);
   assert.doesNotMatch(changed, /上次受阻|去对话确认派工/);
 });
+
+test("a changed candidate keeps a real block visible and does not imply a prior acceptance", () => {
+  const changed = {...batch, candidate_changed: true, running: false, executing: false,
+    view: {...batch.view, status: "blocked", work_orders: [writer, {...verifier, status: "blocked"}]}};
+  const html = render(WorkOrdersView, {detail: changed});
+  assert.match(html, /orders-phase" data-state="blocked">已阻断 · 文件已变更.*已验收 <b>0/s);
+  assert.doesNotMatch(html, /上次验收|需重新核验/);
+  const accepted = {...changed, view: {...changed.view, status: "completed", work_orders: [{...writer, status: "accepted"}]}};
+  assert.match(render(WorkOrdersView, {detail: accepted}), /需重新核验.*上次验收 <b>1/s);
+});
+
+test("the order's policy defaults and empty scopes agree with the execution ledger", () => {
+  const permissions = overrides => render(WorkOrderDetail, {detail: batch, order: {...writer, ...overrides}, status: writer.status});
+  const defaults = permissions({allowed_commands: null, allowed_environments: null, read_scope: null});
+  assert.match(defaults, /按宿主策略限制.*按宿主策略逐条检查.*项目可见文件/s);
+  const none = permissions({allowed_commands: [], allowed_environments: [], read_scope: []});
+  for (const label of ["允许的执行环境", "允许的命令", "读取范围"]) assert.ok(none.includes(label + "</dt><dd>无</dd>"));
+  assert.doesNotMatch(none, /按宿主策略|项目可见文件/);
+  assert.doesNotMatch(permissions({allowed_tools: ["read_file"]}), /npm test|按宿主策略逐条检查/);
+});

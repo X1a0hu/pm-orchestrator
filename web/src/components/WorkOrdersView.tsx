@@ -26,7 +26,8 @@ function Progress({detail, orders, next, onOpenPm}: {
   const accepted = orders.filter(o => o.status === "accepted").length;
   const submitted = accepted + orders.filter(o => o.status === "awaiting_review").length;
   const running = orders.filter(o => o.status === "in_progress");
-  const stage = next ? "待处理" : detail.candidate_changed ? "需重新核验" :
+  const changedBlock = detail.candidate_changed && view.status === "blocked";
+  const stage = next ? "待处理" : changedBlock ? "已阻断 · 文件已变更" : detail.candidate_changed ? "需重新核验" :
     view.status === "execution" && running.length && running.every(o => o.phase === "verification")
       ? "独立验收中" : statusLabel(view.status);
   const summary = detail.brief?.summary || view.user_request;
@@ -35,7 +36,7 @@ function Progress({detail, orders, next, onOpenPm}: {
       <div className="orders-overview-title">
         <h1>本轮进度</h1>
         {!!view.current_spec_version && <span className="orders-version">规格 v{view.current_spec_version}</span>}
-        <span className="orders-phase" data-state={next || detail.candidate_changed ? "waiting" : view.status}>{stage}</span>
+        <span className="orders-phase" data-state={next || (detail.candidate_changed && !changedBlock) ? "waiting" : view.status}>{stage}</span>
         {next && <button type="button" className="orders-link" onClick={onOpenPm}>去对话{next}<ArrowRight size={14} aria-hidden/></button>}
       </div>
       {summary && <OrderText key={view.current_spec_version} label="分工摘要" text={summary} className="orders-brief"/>}
@@ -46,7 +47,7 @@ function Progress({detail, orders, next, onOpenPm}: {
         <progress aria-label="本轮工单提交进度" value={submitted} max={orders.length}/>
       </div>
       <div>
-        <span>{detail.candidate_changed ? "上次验收" : "已验收"} <b>{accepted}</b> / {orders.length}</span>
+        <span>{detail.candidate_changed && accepted > 0 ? "上次验收" : "已验收"} <b>{accepted}</b> / {orders.length}</span>
         <progress aria-label="本轮工单验收进度" value={accepted} max={orders.length}/>
       </div>
     </div>}
@@ -202,9 +203,13 @@ export function WorkOrdersView({detail, features, onOpenMobileSidebar,
           <h2>{scope.length ? "没有匹配的工单" : "本轮尚未派工"}</h2>
           <p>{scope.length ? "试试其他关键词，或清除筛选查看这个批次的全部工单。" : "上轮记录已保留，新工单会在派工后显示。"}</p>
           <button className="orders-link" type="button" onClick={() => {
-            if (!scope.length) switchScope(true);
-            else resetFilters();
-            search.current?.focus();
+            if (!scope.length) {
+              switchScope(true);
+              requestAnimationFrame(backToList);
+            } else {
+              resetFilters();
+              search.current?.focus();
+            }
           }}>{scope.length ? "清除筛选" : "查看历史工单"}</button>
         </div> : <section id="order-detail" ref={panel} className="orders-detail panel-card" tabIndex={-1} aria-label="工单详情">
           <WorkOrderDetail key={active.order.order_id} detail={detail} order={active.order} historical={historical}

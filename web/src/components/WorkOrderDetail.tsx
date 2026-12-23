@@ -18,13 +18,20 @@ export function OrderText({label, text, className = ""}: {label: string; text: s
   const [overflows, setOverflows] = useState(false);
   useLayoutEffect(() => {
     const node = body.current;
-    if (!node || expanded) return;
-    const check = () => setOverflows(node.scrollHeight > node.clientHeight + 1);
+    if (!node) return;
+    const check = () => {
+      if (!node.clientWidth) return;
+      const style = getComputedStyle(node);
+      const limit = parseFloat(style.lineHeight) * Number(style.getPropertyValue("--order-lines"));
+      const clipped = node.scrollHeight > limit + 1;
+      setOverflows(clipped);
+      if (!clipped) setExpanded(false);
+    };
     check();
     const observer = new ResizeObserver(check);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [text, expanded]);
+  }, [text]);
   return <div className={"order-text " + className}>
     <p ref={body} id={id} data-expanded={expanded}>{text}</p>
     {overflows && <button type="button" className="orders-toggle" aria-controls={id} aria-expanded={expanded}
@@ -60,6 +67,7 @@ function Submission({item}: {item: Deliverable}) {
 
 function OrderInfo({order}: {order: WorkOrder}) {
   const [copied, setCopied] = useState("");
+  const commands = order.allowed_tools.includes("run_command") ? order.allowed_commands : [];
   async function copyId() {
     try {
       await navigator.clipboard.writeText(order.order_id);
@@ -78,19 +86,20 @@ function OrderInfo({order}: {order: WorkOrder}) {
       <div className="approval-kv"><dt>规格版本与基准快照</dt><dd>v{order.spec_version} / <code>{shortHash(order.base_snapshot)}</code></dd></div>
       <div className="approval-kv"><dt>已返工 / 上限</dt><dd>{order.rework_count} / {order.max_reworks}</dd></div>
       <div className="approval-kv"><dt>授权工具</dt><dd><code>{order.allowed_tools.join(", ") || "无"}</code></dd></div>
-      {order.allowed_environments && <div className="approval-kv"><dt>允许的执行环境</dt><dd>
-        {order.allowed_environments.map(env => env === "isolated" ? "隔离环境" : env === "local" ? "本地环境" : env).join("、") || "无"}
-      </dd></div>}
-      {order.allowed_commands && <div className="approval-kv order-permissions"><dt>允许的命令</dt><dd>
-        {order.allowed_commands.length ? <details><summary>查看 {order.allowed_commands.length} 条命令</summary>
-          {order.allowed_commands.map((cmd, i) => <code key={i}>{cmd}</code>)}
+      <div className="approval-kv"><dt>允许的执行环境</dt><dd>
+        {order.allowed_environments == null ? "按宿主策略限制" : order.allowed_environments.map(env =>
+          env === "isolated" ? "隔离环境" : env === "local" ? "本地环境" : env).join("、") || "无"}
+      </dd></div>
+      <div className="approval-kv order-permissions"><dt>允许的命令</dt><dd>
+        {commands == null ? "按宿主策略逐条检查" : commands.length ? <details><summary>查看 {commands.length} 条命令</summary>
+          {commands.map((cmd, i) => <code key={i}>{cmd}</code>)}
         </details> : "无"}
-      </dd></div>}
-      {order.read_scope && <div className="approval-kv order-permissions"><dt>读取范围</dt><dd>
-        {order.read_scope.length ? <details><summary>查看 {order.read_scope.length} 个路径</summary>
+      </dd></div>
+      <div className="approval-kv order-permissions"><dt>读取范围</dt><dd>
+        {order.read_scope == null ? "项目可见文件" : order.read_scope.length ? <details><summary>查看 {order.read_scope.length} 个路径</summary>
           <FileList paths={order.read_scope}/>
         </details> : "无"}
-      </dd></div>}
+      </dd></div>
       <div className="approval-kv"><dt>前置依赖</dt><dd><code>{order.dependencies.join(", ") || "无"}</code></dd></div>
     </dl>
   </details>;
@@ -114,7 +123,11 @@ export function WorkOrderDetail({detail, order, historical, status, onInspectBot
       <BotAvatar roleId={order.role_id} instanceId={order.instance_id} size={40}/>
       <div className="order-identity">
         <div><h2>{memberLabel(order.role_id, order.instance_id)}</h2><OrderState status={status}/></div>
-        <p>{historical && <span>历史工单</span>}<span className="order-instance" title={order.instance_id}>{order.instance_id}</span><span>v{order.spec_version}</span><code>{shortHash(order.order_id)}</code></p>
+        <p>
+          {historical && <span>历史工单</span>}
+          <span className="order-instance" title={order.instance_id}>{order.instance_id}</span>
+          <span className="order-reference">v{order.spec_version} · <code>{shortHash(order.order_id)}</code></span>
+        </p>
       </div>
       <button className="orders-link order-member-log" type="button" onClick={() => onInspectBot(order.instance_id)}>
         <UserRound size={15} aria-hidden/>查看成员记录
