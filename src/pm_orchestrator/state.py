@@ -807,8 +807,8 @@ class StateStore:
                 history.event_offset, events = self._history_page(project_id, 'events', history.limit)
             else:
                 events = self.list_events(project_id)
-            _, orders = view.current_batch(events)
-            return ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
+            batch, orders = view.current_batch(events)
+            detail = ProjectDetailResponse(view=view, mode=meta['mode'], demo_scenario=meta['demo_scenario'],
                 created_at=meta['created_at'], pending_turns=self.pending_turns(project_id),
                 memory_counts=self.memory_counts(project_id),
                 workflow=workflow,
@@ -828,6 +828,14 @@ class StateStore:
                 current_order_ids=[o.order_id for o in orders],
                 history=history, messages=messages, running=running, current_step=project_step(view, specs),
                 awaiting_input=awaiting_input(view, brief, specs[-1] if specs else None))
+            # Two generations of interrupted read-only QA could each leave an empty review.
+            # Bind the earlier event to its stored decision, too, without expanding the API.
+            if (batch and view.latest_review and view.latest_review.verdict == 'changes_requested'
+                    and any(o.role_id == 'qa' and o.status == 'blocked' for o in orders)
+                    and sum(e.event_type == 'project.reviewed' and e.seq > batch.seq for e in events) == 2):
+                detail._previous_verification_review = self._one(ReviewReport,
+                    'SELECT data FROM review_reports WHERE project_id=? ORDER BY rowid DESC LIMIT 1 OFFSET 1', project_id)
+            return detail
 
     def save_brief(self, brief: RequirementBrief) -> None:
         with self._transaction() as db:

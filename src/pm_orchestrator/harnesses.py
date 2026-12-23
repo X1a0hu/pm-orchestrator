@@ -41,7 +41,8 @@ from pm_orchestrator.harness_rpc import (
     command_activity, is_rate_limit, run_primary,
 )
 from pm_orchestrator.interfaces import (
-    CandidateChangedError, CommandExecutionError, InvalidQAReport, OrchestratorError, PolicyViolationError, ToolCallRequest,
+    CandidateChangedError, CommandExecutionError, InvalidQAReport, OrchestratorError, PolicyViolationError,
+    QAReportOperationDenied, ToolCallRequest,
 )
 from pm_orchestrator.llm import OpenAICompatibleClient, OpenAIConfig, _parse_json, output_schema
 from pm_orchestrator.models import CustomAPIConfigView, HarnessBackend, HarnessStatus, Phase
@@ -703,21 +704,25 @@ class _ExternalExecutionReport(_ExecutionReport):
     requested_operations: list[_RequestedOperation] = Field(default_factory=list, max_length=8)
 
 
-_QA_GUIDANCE = (
+_QA_CONTEXT = (
     "你是独立 QA，只读核验隔离副本。仅使用 effective_tools 列出的能力，禁止编辑、发布、访问外部服务。"
     "list_files/read_file/search_files/diff_file 对应本机列目录、读文件、搜索、查看差异等只读操作。"
     "latest_baseline 仅是修改前的对照，不能作为当前候选的通过或失败证据。"
     "host_regression 是宿主在本次候选隔离副本上实测的回执。核对退出码、跳过项、覆盖范围和当前源码。"
     "host_regression_errors 中的检查未完成，须如实说明。已有回执或未完成的命令不要重复申请。"
-    "如确需新增独立检查，只有获准 run_command 时才可填写 proposed_verification_commands，"
-    "每项一条可自动退出的授权命令，不含注释、Markdown、命令串或服务进程。不要向自己派工。"
+    "基线与候选的回执均由宿主绑定到各自的快照和执行轮次。在 test_cases 中分别说明命令、结果、跳过情况及实际覆盖范围。"
     "仅将实际核实的验收项 ID 写入 criteria_claimed。不得把未实测的上游、浏览器或部署说成通过。"
     + _REPORT_GUIDANCE +
     "\n最终只提交一个符合 JSON Schema 的对象。summary 与 expected_vs_actual 是字符串，"
     "宿主会根据工单、快照和实测回执自动生成 VerificationEvidence。不要输出该对象、snapshot_hash 或 criteria_ids。"
-    "test_cases、criteria_claimed、unresolved_issues 和 proposed_verification_commands 都是字符串数组。"
-    "verification_passed 是布尔值，存在必验失败或未核实时填 false。无请求时 help_requests、help_replies、"
-    "requested_operations 均为 []。不要粘贴日志或另附 Markdown。"
+    "test_cases、criteria_claimed、unresolved_issues 都是字符串数组。verification_passed 是布尔值，"
+    "存在必验失败或未核实时填 false。无求助时 help_requests、help_replies 均为 []。不要粘贴日志或另附 Markdown。"
+)
+
+_QA_GUIDANCE = _QA_CONTEXT + (
+    "宿主已经代为提交并执行 host_regression 中的命令。只在还需要额外的独立检查且获准 run_command 时"
+    "填写 proposed_verification_commands，每项一条可自动退出的授权命令，不含注释、Markdown、命令串或服务进程。"
+    "没有新增检查时 proposed_verification_commands 和 requested_operations 均为 []。不要向自己派工。"
 )
 
 
@@ -729,8 +734,14 @@ class _HandoffReview(m.ReviewReport):
     handoff_checks: list[HandoffCheck]
 
 
-def _export_strict_schema(schema_cls):
+def _export_strict_schema(schema_cls, *, qa_retry=False):
     schema = output_schema(schema_cls)
+    if qa_retry:
+        # The retry only collects findings. The receiving side still parses the full
+        # report and rejects unsolicited actions, including on transports without schema enforcement.
+        schema['properties'].pop('requested_operations')
+        schema['properties'].pop('proposed_verification_commands')
+        schema['$defs'].pop('_RequestedOperation')
 
     def normalize(node):
         if isinstance(node, list):
@@ -904,7 +915,7 @@ class _ExternalRunner(AgentRunner):
             stage.check_unchanged()
             return result
 
-    def _invoke(self, root, messages, schema, writable, *, lease=None, images=(), budget_end=None):
+    def _invoke(self, root, messages, schema, writable, *, lease=None, images=(), qa_retry_until=None):
         slot = (self.concurrency.slot(self.backend, chat=self.chat, pm_backend=self.pm_backend)
                 if self.concurrency else nullcontext())
         with slot:
@@ -926,11 +937,11 @@ class _ExternalRunner(AgentRunner):
                         return schema.model_validate(result.model_dump(exclude={"handoff_checks"}))
                     return self._invoke_admitted(root, messages, schema, False, lease=None, images=images)
             return self._invoke_admitted(root, messages, schema, writable, lease=lease, images=images,
-                                         budget_end=budget_end)
+                                         qa_retry_until=qa_retry_until)
 
-    def _invoke_admitted(self, root, messages, schema, writable, *, lease, images, budget_end=None):
+    def _invoke_admitted(self, root, messages, schema, writable, *, lease, images, qa_retry_until=None):
         checkpoint()
-        total = self.total_timeout_seconds if budget_end is None else budget_end - time.monotonic()
+        total = self.total_timeout_seconds if qa_retry_until is None else qa_retry_until - time.monotonic()
         deadline = TurnDeadline(self.backend, self.timeout_seconds, total)
         deadline.remaining()
         steps = 0
@@ -962,7 +973,8 @@ class _ExternalRunner(AgentRunner):
         try:
             with usage.measure(messages, self.model, self.effort, scope=self.usage_scope) as call:
                 try:
-                    return self._run_turn(root, messages, schema, writable, deadline, activity, lease, images, call)
+                    qa_retry = qa_retry_until is not None
+                    return self._run_turn(root, messages, schema, writable, deadline, activity, lease, images, call, qa_retry)
                 finally:
                     call.submitted = deadline.submitted
         except HarnessTimeout as exc:
@@ -972,7 +984,7 @@ class _ExternalRunner(AgentRunner):
             activity("turn.rate_limited")
             raise
 
-    def _run_turn(self, root, messages, schema, writable, deadline, activity, lease, images, call):
+    def _run_turn(self, root, messages, schema, writable, deadline, activity, lease, images, call, qa_retry=False):
         result = None
 
         def receive(line):
@@ -1026,7 +1038,7 @@ class _ExternalRunner(AgentRunner):
                 activity(kind, tool)
 
         prompt = "\n".join(msg["content"] for msg in messages)
-        strict = _export_strict_schema(schema)
+        strict = _export_strict_schema(schema, qa_retry=qa_retry)
         binary = _binary(self.backend)
         if binary:
             try:
@@ -1111,6 +1123,11 @@ class _ExternalRunner(AgentRunner):
         writable = writable and phase != Phase.RELEASE
         readonly_qa = (phase == Phase.VERIFICATION and role.id == "qa" and not writable and can_reverify(order)
                        and not self.review_evidence and not self.handoff)
+        context = dict(spec=spec, work_order=order, context_notes=order.context_notes, changeset=self._review_changes(order),
+            phase=phase, latest_baseline=latest_baseline, host_regression=regression,
+            host_regression_errors=unavailable,
+            visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
+            effective_tools=sorted(allowed), writable=writable)
         messages = _messages(role, _QA_GUIDANCE if readonly_qa else
             "你正在本机 Agent 的隔离工作目录中。effective_tools 是工单的逻辑能力，按以下映射使用本机原生工具。"
             "list_files/read_file/search_files/diff_file 对应通过 exec_command 等终端工具调用 ls、rg、"
@@ -1136,12 +1153,7 @@ class _ExternalRunner(AgentRunner):
             "本地测试不代表真实上游、浏览器或部署通过。"
             "QA 不能把验证请求再转交给自己。缺少授权或环境导致无法核实本工单必验项时必须报告阻断。"
             "按实际覆盖范围分别报告已验证、失败和未验证的部分，不得以缺少外部核验为由跳过本地检查。"
-            + _REPORT_GUIDANCE,
-            spec=spec, work_order=order, context_notes=order.context_notes, changeset=self._review_changes(order),
-            phase=phase, latest_baseline=latest_baseline, host_regression=regression,
-            host_regression_errors=unavailable,
-            visible_files=stage.visible_files if "list_files" in allowed and "read_file" not in allowed else [],
-            effective_tools=sorted(allowed), writable=writable)
+            + _REPORT_GUIDANCE, **context)
         budget_end = time.monotonic() + self.total_timeout_seconds
         try:
             return self._invoke(stage.root, messages, _ExternalExecutionReport, writable)
@@ -1164,17 +1176,19 @@ class _ExternalRunner(AgentRunner):
                 "host_commands": [c.command for c in regression or []], "checks_unavailable": bool(unavailable)})
         # One fresh read-only request. Never feed the rejected response back to
         # the model or repeat host checks, operations or an interrupted turn.
-        correction = ("\n上次报告没有通过格式校验（" + diagnostic + "）。请依据同一份已提供的材料重报。"
-                      "本次只提交完整 JSON，不运行命令、不执行操作。无法确认的内容列入 unresolved_issues。")
-        retry = [{**messages[0], "content": messages[0]["content"] + correction}, *messages[1:]]
+        correction = ("\n上次报告没有通过格式校验（" + diagnostic + "）。本次仅补交结论。"
+                      "工单中要求的验证申请已由宿主处理，引用现有回执即可。禁止申请或执行操作、命令。"
+                      "命令和统计仅作为 test_cases 中的文字记录。缺少必要证据时在 unresolved_issues 说明。")
+        context['effective_tools'] = sorted(allowed - {'run_command'})
+        retry = _messages(role, _QA_CONTEXT + correction, **context)
         try:
-            report = self._invoke(stage.root, retry, _ExternalExecutionReport, False, budget_end=budget_end)
+            report = self._invoke(stage.root, retry, _ExternalExecutionReport, False, qa_retry_until=budget_end)
         except _InvalidOutput as exc:
             unchanged()
             raise InvalidQAReport(exc.diagnostic) from None
         unchanged()
         if report.requested_operations or set(report.proposed_verification_commands) - {c.command for c in regression or []}:
-            raise PolicyViolationError("重报 QA 结果时不能申请新操作或命令")
+            raise QAReportOperationDenied()
         # The correction may cite existing results, including failures. They
         # must not be run a second time or replaced by model-provided data.
         report.proposed_verification_commands = []

@@ -1658,7 +1658,7 @@ class PMOrchestrator:
         if not _pending_verification(detail, self.workspace.compute_snapshot(), self.features):
             return False
         self.store.update_project_status(pid, status='blocked', code_accepted=False)
-        self._message(pid, 'status', 'QA 报告两次未通过格式校验，已暂停终审。已保留开发改动，可从「继续验收」重新核验。')
+        self._message(pid, 'status', 'QA 报告未通过格式校验，已暂停终审。已保留开发改动，可从「继续验收」重新核验。')
         return True
 
     def _schedule_rework(self, pid: str, orders: list[m.WorkOrder], plan: ReworkPlan) -> bool:

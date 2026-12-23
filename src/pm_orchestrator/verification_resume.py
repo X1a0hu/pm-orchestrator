@@ -5,7 +5,7 @@ from typing import Literal
 from pm_orchestrator import models as m
 from pm_orchestrator.cross_review import Authors
 from pm_orchestrator.harnesses import preset_effort
-from pm_orchestrator.interfaces import InvalidQAReport
+from pm_orchestrator.interfaces import InvalidQAReport, QAReportOperationDenied
 from pm_orchestrator.rework import matches_closed_grant
 
 
@@ -56,27 +56,35 @@ def _acp_turn(events, actor, effort):
     return True
 
 
-def _legacy_review(detail, event, writer, qa, identity, authors):
+def _legacy_review(spec, report, event, writer, qa, identity, authors):
     """An all-unverified PM decision is never interchangeable with a failed test."""
-    report = detail.view.latest_review
-    spec = detail.specs[-1]
     attempts = {writer.order_id: writer.attempt_id, qa.order_id: qa.attempt_id}
     if (not report or event.event_type != 'project.reviewed' or event.actor != 'pm' or not report.review_id
             or report.project_id != qa.project_id or report.spec_version != qa.spec_version
-            or report.snapshot_hash != qa.base_snapshot or report.verdict != m.AuditVerdict.BLOCKED
+            or report.snapshot_hash != qa.base_snapshot
             or report.execution_complete or report.code_accepted or report.deployed_to_production
-            or report.rework_instructions or report.reviewed_attempts != attempts or report.model_identity != identity
+            or report.reviewed_attempts != attempts or report.model_identity != identity
             or report.author_models != authors.names or not authors.independent(identity)
             or [s.criterion_id for s in report.criteria_statuses] != [c.id for c in spec.acceptance_criteria]
             or any(s.status != 'unverified' or s.evidence_ids or s.assurance != 'none' for s in report.criteria_statuses)):
         return False
-    return event.payload == {'snapshot': qa.base_snapshot, 'verdict': 'blocked', 'review_id': report.review_id,
+    if qa.blocked_reason == QAReportOperationDenied.reason:
+        # The PM must have asked only this verifier to resubmit. Never consume an
+        # implementation repair or a failed criterion as a report interruption.
+        if (report.verdict != m.AuditVerdict.CHANGES_REQUESTED or len(report.rework_instructions) != 1
+                or report.rework_instructions[0].order_id != qa.order_id
+                or report.rework_instructions[0].instance_id != qa.instance_id
+                or not report.rework_instructions[0].required_changes):
+            return False
+    elif report.verdict != m.AuditVerdict.BLOCKED or report.rework_instructions:
+        return False
+    return event.payload == {'snapshot': qa.base_snapshot, 'verdict': report.verdict.value, 'review_id': report.review_id,
         'reviewed_attempts': attempts, 'model_identity': identity.model_dump(mode='json'), 'author_models': authors.names,
         'code_accepted': False, 'deployed_to_production': False, 'failed': [],
         'unverified': [c.id for c in spec.acceptance_criteria if c.mandatory]}
 
 
-def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
+def _report_interrupted(detail, trail, writer, qa, authors, *, review):
     if len(trail) < 5:
         return False
     start, bound, routed, *rest = trail
@@ -102,23 +110,42 @@ def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
     if (failure.actor != qa.instance_id or data.get('order_id') != qa.order_id
             or data.get('criteria_ids') != qa.criteria_ids or data.get('reason') != qa.blocked_reason):
         return False
-    if legacy:
+    if trail[-1].event_type == 'project.reviewed':
         effort = preset_effort(identity.backend, identity.model)
         index = rest.index(failure)
-        return (identity.backend == 'antigravity' and route.get('source') == 'independent'
-                and bool(effort) and route.get('effort') == effort and data.get('transient') is False
-                and qa.blocked_reason == 'antigravity: 无法读取有效的 _ExternalExecutionReport 输出'
-                and _acp_turn(rest[:index], qa.instance_id, effort) and _acp_turn(rest[index + 1:-1], 'pm', effort)
-                and _legacy_review(detail, rest[-1], writer, qa, identity, authors))
+        if (identity.backend != 'antigravity' or route.get('source') != 'independent' or not effort
+                or route.get('effort') != effort or data.get('transient') is not False
+                or not _acp_turn(rest[index + 1:-1], 'pm', effort)
+                or not _legacy_review(detail.specs[-1], review, rest[-1], writer, qa, identity, authors)):
+            return False
+        if qa.blocked_reason == 'antigravity: 无法读取有效的 _ExternalExecutionReport 输出':
+            return _acp_turn(rest[:index], qa.instance_id, effort)
+        # Older hosts rejected unsolicited operations before dispatch, then
+        # performed an empty final review. Require both completed ACP turns,
+        # the sealed host checks and no tool use at all on the correction.
+        events = rest[:index]
+        retry = next((i for i, e in enumerate(events) if e.event_type == 'qa.report_retry'), None)
+        return (qa.blocked_reason == QAReportOperationDenied.reason
+                and set(data) == {'order_id', 'reason', 'criteria_ids', 'transient'}
+                and retry is not None and events[0].event_type == 'qa.regression'
+                and _acp_turn(events[1:retry], qa.instance_id, effort)
+                and _acp_turn(events[retry + 1:], qa.instance_id, effort)
+                and all(not e.payload.get('tool_name') for e in events[retry + 1:])
+                and _report_receipts(detail, events, qa, identity, authors))
     # Current records have a typed failure from the validator, emitted only
     # after a second failed response on an unchanged, read-only copy.
+    denied = data.get('diagnostic') == 'operation_requested'
     if (failure != rest[-1] or data.get('failure_kind') != 'qa_report_invalid' or data.get('transient') is not True
-            or qa.blocked_reason != InvalidQAReport.reason
+            or qa.blocked_reason != (QAReportOperationDenied.reason if denied else InvalidQAReport.reason)
             or data.get('snapshot') != qa.base_snapshot or data.get('attempt_id') != qa.attempt_id):
         return False
+    return _report_receipts(detail, rest[:-1], qa, identity, authors)
+
+
+def _report_receipts(detail, events, qa, identity, authors):
     receipts = []
     commands = []
-    for event in rest[:-1]:
+    for event in events:
         p = event.payload
         if event.actor != qa.instance_id:
             return False
@@ -143,7 +170,7 @@ def _report_interrupted(detail, trail, writer, qa, authors, *, legacy):
         elif event.event_type == 'qa.regression':
             checks = p.get('checks')
             contract = detail.specs[-1].preservation_contract
-            if (event is not rest[0] or not isinstance(checks, list) or not checks or p.get('unavailable') != []
+            if (event is not events[0] or not isinstance(checks, list) or not checks or p.get('unavailable') != []
                     or not contract or 'run_command' not in qa.allowed_tools or qa.read_scope is not None
                     or any(not isinstance(c, dict) or not isinstance(c.get('command'), str)
                            or c['command'] not in contract.regression_checks
@@ -205,7 +232,10 @@ def verification_stop(detail, events, writer, result, qa, grants) -> Literal['la
             segments[-1].append(event)
     if len(segments) != len(grants):
         return None
-    reason, reviewed = None, False
+    reviewed = [i for i, segment in enumerate(segments) if segment and segment[-1].event_type == 'project.reviewed']
+    if len(reviewed) > 2:
+        return None
+    reason = None
     for index, (trail, grant) in enumerate(zip(segments, grants, strict=True)):
         attempt = qa.model_copy(update={'attempt_id': grant.attempt_id})
         if (not matches_closed_grant(attempt, grant, 'blocked') or grant.issued_snapshot != qa.base_snapshot
@@ -216,12 +246,17 @@ def verification_stop(detail, events, writer, result, qa, grants) -> Literal['la
         if not index and _rejected_qa_launch(trail, attempt, qa.base_snapshot):
             reason = 'launch'
             continue
-        legacy = trail[-1].event_type == 'project.reviewed'
-        if legacy and (reason != 'launch' or reviewed):
+        review = None
+        if index in reviewed:
+            if attempt.blocked_reason == QAReportOperationDenied.reason:
+                if index != reviewed[-1]:
+                    return None
+            elif reason != 'launch':
+                return None
+            review = detail.view.latest_review if index == reviewed[-1] else detail._previous_verification_review
+        if not _report_interrupted(detail, trail, writer, attempt, authors, review=review):
             return None
-        if not _report_interrupted(detail, trail, writer, attempt, authors, legacy=legacy):
-            return None
-        reason, reviewed = 'report', reviewed or legacy
+        reason = 'report'
     report = detail.view.latest_review
     if not reviewed and report and report.spec_version >= qa.spec_version:
         return None

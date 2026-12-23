@@ -462,6 +462,8 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
 
     with monkeypatch.context() as old_runtime:
         old_runtime.setattr(harnesses, "preset_effort", lambda *args: None)
+        # These releases predate execution of signed regressions before the model turn.
+        old_runtime.setattr(harnesses.AntigravityHarnessRunner, '_candidate_regressions', lambda *args: [])
         old_runtime.setattr(harnesses.AntigravityHarnessRunner, "_invoke", rejected)
         response = client.post(URL + "/execute", json=body)
         assert response.status_code == 500 and response.json()["detail"] == CONFLICT
@@ -549,7 +551,8 @@ def _check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_
     assert client.get(URL).json()["verification_resume"] == offer
     assert pm.store.list_grants("p") == raw.grants and len(calls) == count and not delivered
     if report_failure:
-        before = _check_report_interruptions(pm, client, monkeypatch, action, snapshot)
+        before = _check_report_interruptions(pm, client, monkeypatch, action, snapshot,
+                                             denied=report_failure == 'correction')
         action = {"sync": True, "verification_key": before["verification_resume"]["key"]}
         _check_async_verification_ack(pm, client, monkeypatch, before, action)
         assert not delivered and len(calls) == count
@@ -621,7 +624,7 @@ def _check_async_verification_ack(pm, client, monkeypatch, before, action):
     assert pm.store.list_events("p") == original + background
 
 
-def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
+def _check_report_interruptions(pm, client, monkeypatch, action, snapshot, *, denied=False):
     """Old selector rejection -> legacy malformed report + PM review -> typed report failure."""
     def legacy(self, root, messages, schema, writable):
         assert not writable and self.actor in {"pm", "qa"} and self.effort == "xhigh"
@@ -636,6 +639,7 @@ def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
 
     url = URL + "/resume"
     with monkeypatch.context() as patch:
+        patch.setattr(harnesses.AntigravityHarnessRunner, '_candidate_regressions', lambda *args: [])
         patch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", legacy)
         paused = client.post(url, json=action).raise_for_status().json()
     assert paused["view"]["status"] == "blocked" and not paused["evidence"]
@@ -679,6 +683,8 @@ def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
     again = client.post(URL + "/turn", json={"text": "继续验收", "sync": True}).raise_for_status().json()
     assert "格式校验" in again["messages"][-1]["content"] and again["verification_resume"] == offer
     assert again["grants"] == paused["grants"]
+    if denied:
+        return _check_persisted_correction(pm, client, monkeypatch, paused, snapshot)
     submitted = []
 
     def invalid(backend, binary, env, cwd, writable, model, prompt, schema, deadline, limit, activity, **kwargs):
@@ -724,6 +730,61 @@ def _check_report_interruptions(pm, client, monkeypatch, action, snapshot):
     return missing
 
 
+def _check_persisted_correction(pm, client, monkeypatch, paused, snapshot):
+    """Replay a denied operation on both sides of the typed-error migration, through the real API."""
+    from pm_orchestrator.interfaces import PolicyViolationError, QAReportOperationDenied
+
+    url = URL + '/resume'
+    qa = paused['view']['work_orders'][-1]
+    turns = []
+
+    def invalid(backend, binary, env, cwd, writable, model, prompt, schema, deadline, limit, activity, **kwargs):
+        assert not writable
+        deadline.submitted = True
+        activity('turn.started', '', 'acp')
+        activity('turn.completed', '')
+        turns.append(schema['title'])
+        if schema['title'] == 'ReviewReport':
+            return json.dumps(dict(review_id='repeat', project_id='p', spec_version=2, snapshot_hash=snapshot,
+                verdict='changes_requested', summary='resubmit', blocking_reasons=['missing QA report'],
+                criteria_statuses=[dict(criterion_id=k, status='unverified') for k in ('A', 'B')],
+                rework_instructions=[dict(order_id=qa['order_id'], instance_id='qa', reason='correction',
+                                          required_changes=['verify only the recorded checks'])]))
+        if 'requested_operations' in schema['properties']:
+            return 'malformed'
+        return json.dumps(dict(summary='unexpected', verification_passed=True,
+                               proposed_verification_commands=['echo must-never-run']))
+
+    for legacy in (True, False):
+        turns.clear()
+        action = {'sync': True, 'verification_key': paused['verification_resume']['key']}
+        with monkeypatch.context() as patch:
+            if legacy:
+                patch.setattr(harnesses, 'QAReportOperationDenied', lambda: PolicyViolationError(QAReportOperationDenied.reason))
+            patch.setattr(harnesses.AntigravityHarnessRunner, '_invoke', harnesses._ExternalRunner._invoke)
+            patch.setattr(harnesses, 'run_primary', invalid)
+            denied = client.post(url, json=action).raise_for_status().json()
+        assert turns == ['_ExternalExecutionReport'] * 2 + (['ReviewReport'] if legacy else [])
+        assert denied['view']['status'] == 'blocked' and not denied['evidence'] and 'must-never-run' not in str(denied)
+        assert denied['deliverables'] == paused['deliverables'] and not denied['view']['code_accepted']
+        assert denied['verification_resume']['key'] != action['verification_key']
+        assert client.post(url, json=action).status_code == client.post(url, json={'sync': True}).status_code == 409
+        saved = pm.store.get_project_detail('p', history_limit=1)
+        assert saved._previous_verification_review.verdict == 'blocked'
+        assert saved.view.latest_review.verdict == 'changes_requested'
+        assert saved.grants[-1].revoked_at and saved.grants[-1].reason == 'blocked'
+        assert not recovery.resume_orders(saved, snapshot)
+        if legacy:
+            _check_correction_guards(pm, saved, snapshot)
+        else:
+            assert saved.events[-1].payload['diagnostic'] == 'operation_requested'
+            assert saved.view.latest_review.model_dump(mode='json') == paused['view']['latest_review']
+            saved.events[-1].payload['diagnostic'] = 'json_invalid'
+            assert not recovery.resolve_resume(saved, pm.workspace, snapshot=snapshot, features=WITH_QA)
+        paused = denied
+    return paused
+
+
 def _check_report_receipts(pm, raw, snapshot):
     # Replay a read-only verifier whose host ran a signed command before its
     # first response. The retry's command list binds the diagnostic receipt.
@@ -759,10 +820,37 @@ def _check_report_receipts(pm, raw, snapshot):
     assert not offer()
 
 
+def _check_correction_guards(pm, detail, snapshot):
+    """The original reviews, grants and successful receipts must all still agree."""
+    latest = detail.view.latest_review
+    assert '_previous_verification_review' not in detail.model_dump()
+    assert recovery.resolve_resume(detail, pm.workspace, snapshot=snapshot, features=WITH_QA).verification
+    for mutate in [
+        lambda d: setattr(d, '_previous_verification_review', None),
+        lambda d: setattr(d._previous_verification_review, 'review_id', 'foreign'),
+        lambda d: setattr(d.view.latest_review.rework_instructions[0], 'instance_id', 'dev'),
+        lambda d: setattr(d.view.latest_review.rework_instructions[0], 'order_id', 'different'),
+        lambda d: d.view.latest_review.rework_instructions.clear(),
+        lambda d: d.view.latest_review.rework_instructions.append(latest.rework_instructions[0]),
+        lambda d: setattr(d.view.latest_review.criteria_statuses[0], 'status', 'failed'),
+        lambda d: d.events[-1].payload.update(failed=['A']),
+        lambda d: d.events[-4].payload.update(reason='other denial'),
+        lambda d: d.events[-5].payload.update(tool_name='run_command'),
+        lambda d: d.events[-6].payload.update(summary='turn.timeout'),
+        lambda d: next(e for e in d.events if e.event_type == 'qa.regression').payload['checks'][0].update(exit_code=1),
+        lambda d: next(e for e in d.events if e.event_type == 'qa.report_retry').payload.update(host_commands=[]),
+        lambda d: d.grants[-1].write_scope.append('tests'),
+    ]:
+        damaged = detail.model_copy(deep=True)
+        mutate(damaged)
+        assert not recovery.resume_orders(damaged, snapshot)
+        assert not recovery.resolve_resume(damaged, pm.workspace, snapshot=snapshot, features=WITH_QA), mutate
+
+
 @pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")
 @pytest.mark.parametrize("reviewer,passing,resume", [
     ("reader", True, False), (NEON, True, False), (NEON, False, False), (NEON, True, True), (NEON, False, True),
-    (NEON, True, "report"), (NEON, False, "report"),
+    (NEON, True, "report"), (NEON, False, "report"), (NEON, True, "correction"),
 ])
 def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     old, client, monkeypatch, tmp_path, reviewer, passing, resume
@@ -816,7 +904,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
                         "related_criteria_ids": ["A"],
                     }
                 ],
-                preservation_contract={"preserved_behaviors": ["read"]},
+                preservation_contract={"preserved_behaviors": ["read"],
+                    "regression_checks": ["python -m pytest -q -rs"] if resume == 'correction' else []},
                 acceptance_criteria=[
                     {
                         "id": "A",
@@ -862,11 +951,14 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
             assert order["criteria_ids"] == ["A", "B"]
             assert (root / "other.txt").exists() and not (root / ".env").exists()
             assert all(path in order["task_guidance"] for path in TESTS)
+            if resume == 'correction':
+                assert order['rework_feedback'] == ['verify only the recorded checks']
+                assert ctx['host_regression'][0]['exit_code'] == 0
             return schema(
                 summary="checked",
                 criteria_claimed=["A", "B"],
                 verification_passed=passing,
-                proposed_verification_commands=["python -m pytest -q " + " ".join(TESTS)],
+                proposed_verification_commands=[] if resume == 'correction' else ["python -m pytest -q " + " ".join(TESTS)],
             )
         assert self.actor == "dev" and writable and self.model == "writer"
         assert set(order["allowed_tools"]) == {
@@ -904,7 +996,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
 
     monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
     monkeypatch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", invoke)
-    result = (_check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path, resume == "report") if resume
+    result = (_check_verifier_resume(pm, client, monkeypatch, body, calls, delivered, tmp_path,
+                                      resume if isinstance(resume, str) else False) if resume
               else client.post(URL + "/execute", json=body).raise_for_status().json())
     assert result["harness_config"] == before["harness_config"]
     assert delivered == ([result["view"]["current_snapshot"]] if passing and reviewer != "reader" else [])
@@ -918,7 +1011,8 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     assert result["workflow"]["plan"]["revision"] == 2 and result["workflow"]["plan"]["token"] != original.token
     assert result["workflow"]["plan"]["write_scope"] == original.write_scope
     assert result["view"]["work_orders"][0] == before["view"]["work_orders"][0]
-    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3 + (3 if resume == "report" else int(resume))
+    attempts = {'correction': 4, 'report': 3, True: 1, False: 0}
+    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3 + attempts[resume]
     assert all(g["revoked_at"] for g in result["grants"])
     assert result["specs"][-1]["acceptance_criteria"] == [
         {"id": "A", "description": "label", "verifiable_by": "qa", "mandatory": True},
@@ -927,7 +1021,11 @@ def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
     assert all(row["assurance"] == "independent" for row in result["view"]["latest_review"]["criteria_statuses"])
     assert len(result["deliverables"][-2]["self_check_commands"]) == len(SCRIPTS)
     (check,) = result["evidence"][-1]["commands"]
-    assert check["exit_code"] == 0 and check["sandboxed"] and all(path in check["command"] for path in TESTS)
+    assert check["exit_code"] == 0 and check["sandboxed"]
+    if resume == 'correction':
+        assert check['command'] == 'python -m pytest -q -rs'
+    else:
+        assert all(path in check["command"] for path in TESTS)
     assert result["view"]["latest_review"]["model_identity"]["model"] == reviewer
     assert sum(e["event_type"] == "plan.confirmed" for e in result["events"]) == 2
     assert (tmp_path / FILES[0]).read_text() == "new" and (tmp_path / "other.txt").read_text() == "unchanged"

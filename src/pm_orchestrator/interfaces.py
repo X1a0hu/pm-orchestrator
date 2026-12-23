@@ -68,6 +68,15 @@ class PolicyViolationError(OrchestratorError):
     """Raised when a role attempts an unauthorized tool, scope, or environment action."""
 
 
+class QAReportOperationDenied(InvalidQAReport, PolicyViolationError):
+    """A correction contained an operation. The entire reply was rejected before dispatch."""
+
+    reason = "重报 QA 结果时不能申请新操作或命令"
+
+    def __init__(self):
+        super().__init__("operation_requested")
+
+
 class CandidateChangedError(PolicyViolationError):
     """A check modified the isolated candidate it was supposed to verify."""
 

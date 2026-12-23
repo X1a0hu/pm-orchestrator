@@ -418,7 +418,7 @@ def test_automatic_test_assignment_never_merges_different_task_grants(limits):
     assert _prepare_team(registry, brief, flags) and brief == original
 
 
-@pytest.mark.parametrize('outcome', ['valid', 'invalid', 'new_command', 'denied', 'timeout', 'changed', 'staging',
+@pytest.mark.parametrize('outcome', ['valid', 'invalid', 'new_command', 'operation', 'denied', 'timeout', 'changed', 'staging',
                                      'failed_check', 'revoked', 'failed_budget', 'rate_limit', 'writable'])
 def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, monkeypatch, outcome):
     from pm_orchestrator import harnesses as h
@@ -451,6 +451,7 @@ def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, m
         deadline.submitted = True
         calls.append(deadline)
         if len(calls) == 1:
+            assert {'requested_operations', 'proposed_verification_commands'} <= schema['properties'].keys()
             if outcome == 'denied':
                 raise PolicyViolationError('denied')
             if outcome == 'rate_limit':
@@ -468,9 +469,17 @@ def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, m
             return json.dumps({'summary': 'private reply', 'unknown_input': 1, 'test_cases': [{}]})
         assert 'test_cases.string_type' in prompt
         assert 'private command output' in prompt
+        assert 'run_command' not in json.loads(prompt.splitlines()[-1])['effective_tools']
+        assert not {'requested_operations', 'proposed_verification_commands'}.intersection(schema['properties'])
+        assert '_RequestedOperation' not in schema['$defs']
+        assert set(schema['required']) == schema['properties'].keys()
         assert deadline.total_seconds <= calls[0].total_seconds
         if outcome == 'invalid':
             return '{invalid private reply'
+        if outcome == 'operation':
+            return json.dumps({'summary': 'private reply', 'verification_passed': True, 'criteria_claimed': ['A'],
+                'requested_operations': [{'tool_name': 'run_command', 'target_environment': 'isolated',
+                    'operation': command, 'diff_summary': 'request', 'impact': 'check', 'rollback_plan': 'discard'}]})
         return json.dumps({'summary': 'ok', 'verification_passed': True, 'criteria_claimed': ['A'],
             'proposed_verification_commands': ['echo unauthorized' if outcome == 'new_command' else command]})
 
@@ -478,6 +487,7 @@ def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, m
     monkeypatch.setattr(h, '_binary', lambda backend: '/offline')
     monkeypatch.setattr(h, 'run_primary', primary)
     errors = {'invalid': InvalidQAReport, 'denied': PolicyViolationError, 'new_command': PolicyViolationError,
+              'operation': PolicyViolationError,
               'timeout': h.HarnessTimeout, 'rate_limit': h.HarnessRateLimit, 'changed': CandidateChangedError,
               'staging': PolicyViolationError, 'revoked': PolicyViolationError, 'writable': OrchestratorError,
               'failed_budget': h.HarnessTimeout}
@@ -485,11 +495,13 @@ def test_only_a_completed_invalid_readonly_qa_report_can_be_reissued(tmp_path, m
         with pytest.raises(errors[outcome]) as error:
             runner.run_member_execution(**opts)
         assert 'private reply' not in str(error.value)
+        if outcome in {'new_command', 'operation'}:
+            assert isinstance(error.value, InvalidQAReport) and error.value.diagnostic == 'operation_requested'
     else:
         delivery, evidence = runner.run_member_execution(**opts)
         assert len(evidence) == 1 and len(delivery.self_check_commands) == 1
         assert evidence[0].passed is (outcome == 'valid')
-    retried = outcome in {'valid', 'invalid', 'new_command', 'failed_check'}
+    retried = outcome in {'valid', 'invalid', 'new_command', 'operation', 'failed_check'}
     assert len(calls) == (2 if retried else 1)
     assert 'private reply' not in str(events) and 'private command output' not in str(events)
     if outcome != 'writable':

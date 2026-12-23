@@ -18,7 +18,7 @@ from pm_orchestrator.features import FeatureSettings
 from pm_orchestrator.handoff import resumable_request
 from pm_orchestrator.harness_rpc import HarnessTimeout
 from pm_orchestrator.harnesses import check_review_backends, selected_backend
-from pm_orchestrator.interfaces import InvalidQAReport, OrchestratorError, WorkspaceChangedError
+from pm_orchestrator.interfaces import InvalidQAReport, OrchestratorError, QAReportOperationDenied, WorkspaceChangedError
 from pm_orchestrator.spec_review import review_targets, saved_disputes
 from pm_orchestrator.qa_recheck import QARecheck, ValidatedRecheck, _ReviewIdentity as _ReviewIdentity, validate_recheck
 from pm_orchestrator.rework import (
@@ -452,7 +452,8 @@ def resume_orders(detail: m.ProjectDetailResponse, snapshot: str) -> list[m.Work
                 or failure.actor != order.instance_id or failure.payload.get("reason") != order.blocked_reason
                 # A damaged or incomplete report checkpoint must never fall
                 # back to a generic, unkeyed retry of the original assignment.
-                or failure.payload.get("failure_kind") == "qa_report_invalid" or order.blocked_reason == InvalidQAReport.reason):
+                or failure.payload.get("failure_kind") == "qa_report_invalid"
+                or order.blocked_reason in {InvalidQAReport.reason, QAReportOperationDenied.reason}):
             return []
         # Earlier releases did not record a typed timeout. Only accept the exact
         # staging-runner interruption, never a partial match on user or tool text.
@@ -839,6 +840,12 @@ def resume(pm, pid: str, *, review_command: str = "", extra: ExtraRework | None 
         return
     for order in orders:
         if order.status == m.WorkOrderStatus.BLOCKED:
+            if decision.verification and (report := detail.view.latest_review):
+                # A rejected correction produced no submission to repair. Carry the
+                # PM's verification notes into the fresh attempt without replaying any operation.
+                for instruction in report.rework_instructions:
+                    if (instruction.order_id, instruction.instance_id) == (order.order_id, order.instance_id):
+                        order.rework_feedback = list(dict.fromkeys(order.rework_feedback + instruction.required_changes))
             order.status, order.blocked_reason = m.WorkOrderStatus.PENDING, ""
             pm.store.save_work_order(order)
     pm._event(pid, "project.resumed", order_ids=[o.order_id for o in orders], snapshot=detail.view.current_snapshot,

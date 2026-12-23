@@ -882,6 +882,8 @@ class VerificationPreparation(StrictModel):
 
 
 class ProjectDetailResponse(StrictModel):
+    # Loaded from the same transaction as the event trail, never accepted from an API request.
+    _previous_verification_review: ReviewReport | None = PrivateAttr(default=None)
     history: HistoryWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: str = ""
     pending_turns: list[QueuedTurn] = Field(default_factory=list)
