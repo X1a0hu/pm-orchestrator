@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ChevronRight, X } from "lucide-react";
 import type { QueuedTurn } from "../types/api";
+import { selectionLabel } from "../utils/consultation";
 
 const modes = {assistant: "智能", chat: "对话", plan: "规划"};
 
@@ -26,7 +27,9 @@ export function TurnQueue({queue, processing, pausedByError, held, locked, busy,
         head && held ? "等待送达确认" : locked && item.mode !== "chat" ? "等待解除规划限制" : "排队中";
       return <div className="pending-turn" key={item.queued_id}>
         <details>
-          <summary><ChevronRight size={13}/><strong>{modes[item.mode]} · {label}</strong><span>{item.text}</span></summary>
+          <summary><ChevronRight size={13}/><strong>{modes[item.mode]} · {label}</strong>
+            <span>{item.consultants && selectionLabel(item.consultants) + " · "}{item.text}</span></summary>
+          {item.consultants && <p>{selectionLabel(item.consultants)}</p>}
           <p>{item.text}</p>
         </details>
         {removing === item.queued_id ? <>

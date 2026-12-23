@@ -12,7 +12,8 @@ def test_custom_api(fakes):
         assert client.post(path, json={}).status_code == 401
         client.headers["Authorization"] = "Bearer token"
         data = client.get("/api/harnesses").json()
-        assert len(data["presets"]) == 5 and not data["custom_api"]["configured"]
+        assert {p["id"] for p in data["presets"]} == {"deepseek", "gemini", "openrouter", "siliconflow", "openai", "custom"}
+        assert not data["custom_api"]["configured"]
         response = client.post(path, json={"preset": "deepseek", "api_key": "sk-sensitive-1234"})
         assert "sensitive" not in response.text
         view = response.json()["custom_api"]

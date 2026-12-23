@@ -2,6 +2,7 @@ import type {
   AuthStatusResponse,
   WorkspaceBrowseResponse,
   WorkspaceEntry,
+  WorkspaceSession,
   ConfigResponse,
   ConcurrencyResponse,
   ConcurrencySettings,
@@ -192,9 +193,36 @@ export async function getRoles(workspace?: string, signal?: AbortSignal): Promis
   return res.roles;
 }
 
-export async function listProjects(): Promise<ProjectSummary[]> {
-  const res = await requestJson<{ projects: ProjectSummary[] }>("/api/projects?include_inactive=true");
+export async function listProjects(workspace?: string): Promise<ProjectSummary[]> {
+  const query = new URLSearchParams({include_inactive: "true"});
+  if (workspace) query.set("workspace", workspace);
+  const res = await requestJson<{ projects: ProjectSummary[] }>("/api/projects?" + query);
   return res.projects;
+}
+
+interface MessageExcerpt { role: "pm" | "user"; text: string }
+export interface MessageHit extends WorkspaceSession {
+  seq: number;
+  sent_at: string;
+  role: "pm" | "user";
+  before: string;
+  match: string;
+  after: string;
+  previous?: MessageExcerpt;
+  next?: MessageExcerpt;
+}
+export interface MessageSearchPage {
+  workspace: string;
+  hits: MessageHit[];
+  next_before: number | null;
+}
+
+export async function searchMessages(workspace: string, query: string, before: number | undefined, signal: AbortSignal) {
+  const page = await requestJson<MessageSearchPage>("/api/workspace/messages/search", {
+    method: "POST", cache: "no-store", body: JSON.stringify({workspace, query, before}), signal,
+  }, 15_000);
+  if (page.workspace !== workspace) throw new Error("工作区已切换，请刷新页面。");
+  return page;
 }
 
 export function changeSession(workspace: string, project: ProjectSummary, action: SessionAction, title?: string) {

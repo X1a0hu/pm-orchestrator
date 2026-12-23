@@ -13,6 +13,7 @@ import {
   updateCustomAPI,
   getRoles,
   listProjects,
+  type MessageHit,
   submitAnswer,
   sendDialog,
   submitIterate,
@@ -27,7 +28,7 @@ import { NewProjectDialog } from "./components/NewProjectDialog";
 import { HarnessSettingsDialog } from "./components/HarnessSettingsDialog";
 import { ModelDialog } from "./components/ModelPicker";
 import { defaultHarness } from "./utils/format";
-import { readPreference, savePreference } from "./utils/preferences";
+import { applySkin, readSkin, type Skin } from "./utils/skin";
 import { primarySession } from "./utils/primarySession";
 import { previewedSession } from "./utils/workspaces";
 import { currentOrders } from "./utils/progress";
@@ -81,19 +82,11 @@ async function initializeAuth() {
 }
 
 export function App() {
-  const [skin, setSkin] = useState<"midnight" | "daylight">(() => {
-    const saved = readPreference("pm-orch-skin");
-    return saved === "daylight" ? "daylight" : "midnight";
-  });
+  const [skin, setSkin] = useState(readSkin);
   const [auth, setAuth] = useState<AuthStatusResponse | null>(null);
   const [error, setError] = useState("");
   const startup = useRef<ReturnType<typeof initializeAuth> | null>(null);
-  const toggleSkin = () => setSkin(prev => prev === "midnight" ? "daylight" : "midnight");
-
-  useLayoutEffect(() => {
-    document.documentElement.setAttribute("data-skin", skin);
-    savePreference("pm-orch-skin", skin);
-  }, [skin]);
+  useLayoutEffect(() => applySkin(skin), [skin]);
 
   useEffect(() => {
     let active = true;
@@ -128,13 +121,13 @@ export function App() {
   if (!auth) return <main className="token-page">
     {error ? <button onClick={() => window.location.reload()}>{error}，点击重试</button> : "正在连接…"}
   </main>;
-  if (!auth.authenticated) return <TokenGate initialError={error} onLogin={setAuth} onToggleSkin={toggleSkin} skin={skin} />;
-  return <Dashboard skin={skin} onToggleSkin={toggleSkin} onLogout={auth.auth_required ? logout : undefined} />;
+  if (!auth.authenticated) return <TokenGate initialError={error} onLogin={setAuth} onSkinChange={setSkin} skin={skin} />;
+  return <Dashboard skin={skin} onSkinChange={setSkin} onLogout={auth.auth_required ? logout : undefined} />;
 }
 
-function Dashboard({ skin, onToggleSkin, onLogout }: {
-  skin: "midnight" | "daylight";
-  onToggleSkin: () => void;
+function Dashboard({ skin, onSkinChange, onLogout }: {
+  skin: Skin;
+  onSkinChange: (skin: Skin) => void;
   onLogout?: () => void;
 }) {
   const [config, setConfig] = useState<ConfigResponse | null>(null);
@@ -144,6 +137,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   // Keep the first reply in intelligent mode while the sidebar catches up with creation.
   const [createdPrimaryId, setCreatedPrimaryId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
+  const [searchHit, setSearchHit] = useState<MessageHit | null>(null);
   const [activeView, setActiveView] = useState<ActiveView>("chat");
   const [activeBotId, setActiveBotId] = useState<string>("pm");
   const [statusFilter, setStatusFilter] = useState<string>("all");
@@ -151,6 +145,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const selectedCreatedAt = detail?.created_at || projects.find(p => p.project_id === selectedProjectId)?.created_at;
 
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [inspectedMember, setInspectedMember] = useState("");
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [compact, setCompact] = useState(() => window.matchMedia("(max-width: 820px)").matches);
   const [overlay, setOverlay] = useState(() => window.matchMedia("(max-width: 1219px)").matches);
@@ -212,9 +207,10 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
   const generation = useRef(0);
   const sync = useRef<ReturnType<typeof projectSync> | null>(null);
   const listVersion = useRef(0);
+  const listWorkspace = useRef<string | undefined>(undefined);
   const reloadProjects = useMemo(() => coalesceReads(async () => {
     const version = listVersion.current;
-    const list = await listProjects();
+    const list = await listProjects(listWorkspace.current);
     if (version === listVersion.current) {
       setProjects(list);
       setCreatedPrimaryId(null);
@@ -226,7 +222,22 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
     void reloadProjects().catch(() => setListError("会话列表同步失败，请刷新列表"));
   }, [reloadProjects]);
 
-  const selectProject = useCallback((projectId: string | null, view: "chat" | "board" = "chat") => {
+  const backgroundWork = projects.some(p => p.running && p.project_id !== selectedProjectId);
+  useEffect(() => {
+    if (!config?.workspace || switchDisabled) return;
+    // The selected conversation already has SSE. Reconcile other jobs only
+    // while they are active, and catch up on work started in another tab.
+    const refreshVisible = () => { if (!document.hidden) refreshList(); };
+    const timer = backgroundWork ? window.setInterval(refreshVisible, 6000) : undefined;
+    document.addEventListener("visibilitychange", refreshVisible);
+    return () => {
+      document.removeEventListener("visibilitychange", refreshVisible);
+      window.clearInterval(timer);
+    };
+  }, [backgroundWork, config?.workspace, switchDisabled, refreshList]);
+
+  const selectProject = useCallback((projectId: string | null, view: "chat" | "board" = "chat", hit?: MessageHit) => {
+    setSearchHit(hit ?? null);
     if (projectId !== selectedProjectId) {
       // Ignore late responses from the previous session, including on return home.
       generation.current++;
@@ -235,6 +246,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       setStreamConnected(false);
       setActionBusy(false);
       setDetail(null);
+      setInspectedMember("");
       setSelectedProjectId(projectId);
       setStatusFilter("all");
       setErrorMessage("");
@@ -274,6 +286,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       reloadProjects(),
     ]);
     if (version !== generation.current) return [];
+    listWorkspace.current = cfg.workspace;
     setConfig(cfg);
     setRoles(roleList);
     if (expected && expected !== cfg.workspace) throw new Error("工作区已在别处切换，请刷新后重试。");
@@ -299,6 +312,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
       const cfg = await switchWorkspace(path, create, existing);
       generation.current++;
       listVersion.current++;
+      listWorkspace.current = cfg.workspace;
       selectProject(null);
       setConfig(cfg);
       setProjects([]);
@@ -482,7 +496,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         detail={detail}
         activeView={resolvedView}
         activeBotId={activeBotId}
-        onSelectProject={(id, view) => selectProject(id, view ?? (resolvedView === "board" ? "board" : "chat"))}
+        onSelectProject={(id, view, hit) => selectProject(id, view ?? (resolvedView === "board" ? "board" : "chat"), hit)}
         onGoHome={() => selectProject(null)}
         onSelectBot={(id) => {
           setActiveBotId(id);
@@ -491,7 +505,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
         onSelectView={openView}
         onOpenNewDialog={(path, demo) => setNewSession({ path, demo })}
         onSessionChange={handleSessionChange}
-        onToggleSkin={onToggleSkin}
+        onSkinChange={onSkinChange}
         onLogout={onLogout}
         onCloseMobile={() => setMobileSidebarOpen(false)}
       />
@@ -530,6 +544,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           <>
             {/* Keep the PM draft and attachments only for the lifetime of this session. */}
             <ChatStage
+              roles={roles}
+              searchHit={searchHit}
+              onClearSearch={() => setSearchHit(null)}
               hidden={resolvedView !== "chat"}
               backgroundQueue={resolvedView === "board"}
               primaryId={createdPrimaryId ?? primary?.project_id}
@@ -551,6 +568,7 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
               onConfigureEngines={() => setSettingsOpen(true)}
               onOpenMobileSidebar={openSidebar}
               onToggleDrawer={() => setDrawerOpen((prev) => !prev)}
+              onInspectMember={id => { setInspectedMember(id); setDrawerOpen(true); }}
               onOpenNewDialog={() => setNewSession({})}
               onRefresh={() => void refreshAll()}
               onEarlier={async () => { await sync.current?.loadEarlier("messages"); }}
@@ -610,6 +628,9 @@ function Dashboard({ skin, onToggleSkin, onLogout }: {
           detail={detail}
           features={config?.features}
           activeBotId={activeBotId}
+          inspectedMember={inspectedMember}
+          onInspectMember={setInspectedMember}
+          connected={streamConnected}
           onClose={() => setDrawerOpen(false)}
           onSelectBot={(id) => { setActiveBotId(id); if (overlay) setDrawerOpen(false); }}
         />

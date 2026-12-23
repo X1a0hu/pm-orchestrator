@@ -4,12 +4,13 @@
 
 <h1 align="center">PM Orchestrator</h1>
 
-<p align="center">在同一个主会话里提问、规划和跟进交付。PM 按需请成员协作，改哪些文件由你确认。</p>
+<p align="center">在同一个主会话里提问、规划和跟进交付。用 @ 邀请多位成员并行分析，PM 汇总建议，改哪些文件由你确认。</p>
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#接入自己的项目">接入项目</a> ·
   <a href="docs/assistant.md">主助手</a> ·
+  <a href="docs/gemini.md">Gemini 协作</a> ·
   <a href="docs/workbench.md">工作台</a> ·
   <a href="docs/development.md">开发指南</a>
 </p>
@@ -51,6 +52,18 @@ pm-orchestrator serve --workspace ../pm-demo
 
 进入 **智能看板**，选中一位成员查看任务交接，再打开 **证据与审批** 核对验收依据。默认看板显示已完成的任务数。要查看截图中的工单统计，可在 **引擎与 API → 模块开关** 启用工单系统。
 
+## 邀请多位成员一起讨论
+
+连接真实引擎后，在 PM 输入框里输入 `@` 或点击 **点名**。选中 **界面设计师** 和 **系统架构师**，然后发送一个问题。
+
+> 保存按钮怎样防止重复提交，同时支持键盘操作？
+
+问题下方会显示两位成员的进度。展开一行查看建议，点 **追问** 可以继续请这位成员分析。PM 会把各方意见汇总成一条回复。每轮可选 1 到 3 人，也能让 PM 自己决定，或只让 PM 回答。讨论和规划全程只读。
+
+想让不同模型分别给出意见，可以在点名窗口给一位顾问指定 [Gemini](docs/gemini.md)，让另一位沿用 Codex。下图用示例数据展示 **经典蓝** 外观下的双人咨询。
+
+![同一问题下，Gemini 界面设计师与 Codex 系统架构师分别提出建议，PM 在下方汇总。](docs/images/consultation-classic.png)
+
 ## 接入自己的项目
 
 1. 在 **引擎与 API** 中检查已登录的本机 Codex、Antigravity，或配置 OpenAI 兼容 API。可以为不同角色指定不同的引擎和模型。使用环境文件时，按 [配置模板](.env.example) 填写密钥和模型，启动服务时可用 `--env-file` 指定文件。
@@ -71,6 +84,9 @@ pm-orchestrator serve --workspace ../pm-demo
 | --- | --- |
 | 配置引擎、访问令牌、工作区和并发上限 | [工作台设置](docs/workbench.md#引擎与凭据) |
 | 在同一个会话接着做、限制每轮咨询人数 | [主助手与派工预览](docs/assistant.md) |
+| 用 Antigravity 或 Google AI Studio 接入 Gemini，与 Codex 分工 | [Gemini 协作](docs/gemini.md) |
+| 按 Ctrl + K 或 ⌘ + K 查找其他会话中的原话 | [跨会话搜索消息](docs/message-search.md) |
+| 筛选进行中的会话、切换经典蓝或跟随系统 | [工作台外观与会话](docs/workbench.md#外观和会话筛选) |
 | 让 PM 按任务选择模型和思考强度 | [任务档位与模型路由](docs/routing.md) |
 | 查看调用次数、Token、缓存命中和本机会话复用 | [模型用量与缓存](docs/usage.md) |
 | 翻阅早期对话、按页获取事件和订阅新消息 | [长会话与历史翻页](docs/history.md) |
@@ -83,4 +99,4 @@ pm-orchestrator serve --workspace ../pm-demo
 | 新增角色、理解派工流程、运行测试 | [开发指南](docs/development.md) |
 | 了解特定 Trip 工作区的发布条件与回滚 | [Trip 自动交付](docs/trip-delivery.md) |
 
-项目灵感来自 [GenAI Agents](https://github.com/NirDiamant/GenAI_Agents) 的 `project_manager_assistant_agent`。
+项目灵感来自 [GenAI Agents](https://github.com/NirDiamant/GenAI_Agents) 的 `project_manager_assistant_agent`。点名、并行回复卡片、会话搜索和经典蓝外观的交互设计参考了 [DoroBot](https://github.com/IwannaYuJie/dorobot)。

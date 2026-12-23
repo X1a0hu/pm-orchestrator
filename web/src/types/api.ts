@@ -534,13 +534,15 @@ export interface HarnessStatus {
   detail: string;
 }
 export interface CustomAPIPreset {
-  id: "deepseek" | "openrouter" | "siliconflow" | "openai" | "custom";
+  id: "deepseek" | "gemini" | "openrouter" | "siliconflow" | "openai" | "custom";
   display_name: string;
   base_url: string | null;
   default_model: string;
+  suggested_models?: string[];
 }
 export interface CustomAPIConfigView {
   configured: boolean;
+  stored_key: boolean;
   preset: CustomAPIPreset["id"];
   base_url: string | null;
   model: string;
@@ -561,7 +563,7 @@ export interface HarnessLogin {
   url?: string;
   device_code?: string;
 }
-export type UpdateCustomAPIPayload = Partial<Omit<CustomAPIConfigView, "configured" | "masked_api_key">> & {
+export type UpdateCustomAPIPayload = Partial<Omit<CustomAPIConfigView, "configured" | "stored_key" | "masked_api_key">> & {
   api_key?: string;
 };
 
@@ -598,6 +600,10 @@ export type MemoryEdit = Partial<Omit<MemoryEntry, "status" | "updated_by" | "up
 
 export interface ProjectSummary {
   is_primary?: boolean;
+  has_plan?: boolean;
+  running?: boolean;
+  executing?: boolean;
+  discussing?: boolean;
   title: string;
   session_state: "active" | "archived" | "trashed";
   harness_config: ProjectHarnessConfig;
@@ -628,8 +634,10 @@ export interface AwaitingInput {
 
 export type DialogMode = "chat" | "plan" | "assistant";
 export type Attachment = { name: string; mime: string; data: string };
+// Omitted = PM decides, [] = PM only, names = exactly those advisors on this turn.
+export type Consultation = {consultants?: string[]};
 export type Turn = { text: string; attachments: Attachment[] } & (
-  {mode: "chat" | "assistant"; auto_execute?: never} | {mode: "plan"; auto_execute?: true}
+  ({mode: DialogMode; auto_execute?: never} & Consultation) | {mode: "plan"; auto_execute: true; consultants?: never}
 );
 export interface DispatchPreview {
   proposal: Pick<RequirementBrief, "summary" | "change_intent" | "risk_signals" | "selected_members" | "acceptance_criteria">;
@@ -648,9 +656,9 @@ export interface ExtraRework {
   attempts: number;
   note?: string;
 }
-export type QueuedTurn = {queued_id: string; text: string; mode: DialogMode; paused: boolean};
+export type QueuedTurn = Consultation & {queued_id: string; text: string; mode: DialogMode; paused: boolean};
 export type QueueAction = {workspace: string; created_at: string; queued_id: string} & (
-  {queue_action: "add"; mode: DialogMode; text: string} | {queue_action: "send"; automatic: boolean} |
+  ({queue_action: "add"; mode: DialogMode; text: string} & Consultation) | {queue_action: "send"; automatic: boolean} |
   {queue_action: "cancel" | "pause"}
 );
 export type DialogAction = Turn | QueueAction | { plan: DraftPlan; rework_limit?: number } |
@@ -762,7 +770,7 @@ export interface ConfigResponse {
   demo_scenarios: DemoScenarioMeta[];
 }
 
-export interface CreateProjectPayload {
+export interface CreateProjectPayload extends Consultation {
   primary_workspace?: string;
   workflow?: DialogMode;
   auto_execute?: true;

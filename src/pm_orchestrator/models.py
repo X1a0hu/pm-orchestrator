@@ -6,9 +6,9 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PrivateAttr, field_validator, model_validator
 
 
 def utc_now_iso() -> str:
@@ -32,6 +32,19 @@ ReasoningEffort = Literal["none", "minimal", "low", "medium", "high", "xhigh", "
 ServiceTier = Literal["default", "priority"]
 RoutingTier = Literal["fast", "balanced", "deep"]
 RouteSource = Literal["instance", "role", "tier", "default"]
+
+
+def _distinct_consultants(roles: list[str]) -> list[str]:
+    if len(set(roles)) != len(roles) or any(
+        r == "pm" or r.startswith("consult:") or r != r.strip() or not r.isprintable() for r in roles
+    ):
+        raise ValueError("请指定不同的顾问角色，PM 始终参与汇总")
+    return roles
+
+
+# None lets the PM decide. An explicit empty selection means PM only for this turn.
+Consultants = Annotated[list[Annotated[str, Field(min_length=1, max_length=128)]],
+                        Field(max_length=3), AfterValidator(_distinct_consultants)]
 
 
 class ModelIdentity(StrictModel):
@@ -115,7 +128,8 @@ class HarnessStatus(StrictModel):
 
 class CustomAPIConfigView(StrictModel):
     configured: bool
-    preset: Literal["deepseek", "openrouter", "siliconflow", "openai", "custom"] = "custom"
+    stored_key: bool = False
+    preset: Literal["deepseek", "gemini", "openrouter", "siliconflow", "openai", "custom"] = "custom"
     base_url: str | None = None
     model: str = "deepseek-chat"
     masked_api_key: str = ""
@@ -786,6 +800,10 @@ class MemorySource(StrictModel):
 
 class ProjectSummary(StrictModel):
     is_primary: bool = False
+    has_plan: bool = False
+    running: bool = False
+    executing: bool = False
+    discussing: bool = False
     title: str = ""
     session_state: SessionState = "active"
     harness_config: ProjectHarnessConfig = Field(default_factory=ProjectHarnessConfig)
@@ -820,6 +838,7 @@ class QueuedTurn(StrictModel):
     queued_id: str = Field(pattern=r'^[A-Za-z0-9_-]{16,96}$')
     mode: Literal['chat', 'plan', 'assistant']
     text: str = Field(min_length=1, max_length=32000)
+    consultants: Consultants | None = Field(default=None, exclude_if=lambda value: value is None)
     paused: bool = False
 
 

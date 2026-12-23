@@ -175,10 +175,12 @@ class PMOrchestrator:
     def _check_members(self, brief: m.RequirementBrief, members: list[m.RoleAssignment]) -> bool:
         missing = {a.role_id: a.deliverable_owner_for or _criterion_ids(brief)
                    for a in members if not self.registry.has(a.role_id)}
-        if not missing and len({a.instance_id for a in members}) == len(members):
+        reserved = any(a.instance_id.startswith('consult:') or a.role_id.startswith('consult:') for a in members)
+        if not missing and not reserved and len({a.instance_id for a in members}) == len(members):
             return True
         self._event(brief.project_id, "team.blocked", missing_roles=missing,
-                    reason="角色未安装或成员实例 ID 重复", criteria_ids=_criterion_ids(brief))
+                    reason="consult: 前缀仅用于只读咨询" if reserved else "角色未安装或成员实例 ID 重复",
+                    criteria_ids=_criterion_ids(brief))
         self.store.update_project_status(brief.project_id, status="blocked", code_accepted=False)
         return False
 

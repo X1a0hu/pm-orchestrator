@@ -160,6 +160,24 @@ def _json(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=lambda item: item.model_dump(mode="json"))
 
 
+def _tool_call_message(call: ToolCallRequest) -> dict[str, Any]:
+    payload = {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": _json(call.arguments)}}
+    if call.thought_signature:
+        payload["extra_content"] = {"google": {"thought_signature": call.thought_signature}}
+    return payload
+
+
+def _report_transcript(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    # The report is a new request. Do not serialize transport metadata into its prompt.
+    transcript = []
+    for message in messages:
+        if "tool_calls" in message:
+            calls = [{k: call[k] for k in ("id", "type", "function")} for call in message["tool_calls"]]
+            message = {**message, "tool_calls": calls}
+        transcript.append(message)
+    return transcript
+
+
 def _messages(role: RoleManifest | None, instruction: str, **context: Any) -> list[dict[str, Any]]:
     persona = role.entrypoint if role else "你是项目经理，负责立项、契约协作与基于证据的审校。"
     return [
@@ -288,9 +306,8 @@ class AgentRunner:
             batch = response.tool_calls[:calls]
             if not batch:
                 break
-            messages.append({"role": "assistant", "content": response.content or None, "tool_calls": [
-                {"id": c.id, "type": "function", "function": {"name": c.name, "arguments": _json(c.arguments)}}
-                for c in batch]})
+            messages.append({"role": "assistant", "content": response.content or None,
+                             "tool_calls": [_tool_call_message(call) for call in batch]})
             for call in batch:
                 calls -= 1
                 try:
@@ -546,10 +563,7 @@ class AgentRunner:
             messages.append(assistant)
             if not response.tool_calls:
                 break
-            assistant["tool_calls"] = [
-                {"id": call.id, "type": "function", "function": {"name": call.name, "arguments": _json(call.arguments)}}
-                for call in response.tool_calls
-            ]
+            assistant["tool_calls"] = [_tool_call_message(call) for call in response.tool_calls]
             for call in response.tool_calls:
                 if call.name == "run_command" and self._defer_verification(
                         work_order, role, phase, allowed, call.arguments.get("command"),
@@ -594,7 +608,7 @@ class AgentRunner:
         report = self.llm.complete_json(_messages(
             role, "按工单验收项汇报，区分完成项和阻塞。核对工具的实际返回，仅申领已覆盖的 criteria_ids。"
             "若负责验证，说明实际运行的用例及预期与实际结果，未验证的项不能报告通过。" + _REPORT_GUIDANCE,
-            work_order=work_order, transcript=messages[2:], changed_files=changed_files,
+            work_order=work_order, transcript=_report_transcript(messages[2:]), changed_files=changed_files,
             result_snapshot=result_snapshot, last_observed_snapshot=observed_snapshot, commands=commands, **requirements,
             policy_issues=policy_issues,
         ), _ExecutionReport, model=_bound_model(role))

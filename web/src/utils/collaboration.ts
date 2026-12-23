@@ -25,7 +25,11 @@ const consultant = (id: string) => id.startsWith("consult:") ? id : "consult:" +
 // The board and the member view expose the same public excerpts. Raw failures and
 // model activity can contain private context and are never a fallback for a reply.
 export function consultationText(event: ProjectEvent) {
-  if (event.event_type === "consult.failed") return "未收到有效建议。";
+  if (event.event_type === "consult.failed") {
+    if (event.payload.reason === "rate_limit") return "服务商限流，请稍后再试。";
+    if (event.payload.reason === "timeout") return "等待回复超时。";
+    return "未收到有效建议。";
+  }
   if (event.event_type !== "consult.started" && event.event_type !== "consult.completed") return "";
   if (event.payload.excerpt_omitted === "attachments") return "本轮含附件，未保存咨询摘录。";
   return text(event.payload.excerpt) || "这条记录没有保存正文。";
@@ -59,6 +63,7 @@ export function collaboration(detail: ProjectDetailResponse) {
   const reviewing = new Map<string, string[]>();
   const busy = new Map<string, string>();
   const records: Exchange[] = [];
+  let userRequested = false;
 
   function add(event: ProjectEvent, from: string, to: string | undefined, group: Group,
     action: string, body: string, issue = false) {
@@ -75,6 +80,12 @@ export function collaboration(detail: ProjectDetailResponse) {
     const orderId = text(p.order_id);
     const goal = orders.get(orderId)?.goal ?? "";
     switch (e.event_type) {
+      case "conversation.started":
+        userRequested = false;
+        break;
+      case "conversation.consulting":
+        userRequested = p.requested_by === "user";
+        break;
       case "consult.started":
       case "consult.completed":
       case "consult.failed": {
@@ -84,8 +95,8 @@ export function collaboration(detail: ProjectDetailResponse) {
         const failed = e.event_type === "consult.failed";
         if (start) busy.set(id, "咨询中");
         else busy.delete(id);
-        add(e, start ? "pm" : id, start ? id : "pm", "咨询", start ? "发起咨询" : failed ? "咨询失败" : "回复建议",
-          consultationText(e), failed);
+        const action = start ? (userRequested ? "转交点名问题" : "发起咨询") : failed ? "咨询失败" : "回复建议";
+        add(e, start ? "pm" : id, start ? id : "pm", "咨询", action, consultationText(e), failed);
         break;
       }
       case "proposal.requested":

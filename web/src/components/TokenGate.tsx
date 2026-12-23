@@ -1,17 +1,19 @@
 import { useState, type FormEvent } from "react";
 import { ApiError, loginWithToken } from "../api/client";
 import type { AuthStatusResponse } from "../types/api";
-import { ArrowRight, Eye, EyeOff, KeyRound, Moon, Sun } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, KeyRound } from "lucide-react";
+import type { Skin } from "../utils/skin";
+import { SkinPicker } from "./SkinPicker";
 import { TeamPortrait } from "./BotAvatar";
 
 interface TokenGateProps {
-  skin: "midnight" | "daylight";
+  skin: Skin;
   initialError: string;
   onLogin: (status: AuthStatusResponse) => void;
-  onToggleSkin: () => void;
+  onSkinChange: (skin: Skin) => void;
 }
 
-export function TokenGate({ initialError, onLogin, onToggleSkin, skin }: TokenGateProps) {
+export function TokenGate({ initialError, onLogin, onSkinChange, skin }: TokenGateProps) {
   const [visible, setVisible] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(initialError);
@@ -36,9 +38,7 @@ export function TokenGate({ initialError, onLogin, onToggleSkin, skin }: TokenGa
       <header className="gate-top">
         <img src="/icon.svg?v=306ff00b7d" width="23" height="23" alt="" />
         PM Orchestrator
-        <button type="button" className="icon-btn" title="切换主题" aria-label="切换主题" onClick={onToggleSkin}>
-          {skin === "midnight" ? <Sun size={18}/> : <Moon size={18}/>}
-        </button>
+        <SkinPicker skin={skin} onChange={onSkinChange}/>
       </header>
       <form className="token-card" method="post" onSubmit={submit}>
         <TeamPortrait/>

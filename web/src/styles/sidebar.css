@@ -365,9 +365,9 @@
   }
 }
 
-.session-heading { display: flex; align-items: center; gap: 4px; }
-.session-heading .roster-group-head { flex: 1; }
-.session-attention, .session-tree .session-filter {
+.session-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
+.session-heading .roster-group-head { flex: 1 0 84px; }
+.session-attention, .session-running, .session-tree .session-filter {
   flex: none;
   margin-left: auto;
   font-size: 11px;
@@ -377,13 +377,18 @@
 .session-tree .session-filter {
   min-height: 28px;
   border-radius: 7px;
-  padding: 0 9px;
+  padding: 0 6px;
   margin-right: 2px;
   font-size: 12px;
 }
 .session-tree .session-filter:hover, .session-tree .session-filter[aria-pressed="true"] {
   background: var(--color-warning-soft);
 }
+.session-running, .session-tree .session-filter-running { color: var(--color-accent-text); }
+.session-tree .session-filter-running:hover, .session-tree .session-filter-running[aria-pressed="true"] {
+  background: var(--color-accent-soft);
+}
+.session-busy-dot { display: inline-block; margin-right: 4px; width: 6px; height: 6px; border-radius: 50%; background: var(--color-accent); }
 .session-filter[aria-pressed="true"] { box-shadow: inset 0 0 0 1px currentColor; }
 .session-tree button:disabled { cursor: default; }
 .session-tree .roster-group-head:disabled:hover { background: transparent; }

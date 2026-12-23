@@ -25,6 +25,8 @@ from uuid import uuid4
 import yaml
 from pydantic import Field
 from fastapi import FastAPI, Header, HTTPException, Query, Request, Response
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -40,7 +42,7 @@ from pm_orchestrator.features import FeatureController, FeatureSettings
 from pm_orchestrator.harness_login import HarnessLogins, LoginRequest
 from pm_orchestrator.harness_rpc import DiscussionSessions, HarnessInterrupted, HarnessTimeout
 from pm_orchestrator.harnesses import (
-    CODEX_EFFORT_CAPS, CUSTOM_API_PRESETS, CustomAPIConfigStore, RoutingAgentRunner, list_harness_models,
+    CODEX_EFFORT_CAPS, CUSTOM_API_PRESETS, CustomAPIConfigStore, RoutingAgentRunner, gemini_catalog, list_harness_models,
     Sub2APICatalog, check_engine, check_review_sandbox, codex_catalog, codex_sandbox, probe_antigravity, probe_codex,
 )
 from pm_orchestrator.cli import DEMO_REQUESTS, DemoRunner
@@ -70,6 +72,13 @@ class SwitchWorkspace(m.StrictModel):
     existing_only: bool = False
 
 
+class MessageSearch(m.StrictModel):
+    workspace: str = Field(min_length=1)
+    query: str = Field(min_length=1, max_length=128)
+    before: int | None = Field(default=None, ge=1, lt=2**53, strict=True)
+    limit: int = Field(default=12, ge=1, le=20, strict=True)
+
+
 class PrimarySession(m.StrictModel):
     workspace: str
     project_id: str = Field(min_length=1)
@@ -81,7 +90,7 @@ class UpdateCustomAPI(m.StrictModel):
     preset: str | None = None
     base_url: str | None = None
     model: str | None = None
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False)
     timeout_seconds: float | None = None
 
 
@@ -91,6 +100,7 @@ class Deliver(m.StrictModel):
 
 class CreateProject(m.StrictModel):
     primary_workspace: str | None = None
+    consultants: m.Consultants | None = None
     auto_execute: bool = Field(default=False, strict=True)
     workflow: Literal['chat', 'plan', 'assistant'] = 'plan'
     attachments: list[conversation.Attachment] = Field(default_factory=list, max_length=3)
@@ -179,6 +189,7 @@ class Approval(m.StrictModel):
 
 class QueueAction(m.StrictModel):
     queue_action: Literal['add', 'cancel', 'pause', 'send']
+    consultants: m.Consultants | None = None
     workspace: str
     created_at: str
     queued_id: str = Field(pattern=r'^[A-Za-z0-9_-]{16,96}$')
@@ -241,8 +252,9 @@ def _public_detail(detail: m.ProjectDetailResponse) -> m.ProjectDetailResponse:
                 keep_from = min(keep_from, marker.seq)
         visible = []
         for event in detail.events:
-            if event.seq < keep_from and (event.event_type.startswith('conversation.')
-                                          or event.event_type in {'harness.activity', 'queue.changed'}):
+            # Keep the link from a user message to its public consultation excerpts.
+            routine = event.event_type.startswith('conversation.') and event.event_type != 'conversation.consulting'
+            if event.seq < keep_from and (routine or event.event_type in {'harness.activity', 'queue.changed'}):
                 window.event_offset = event.seq
             else:
                 visible.append(event)
@@ -303,10 +315,21 @@ class ProjectJobs:
         self.guard = Lock()
         self.running_projects: dict[str, dict[str, Event]] = {}
 
+    @staticmethod
+    def _flags(tasks):
+        return {'running': bool(tasks), 'executing': 'execution' in tasks, 'discussing': 'discussion' in tasks}
+
     def activity(self, pid):
         with self.guard:
-            tasks = self.running_projects.get(pid, {})
-            return dict(running=bool(tasks), executing='execution' in tasks, discussing='discussion' in tasks)
+            return self._flags(self.running_projects.get(pid, {}))
+
+    def summaries(self, root, include_inactive):
+        # Read the database outside the jobs lock. The sidebar needs only the
+        # two live indicators, never a new event stream for each background job.
+        summaries = self.store.list_projects(include_inactive=include_inactive, workspace=str(root))
+        with self.guard:
+            active = {pid: self._flags(tasks) for pid, tasks in self.running_projects.items()}
+        return [p.model_copy(update=active[p.project_id]) if p.project_id in active else p for p in summaries]
 
     def detail(self, pid, history_limit=None):
         flags = self.activity(pid)
@@ -551,6 +574,16 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     async def workspace_error(request: Request, exc: WorkspacePathError):
         return JSONResponse({'detail': str(exc)}, status_code=403 if exc.forbidden else 400)
 
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError):
+        # FastAPI includes rejected input in 422 responses by default. These
+        # two forms can contain an entire key or a private search phrase.
+        hint = {'/api/harnesses/custom-api': '请核对接口地址、模型与密钥的格式',
+                '/api/workspace/messages/search': '请核对搜索关键词、工作区和分页参数'}.get(request.url.path)
+        if hint:
+            return JSONResponse({'detail': hint}, status_code=422, headers={'Cache-Control': 'no-store'})
+        return await request_validation_exception_handler(request, exc)
+
     def authenticated(request: Request) -> bool:
         if expected_token is None:
             return True
@@ -613,8 +646,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         root, _, jobs = active
         view = custom_api_store.view(root)
         names = {'deepseek': 'DeepSeek', 'openrouter': 'OpenRouter', 'siliconflow': '硅基流动 SiliconFlow',
-                 'openai': 'OpenAI 官方', 'custom': '自定义兼容网关'}
-        api = m.HarnessStatus(backend='custom_api', display_name='自定义兼容接口', available=True,
+                 'gemini': 'Gemini', 'openai': 'OpenAI 官方', 'custom': '自定义兼容网关'}
+        label = 'Gemini · 兼容接口' if view.preset == 'gemini' else '自定义兼容接口'
+        api = m.HarnessStatus(backend='custom_api', display_name=label, available=True,
             authenticated=view.configured, default_model=view.model,
             detail='已配置（未联网验证）' if view.configured else '请配置 API Key')
         return {'harnesses': [probe_codex(), probe_antigravity(), api], 'custom_api': view,
@@ -666,7 +700,10 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         try:
             if backend == m.HarnessBackend.CODEX:
                 return codex_catalog(sub2api_catalog.refresh())
-            return {'models': list_harness_models(backend, config)}
+            names = list_harness_models(backend, config)
+            if config and (catalog := gemini_catalog(config, names)):
+                return catalog
+            return {'models': names}
         except Exception as exc:
             # Provider errors and CLI stderr may include private connection details.
             raise HTTPException(502, '模型列表暂不可用') from exc
@@ -693,13 +730,19 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     def update_custom_api(body: UpdateCustomAPI):
         try:
             with guard:
-                custom_api_store.update(**body.model_dump())
+                custom_api_store.update(**body.model_dump(exclude_unset=True))
         except (OrchestratorError, ValueError) as exc:
             raise HTTPException(400, str(exc)) from exc
         return harnesses()
 
+    def check_consultants(registry, config, consultants):
+        if issue := conversation.consultation_issue(registry, config, consultants):
+            raise HTTPException(409, issue)
+
     def project_action(store, target, mode, scenario, harness_cfg, action, *, pid, auto_execute=False, lane='execution', follow_up=False,
-                       authorized_scope=None, review_backends=None):
+                       authorized_scope=None, review_backends=None, consultants=None):
+        if consultants is not None and (mode != 'live' or auto_execute):
+            raise HTTPException(400, '点名咨询只用于真实对话或规划，不能自动开工')
         can_deliver = delivery.enabled(delivery_config, target, mode)
         if auto_execute and not can_deliver:
             raise HTTPException(403, '该工作区未授权自动交付')
@@ -716,6 +759,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         role_root = target if mode == 'live' else target.parents[2]
         active_features = feature_controller.settings if mode == 'live' else FeatureSettings.full()
         registry = workspace_roles(role_root, include_disabled=mode == 'demo')
+        check_consultants(registry, harness_cfg, consultants)
 
         def emit(event):
             if event.event_type == 'harness.activity':
@@ -859,6 +903,22 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             raise HTTPException(400, '无法打开工作区数据库，仍在原工作区。') from exc
         return public_config(context, history)
 
+    @app.post('/api/workspace/messages/search')
+    def search_messages(body: MessageSearch, response: Response):
+        context = active
+        if body.workspace != str(context.root):
+            raise HTTPException(409, '工作区已切换，请刷新后重试')
+        if not (query := body.query.strip()):
+            raise HTTPException(422, '请输入要查找的消息内容')
+        # A fixed database can be shared across workspaces. In that case,
+        # only include sessions explicitly bound to this directory.
+        page = context.jobs.store.search_messages(query, before=body.before, limit=body.limit,
+            target=body.workspace if db_path is not None else None)
+        if active is not context:
+            raise HTTPException(409, '工作区已切换，请刷新后重试')
+        response.headers['Cache-Control'] = 'no-store'
+        return {'workspace': body.workspace, **page}
+
     @app.put('/api/workspace/primary-session')
     def primary_session(body: PrimarySession):
         root, _, jobs = active
@@ -888,9 +948,11 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return {'roles': registry.list_roles()}
 
     @app.get('/api/projects')
-    def projects(include_inactive: bool = False):
+    def projects(include_inactive: bool = False, workspace: str | None = None):
         root, _, jobs = active
-        return {'projects': jobs.store.list_projects(include_inactive=include_inactive, workspace=str(root))}
+        if workspace is not None and workspace != str(root):
+            raise HTTPException(409, '工作区已切换，请刷新后重试')
+        return {'projects': jobs.summaries(root, include_inactive)}
 
     @contextmanager
     def live_session(pid: str, body: MemorySession):
@@ -987,6 +1049,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     def create(body: CreateProject, response: Response, history_limit: HistoryLimit = None) -> m.ProjectDetailResponse:
         root, _, jobs = active
         store = jobs.store
+        if body.consultants is not None and (body.mode != 'live' or body.auto_execute):
+            raise HTTPException(400, '点名咨询只用于真实对话或规划，不能自动开工')
         if body.primary_workspace is not None:
             if (body.primary_workspace != str(root) or body.mode != 'live' or body.auto_execute
                     or body.workspace_path not in (None, str(root)) or body.create_workspace_if_missing):
@@ -1028,13 +1092,13 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             harness_cfg = body.harness_config or (store.harness_defaults(str(root)) if body.mode == 'live' else None) or m.ProjectHarnessConfig()
             def start(pm):
                 if body.mode == 'live':
-                    return conversation.discuss(pm, pid, conversation.Turn(text=request, mode=body.workflow,
+                    return conversation.discuss(pm, pid, conversation.Turn(text=request, mode=body.workflow, consultants=body.consultants,
                                                 attachments=body.attachments, auto_execute=body.auto_execute), body.change_intent)
                 return pm.start_project(request, project_id=pid, interactive=body.interactive,
                                         resume_created=True, change_intent=body.change_intent)
 
             action = project_action(store, target, body.mode, scenario, harness_cfg, start, pid=pid,
-                                    lane=lane, auto_execute=body.auto_execute)
+                                    lane=lane, auto_execute=body.auto_execute, consultants=body.consultants)
             try:
                 store.create_project(pid, request, '', mode=body.mode, demo_scenario=scenario, workspace_path=str(target),
                                      harness_config=harness_cfg, primary_workspace=body.primary_workspace)
@@ -1138,7 +1202,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return _public_detail(detail)
 
     def mutate(pid, sync, response, validate, action, *, history_limit, lane='execution', follow_up=False, approval=False,
-               on_admit=None, auto_execute=False, created_at=None):
+               on_admit=None, auto_execute=False, created_at=None, consultants=None):
         root, jobs, meta = lookup(pid, created_at)
         store = jobs.store
 
@@ -1157,7 +1221,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 raise HTTPException(409, str(exc)) from exc
             job = project_action(store, target, current['mode'], current['demo_scenario'],
                                  current['harness_config'], action, lane=lane, follow_up=follow_up,
-                                 authorized_scope=scope, pid=pid, auto_execute=auto_execute, review_backends=review_backends)
+                                 authorized_scope=scope, pid=pid, auto_execute=auto_execute, review_backends=review_backends,
+                                 consultants=consultants)
             if on_admit:
                 on_admit(store)
             return job
@@ -1208,7 +1273,9 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if body.queue_action == 'add':
                 if not body.text.strip() or conversation.is_review_resume(conversation.Turn(text=body.text)):
                     raise HTTPException(400, '只可排队普通文字消息，恢复或授权请单独操作')
-                item = m.QueuedTurn(queued_id=body.queued_id, mode=body.mode, text=body.text)
+                if body.consultants:
+                    check_consultants(workspace_roles(target), meta['harness_config'], body.consultants)
+                item = m.QueuedTurn(queued_id=body.queued_id, mode=body.mode, text=body.text, consultants=body.consultants)
             try:
                 if body.queue_action == 'pause':
                     jobs.store.pause_queue(project_id, created_at=body.created_at, queued_id=body.queued_id)
@@ -1227,7 +1294,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         item = queue[0]
         if item.paused and body.automatic:
             raise HTTPException(409, '排队消息已暂停，请手动继续')
-        turn = conversation.Turn(text=item.text, mode=item.mode)
+        turn = conversation.Turn(text=item.text, mode=item.mode, consultants=item.consultants)
         follow_up = turn_is_follow_up(jobs.store, project_id, item.mode)
 
         def validate(view, store):
@@ -1240,7 +1307,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return mutate(project_id, body.sync, response, validate,
                       lambda pm: conversation.discuss(pm, project_id, turn, follow_up=follow_up,
                                                       queued_id=item.queued_id, queue_automatic=body.automatic),
-                      history_limit=history_limit, follow_up=follow_up, lane='discussion')
+                      history_limit=history_limit, follow_up=follow_up, lane='discussion', consultants=item.consultants,
+                      created_at=body.created_at)
 
     @app.post('/api/projects/{project_id}/turn')
     def turn(project_id: str, body: conversation.Turn, response: Response,
@@ -1266,7 +1334,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                 return conversation.discuss(pm, project_id, body, follow_up=True)
             return conversation.discuss(pm, project_id, body)
         return mutate(project_id, body.sync, response, validate, respond, history_limit=history_limit, follow_up=follow_up,
-                      lane='execution' if body.auto_execute else 'discussion', auto_execute=body.auto_execute, created_at=created_at)
+                      lane='execution' if body.auto_execute else 'discussion', auto_execute=body.auto_execute, created_at=created_at,
+                      consultants=body.consultants)
 
     @app.post('/api/projects/{project_id}/deliver', responses={202: {'model': m.ProjectDetailResponse}})
     def deliver_project(project_id: str, body: Deliver, response: Response,

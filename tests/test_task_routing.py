@@ -11,7 +11,7 @@ from pm_orchestrator import cross_review, harnesses as h, models as m, recovery
 from pm_orchestrator.cli import DemoRunner
 from pm_orchestrator.concurrency import ConcurrencySettings
 from pm_orchestrator.features import FeatureSettings
-from pm_orchestrator.interfaces import LLMChatResponse, ToolCallRequest
+from pm_orchestrator.interfaces import LLMChatResponse, PolicyViolationError, ToolCallRequest
 from pm_orchestrator.orchestrator import create_orchestrator
 from pm_orchestrator.registry import RoleRegistry
 from pm_orchestrator.server import create_app
@@ -52,6 +52,17 @@ def test_role_and_instance_precede_tiers_and_unconfigured_falls_back():
 def test_pm_cannot_supply_engine_options_or_arbitrary_tiers(extra):
     with pytest.raises(ValidationError):
         m.RoleAssignment(role_id="implementer", instance_id="dev", rationale="edit", **extra)
+
+
+def test_an_execution_instance_cannot_select_a_read_only_consultant_route(tmp_path):
+    config = settings(role_bindings={"consult:ui": {"backend": "antigravity", "model": "advisor"}})
+    runner = h.RoutingAgentRunner(None, h.WorkspaceManager(tmp_path), config)
+    assignment = m.RoleAssignment(role_id="ui", instance_id="consult:ui", rationale="design")
+    assert runner._runner("p", assignment, usage_phase="consult").model == "advisor"
+    with pytest.raises(PolicyViolationError, match="只读咨询"):
+        runner._runner("p", assignment)
+    with pytest.raises(PolicyViolationError, match="只读咨询"):
+        runner._runner("p", assignment.model_copy(update={"role_id": "architect"}), usage_phase="consult")
 
 
 def test_saved_tiers_have_the_same_binding_validation_as_roles(tmp_path):

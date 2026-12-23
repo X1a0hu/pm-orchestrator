@@ -85,6 +85,19 @@ test("consultants are distinct from execution instances, and tools and private f
   assert.doesNotMatch(JSON.stringify(records), /private/);
 });
 
+test("the board distinguishes named consultations from PM invitations, including legacy turns", () => {
+  const {interactions} = collaboration(session([
+    event("conversation.consulting", "pm", {requested_by: "user"}),
+    event("consult.started", "ui"), event("consult.started", "qa"),
+    event("conversation.started", "pm"), event("consult.started", "ui"),
+    event("conversation.consulting", "pm", {requested_by: "pm"}), event("consult.started", "qa"),
+  ]));
+  assert.deepEqual(interactions.map(r => [r.from, r.to, r.action]), [
+    ["pm", "consult:qa", "发起咨询"], ["pm", "consult:ui", "发起咨询"],
+    ["pm", "consult:qa", "转交点名问题"], ["pm", "consult:ui", "转交点名问题"],
+  ]);
+});
+
 test("matches proposals, versioned reviews and retry deliveries once, without inventing legacy timestamps", () => {
   const detail = session([
     event("proposal.submitted","qa",{iteration:2,round:1}),

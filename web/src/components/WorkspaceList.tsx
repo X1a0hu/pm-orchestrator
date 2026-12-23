@@ -59,13 +59,14 @@ export function WorkspaceList({ workspace, activeCount, needle, navigation }: Pr
     return <div key={path} className="workspace-item">
       <div className={"workspace-row" + (current ? " is-current" : "")}>
         <button type="button" className="workspace-select" title={path} aria-current={current ? "location" : undefined}
-          aria-label={(current ? "当前工作区 " : "切换到工作区 ") + label + (count === null ? "，暂不可用" : "，" + count + " 个会话")}
           disabled={current || count === null || navigation.disabled} onClick={() => void open(path)}>
           <Icon size={16} aria-hidden/>
+          <span className="visually-hidden">{current ? "当前工作区" : "切换到工作区"}</span>
           <span className="workspace-name"><span>{name}</span>
             {duplicate && <small dir="rtl">{path.slice(0, -name.length)}</small>}
           </span>
           <span className="workspace-count">{navigation.switching === path ? "切换中…" : count ?? "暂不可用"}</span>
+          {count !== null && navigation.switching !== path && <span className="visually-hidden">个会话</span>}
         </button>
         {current ? <span className="workspace-mark"><Check size={15} aria-hidden/></span> :
           count && !matches.length ? <button type="button" className="icon-btn" aria-expanded={preview}

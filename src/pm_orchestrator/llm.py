@@ -54,6 +54,9 @@ class OpenAIConfig(StrictModel):
     def from_env(cls, env_file: Path | str | None = None, *,
                  fallback_file: Path | None = None) -> OpenAIConfig:
         # A server can host multiple app instances with independent workspace credentials.
+        if fallback_file and fallback_file != env_file and os.environ.get("OPENAI_API_KEY", "").strip():
+            # An inherited process key must not follow a different workspace's .env URL.
+            return cls.from_env(fallback_file)
         values = dotenv.dotenv_values(env_file if env_file is not None else Path.cwd() / '.env')
 
         def setting(name: str) -> str:
@@ -163,6 +166,14 @@ class OpenAICompatibleClient:
             call.counts, counters = _sdk_usage(response)
             return response, counters
 
+    def _observed_model(self, response) -> str:
+        raw = getattr(response, "model", None)
+        name = usage.label(raw, self.config.api_key)
+        if raw not in (None, ""):
+            # Malformed or credential-bearing identities must still block independent review.
+            observe_model(name or "unknown")
+        return name
+
     def complete_json(
         self, messages: list[dict[str, Any]], schema: type[TModel], *,
         model: str | None = None, temperature: float = 0.2, reasoning_effort: str | None = None,
@@ -190,7 +201,7 @@ class OpenAICompatibleClient:
                 del options["response_format"]
                 response, _ = self._create(messages=history, **options)
             checkpoint()
-            observe_model(getattr(response, "model", None))
+            self._observed_model(response)
             content = _message(response).content or ""
             try:
                 return _parse_json(content, schema)
@@ -213,7 +224,7 @@ class OpenAICompatibleClient:
             **({"tools": tools} if tools else {}),
         )
         checkpoint()
-        observe_model(getattr(response, "model", None))
+        observed = self._observed_model(response)
         message = _message(response)
         calls = []
         for call in getattr(message, "tool_calls", None) or []:
@@ -226,8 +237,14 @@ class OpenAICompatibleClient:
                 raise OrchestratorError(f"工具 {function.name} 的 arguments 不是有效 JSON：{exc}") from exc
             if not isinstance(args, dict):
                 raise OrchestratorError(f"工具 {function.name} 的 arguments 必须是 JSON 对象。")
-            calls.append(ToolCallRequest(id=call.id, name=function.name, arguments=args))
+            # Gemini requires the signature on the original call, including when only
+            # one of several parallel calls carries it. Never forward arbitrary extras.
+            extra = getattr(call, "extra_content", None)
+            google = extra.get("google") if isinstance(extra, dict) else None
+            signature = google.get("thought_signature") if isinstance(google, dict) else None
+            calls.append(ToolCallRequest(id=call.id, name=function.name, arguments=args,
+                thought_signature=signature if isinstance(signature, str) and signature else None))
         return LLMChatResponse(
-            content=message.content or "", tool_calls=calls, model=getattr(response, "model", "") or "",
+            content=message.content or "", tool_calls=calls, model=observed,
             usage=counters,
         )

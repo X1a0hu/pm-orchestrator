@@ -11,9 +11,10 @@ from contextvars import copy_context
 from typing import Literal
 from uuid import uuid4
 
+from openai import APIError, APITimeoutError, RateLimitError
 from pydantic import ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from pm_orchestrator import dispatch, memory as notes, models as m
+from pm_orchestrator import dispatch, memory as notes, models as m, usage
 from pm_orchestrator.agent_runner import _TASK_ROUTING, _messages, _role_catalog
 from pm_orchestrator.cancellation import Stopped, checkpoint
 from pm_orchestrator.features import FeatureSettings
@@ -50,13 +51,14 @@ class Turn(m.StrictModel):
     auto_execute: bool = Field(default=False, strict=True)
     text: str = Field(min_length=1, max_length=32000)
     mode: Literal["chat", "plan", "assistant"] = "chat"
+    consultants: m.Consultants | None = None
     attachments: list[Attachment] = Field(default_factory=list, max_length=3)
     sync: bool = False
 
 
 def is_review_resume(turn: Turn) -> bool:
     """Only an explicit, standalone instruction can leave the read-only chat lane."""
-    if turn.mode != "chat" or turn.attachments or len(turn.text) > 60:
+    if turn.mode != "chat" or turn.attachments or turn.consultants is not None or len(turn.text) > 60:
         return False
     return bool(re.fullmatch(
         r"(?:请|麻烦)?(?:你)?(?:先)?"
@@ -279,8 +281,71 @@ def _file_index(files, *, queries=None, budget=12000, limit=500):
     return result
 
 
+def consultation_issue(registry, config: m.ProjectHarnessConfig, roles: list[str] | None) -> str:
+    """Never silently drop or substitute an explicitly selected recipient."""
+    if roles and len(roles) > config.max_consultants:
+        return f"当前每轮最多咨询 {config.max_consultants} 人，请调整名单或会话模型设置"
+    if roles and any(not registry.has(role) for role in roles):
+        return "部分顾问在目标工作区未启用或已被移除，请刷新后重新选择"
+    return ""
+
+
+def _consult(pm, pid, turn, *, message_id, roles, questions, shared, history, ask):
+    """Fan out independently, then hand results to the PM in the requested order."""
+    def route(role):
+        binding = pm.runner.harness_config.resolve(role, f"consult:{role}")
+        return {"role_id": role, "backend": binding.backend, "model": usage.label(binding.model)}
+
+    # One discussion per project. This marker keeps the public exchanges linked
+    # to the question even after message pagination or a later model change.
+    pm._event(pid, "conversation.consulting", message_id=message_id, members=[route(r) for r in roles],
+              requested_by="user" if turn.consultants is not None else "pm")
+
+    def excerpt(reply):
+        if turn.attachments:
+            return {"excerpt_omitted": "attachments"}
+        text = _excerpt(reply, 1201)
+        return {"excerpt": text[:1200] + ("…" if len(text) > 1200 else "")}
+
+    def consult(role):
+        checkpoint()
+        question = notes.excerpt(questions[role], 4000)
+        pm._event(pid, "consult.started", role, **excerpt(question))
+        relevant = notes.planning_context(pm.store, pid, turn.text, consultant=role)
+        try:
+            advice = ask(role, dict(shared, question=question, project_notes=relevant,
+                         referenced_history=notes.recent_context(history, relevant)[1], follow_up=""), Advice,
+                         "只提供你职责内的专业意见。当前咨询不会恢复评审或施工。")
+            if not advice.reply.strip():
+                raise OrchestratorError("未收到有效建议")
+        except (OrchestratorError, APIError, ValidationError, TimeoutError) as exc:
+            # Provider exceptions and validation errors can include input, keys or
+            # URLs. A failed consultant must not contaminate another's answer.
+            checkpoint()
+            reason = ("rate_limit" if isinstance(exc, (HarnessRateLimit, RateLimitError)) else
+                      "timeout" if isinstance(exc, (HarnessTimeout, APITimeoutError, TimeoutError)) else "unavailable")
+            pm._event(pid, "consult.failed", role, reason=reason)
+            return "咨询未完成，不可假设其意见。", ""
+        pm._event(pid, "consult.completed", role, **excerpt(advice.reply))
+        ref = ""
+        if not turn.attachments:
+            ref = f"advice-{uuid4().hex}"
+            pm.store.save_memory_source(pid, m.MemorySource(source_id=ref, actor=f"consult:{role}",
+                                        text=notes.redact(advice.reply), message_id=message_id))
+        return notes.excerpt(advice.reply, 12000 // len(roles)), ref
+
+    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+        pending = {role: pool.submit(copy_context().run, consult, role) for role in roles}
+        replies = {role: task.result() for role, task in pending.items()}
+    checkpoint()
+    return {"advice": {role: advice for role, (advice, _) in replies.items()},
+            "advice_refs": {role: ref for role, (_, ref) in replies.items() if ref}}
+
+
 def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False, queued_id="", queue_automatic=False):
     store, workspace = pm.store, pm.workspace
+    if issue := consultation_issue(pm.registry, pm.runner.harness_config, turn.consultants):
+        raise OrchestratorError(issue)
     flow = store.workflow(pid)
     prior = flow.plan
     assistant = turn.mode == 'assistant' and not follow_up
@@ -294,6 +359,7 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False, qu
     history = store.memory_history(pid, notes.source_ids(project_notes))
     message = pm._message(pid, "request" if not history else "answer", turn.text, role="user", actor="user",
                           attachments=[a.name for a in turn.attachments], mode=turn.mode, follow_up=follow_up,
+                          **({"consultants": turn.consultants} if turn.consultants is not None else {}),
                           **({"queued_id": queued_id, "queue_automatic": queue_automatic} if queued_id else {}))
     if not follow_up and not assistant:
         store.save_workflow(pid, flow)
@@ -410,7 +476,7 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False, qu
         schema = AssistantPlanReply if can_preview else AssistantReply
     else:
         schema = PlanReply if can_preview else Reply
-    max_consultants = pm.runner.harness_config.max_consultants
+    max_consultants = pm.runner.harness_config.max_consultants if turn.consultants is None else 0
     context = dict(available_roles=_role_catalog(pm.registry.list_roles()) if max_consultants or can_preview else [],
                    max_consultants=max_consultants, **shared)
     instruction = (_FOLLOW_UP if follow_up else _PM) + _MEMORY
@@ -446,53 +512,36 @@ def discuss(pm, pid: str, turn: Turn, change_intent=None, *, follow_up=False, qu
             "当前已停用独立测试（QA）与工单返工流程：计划聚焦功能实现与必要改动，"
             "不要设计独立的测试/验收阶段、多视口浏览器截图取证或专门的测试角色。"
         )
-    result = ask("pm", context, schema, instruction)
-    requested = [r for r in dict.fromkeys(result.consult) if r != "pm" and pm.registry.has(r)]
-    roles = requested[:max_consultants]
-    if len(requested) > len(roles):
-        pm._event(pid, 'consult.limited', requested=len(requested), admitted=len(roles))
+    if turn.consultants is None:
+        result = ask("pm", context, schema, instruction)
+        requested = [r for r in dict.fromkeys(result.consult)
+                     if r != "pm" and not r.startswith("consult:") and pm.registry.has(r)]
+        roles = requested[:max_consultants]
+        if len(requested) > len(roles):
+            pm._event(pid, 'consult.limited', requested=len(requested), admitted=len(roles))
+        specified = {q.role_id: q.question.strip() for q in result.consult_questions if q.question.strip()}
+        questions_by_role = {r: specified.get(r, result.reply) for r in roles}
+        if roles:
+            context["initial_findings"] = notes.excerpt(result.reply, 4000)
+    else:
+        # The user already chose the team. Do not pay for a PM routing pass,
+        # or let a PM response add recipients to a user-addressed message.
+        roles = turn.consultants
+        questions_by_role = {r: turn.text for r in roles}
+        if not roles:
+            result = ask("pm", context, schema, instruction + "本轮仅由你回答，consult 留空。")
     if assistant and flow.mode == 'chat':
         flow.consultants = roles
     if roles:
         if not follow_up and not assistant:
             flow.consultants = roles
             store.save_workflow(pid, flow)
-        questions_by_role = {q.role_id: q.question.strip() for q in result.consult_questions if q.question.strip()}
-
-        def excerpt(reply):
-            # Persist only the exchanged reply, never the model context or memory.
-            if turn.attachments:
-                return {"excerpt_omitted": "attachments"}
-            text = _excerpt(reply, 1201)
-            return {"excerpt": text[:1200] + ("…" if len(text) > 1200 else "")}
-
-        def consult(role):
-            question = notes.excerpt(questions_by_role.get(role, result.reply), 4000)
-            pm._event(pid, "consult.started", role, **excerpt(question))
-            try:
-                relevant = notes.planning_context(store, pid, turn.text, consultant=role)
-                advice = ask(role, dict(shared, question=question, project_notes=relevant,
-                             referenced_history=notes.recent_context(history, relevant)[1], follow_up=""), Advice,
-                             "只提供你职责内的专业意见。当前咨询不会恢复评审或施工。")
-            except OrchestratorError as exc:
-                pm._event(pid, "consult.failed", role, error=str(exc))
-                return "咨询未完成，不可假设其意见。", ""
-            pm._event(pid, "consult.completed", role, **excerpt(advice.reply))
-            ref = ""
-            if not turn.attachments:
-                ref = f"advice-{uuid4().hex}"
-                store.save_memory_source(pid, m.MemorySource(source_id=ref, actor=f"consult:{role}",
-                                         text=notes.redact(advice.reply), message_id=source_id))
-            return notes.excerpt(advice.reply, 12000 // len(roles)), ref
-
-        with ThreadPoolExecutor(max_workers=len(roles)) as pool:
-            pending = {role: pool.submit(copy_context().run, consult, role) for role in roles}
-            replies = {role: task.result() for role, task in pending.items()}
-            context["advice"] = {role: advice for role, (advice, _) in replies.items()}
-            context["advice_refs"] = {role: ref for role, (_, ref) in replies.items() if ref}
+        context.update(_consult(pm, pid, turn, message_id=message.message_id if message else "", roles=roles,
+                                questions=questions_by_role, shared=shared, history=history, ask=ask))
         pm._event(pid, "conversation.synthesizing")
-        context["initial_findings"] = notes.excerpt(result.reply, 4000)
-        result = ask("pm", context, schema, instruction + "咨询已结束，综合答复，consult 留空。")
+        instruction += ("咨询已结束，只综合回答本轮问题。指出对决策有影响的分歧和未得到的意见，"
+                        "不要把建议说成验收结果。consult 留空。")
+        result = ask("pm", context, schema, instruction)
     # Repair a prose-only proposal once, without another user turn or consultation loop.
     wants_plan = turn.mode == 'plan' or assistant and getattr(result, 'intent', '') == 'plan'
     revision_requested = wants_plan

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Copy, ExternalLink, LogIn, SlidersHorizontal, ToggleLeft, Waypoints } from "lucide-react";
 import { checkEngine, harnessLogin } from "../api/client";
+import { engineChoiceLabel } from "../utils/format";
 import type { FeatureSettings, HarnessLogin, HarnessesResponse, HarnessStatus, UpdateCustomAPIPayload } from "../types/api";
 import { CloseIcon, RefreshIcon } from "./Icons";
 import { ConcurrencyForm } from "./ConcurrencyForm";
@@ -92,7 +93,7 @@ export function HarnessSettingsDialog({
           {h.authenticated && <CapabilityCheck status={h} engines={engines}/>}
         </div>)}
     </section>
-    {engines && <APIForm data={engines} {...{onSave, saving, setSaving, probing}} />}
+    {engines && <APIForm data={engines} key={JSON.stringify(engines.custom_api)} {...{onSave, saving, setSaving, probing}} />}
     </div>
     <ConcurrencyForm active={page === "limits"} saving={saving} setSaving={setSaving}/>
     <FeaturesForm active={page === "features"} saving={saving} setSaving={setSaving} onSaved={onFeaturesChange}/>
@@ -190,7 +191,7 @@ function EngineLogin({ status, enabled, onRefresh }: {
 
   return <>
     <div className="engine-row">
-      <strong>{status.display_name}</strong><Readiness status={status} />
+      <strong>{engineChoiceLabel(backend, status.display_name)}</strong><Readiness status={status} />
       {enabled && !flow && <button className="btn engine-login" disabled={starting} onClick={start}
         aria-label={status.display_name + " 网页登录"}>
         <LogIn size={14} />{starting ? "连接中…" : "网页登录"}
@@ -246,6 +247,16 @@ function APIForm({data, onSave, saving, setSaving, probing}: {
   const [key, setKey] = useState("");
   const [visible, setVisible] = useState(false);
   const [error, setError] = useState("");
+  const provider = data.presets.find(p => p.id === preset);
+  const canReuse = view.stored_key && view.preset === preset &&
+    (view.base_url ?? "").replace(/\/$/, "") === url.trim().replace(/\/$/, "");
+  function changeEndpoint(next: string) {
+    // A partially entered secret belongs to the address shown when it was typed.
+    setKey("");
+    setVisible(false);
+    setError("");
+    setUrl(next);
+  }
   return <form onSubmit={async e => {
     e.preventDefault();
     setSaving(true);
@@ -260,32 +271,40 @@ function APIForm({data, onSave, saving, setSaving, probing}: {
   }}>
     <div className="dialog-body api-fields">
       <strong className="field-label">自定义兼容接口配置</strong>
-      <div className="segment-row">
+      <div className="segment-row" role="group" aria-label="服务商预设">
         {data.presets.map(p => <button type="button" key={p.id} className="segment-btn"
-          aria-pressed={preset === p.id} onClick={() => {
-            setPreset(p.id); setUrl(p.base_url ?? ""); setModel(p.default_model);
+          aria-pressed={preset === p.id} disabled={saving} onClick={() => {
+            if (p.id === preset) return;
+            setPreset(p.id); changeEndpoint(p.base_url ?? ""); setModel(p.default_model);
           }}>{p.id === "custom" ? "自定义" : p.display_name.split(" ")[0]}</button>)}
       </div>
+      {preset === "gemini" && <span className="field-helper">
+        使用 Google AI Studio 的 API Key。保存后，在模型选择里为指定角色选「Gemini · 兼容接口」。其他角色可继续用 Codex 或 Antigravity。
+      </span>}
       <label className="field field-label">Base URL
-        <input className="input" type="url" value={url} required={preset !== "openai"}
-          placeholder="https://api.openai.com/v1" onChange={e => setUrl(e.target.value)} />
+        <input className="input" type="url" value={url} required={preset !== "openai"} readOnly={preset === "gemini"}
+          placeholder="https://api.openai.com/v1" onChange={e => changeEndpoint(e.target.value)} />
       </label>
       <label className="field field-label">Model
         <input className="input" required value={model} onChange={e => setModel(e.target.value)} />
       </label>
-      {preset === "deepseek" && <div className="engine-options">
-        {["deepseek-chat", "deepseek-reasoner"].map(m => <button key={m} type="button"
+      {!!provider?.suggested_models?.length && <div className="engine-options" role="group" aria-label="常用模型">
+        {provider.suggested_models.map(m => <button key={m} type="button"
           className="segment-btn" aria-pressed={model === m} onClick={() => setModel(m)}>{m}</button>)}
       </div>}
       <div className="field">
         <label className="field-label" htmlFor="api-key">API Key</label>
         <div className="engine-row">
           <input id="api-key" className="input" type={visible ? "text" : "password"} autoComplete="new-password"
-            value={key} required={!view.configured} onChange={e => setKey(e.target.value)}
-            placeholder={view.configured ? `已保存 ${view.masked_api_key}（留空保持原密钥）` : "输入 API Key"} />
+            value={key} required={!canReuse} onChange={e => setKey(e.target.value)}
+            placeholder={canReuse ? `已保存 ${view.masked_api_key}（留空保持原密钥）` : "输入 API Key"} />
           <button className="btn" type="button" aria-pressed={visible}
             onClick={() => setVisible(!visible)}>{visible ? "隐藏" : "显示"}</button>
         </div>
+        {view.configured && !canReuse && <span className="field-helper">
+          {view.stored_key ? "服务商或地址已更改，请重新输入密钥。" : "当前使用环境配置，保存到工作台时需要重新输入密钥。"}
+          保存后，此服务中使用兼容接口的会话都会改用新配置。
+        </span>}
       </div>
       {error && <span className="field-helper field-helper--error" role="alert">{error}</span>}
     </div>

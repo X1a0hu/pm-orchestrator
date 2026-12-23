@@ -38,6 +38,14 @@ pytest -q tests/test_primary_session.py tests/test_assistant_turn.py tests/test_
 node --test web/tests/{assistant,task-routing,usage,project-sync}.test.mjs
 ```
 
+点名、Gemini 兼容协议、搜索和外观可以在离线环境里单独回归。Gemini 接口测试使用内存中的 HTTP 响应，覆盖了 OpenAI SDK 的实际序列化，不会消耗 API 额度。
+
+```bash
+pytest -q tests/test_direct_consultation.py tests/test_gemini_api.py tests/test_message_search.py \
+  tests/test_task_routing.py tests/test_turn_queue.py tests/test_history_window.py
+node --test web/tests/{consultation,gemini,message-search,appearance,workbench-ui}.test.mjs
+```
+
 ### 离线场景
 
 用 `pm-orchestrator demo --scenario all` 运行所有场景，或将 `all` 换成下表中的名称。命令行在临时目录中运行，自动完成模拟审批。工作台能在需要回答问题或审批时暂停，便于检查交互过程。
@@ -51,12 +59,19 @@ node --test web/tests/{assistant,task-routing,usage,project-sync}.test.mjs
 
 ## 从需求到验收
 
-1. [智能模式](assistant.md)让 PM 在回复中选取回答或规划。制定计划时，PM 将需求拆成可验证的验收项，根据交付物和风险选择成员。交互模式下，遇到需要用户决定的问题会暂停。
+1. [智能模式](assistant.md)让 PM 在回复中选取回答或规划。用户可以[点名咨询](assistant.md#点名咨询)，也可以由 PM 按需选人。制定计划时，PM 将需求拆成可验证的验收项，根据交付物和风险选择成员。交互模式下，遇到需要用户决定的问题会暂停。
 2. 已经确认的 Web 计划跳过逐人提案。分工明确、风险较低的任务可直接派工，其余任务按需准备版本化的 `UnifiedSpec` 和定向签核。跨角色契约要覆盖至少一个正常样例和一个关键异常样例。签核超时不会自动通过。
 3. 成员在各自的 `write_scope` 内工作，遵守共享文件的归属规则。需要协助时通过 `HelpRequest` 引入相关角色。`PolicyEngine` 拦截高危操作，等待人工审批。
 4. 终审将文件差异与当前快照对应的验证记录一起核对，决定通过或退回相关工单。代码变化会使旧证据失效。生产部署有独立的状态和审批记录。
 
 完整流程和默认轻量模式的差异见 [执行模式](workbench.md#执行模式)。
+
+### 只读咨询和实时记录
+
+- `consultants` 使用具体的角色 ID。未传时，PM 可先提出分角色问题。非空列表直接并行调用指定成员，汇总前按点名顺序整理回复。每个角色独立使用 `consult:<role_id>` 的路由和记忆。咨询与执行仍共用并发控制器，取消信号会传到各个工作线程。
+- 首条消息、后续对话和排队消息共用名单约束。消费队首时，在保存用户消息的事务中核对编号、文本、模式和名单。旧数据库中缺少该字段的记录继续按 PM 自动选择处理。
+- `conversation.consulting` 保存消息编号、发起方和当时的成员配置。历史翻页保留这个事件和各成员的公开摘录。一个项目同时最多有一路讨论，因此可以按事件顺序归组。检查器和主对话共用当前项目的事件流，其他会话的运行状态来自列表接口。
+- [消息搜索](message-search.md)只扫描当前工作区数据库中的公开对话，按行数和文本量分页。消息定位使用会话编号、创建时间和消息序号。旧命中先显示摘录，翻页载入原文后自动转到对应消息，避免跳过实时游标。
 
 ### 升级已有工作区
 
@@ -79,7 +94,7 @@ node --test web/tests/{assistant,task-routing,usage,project-sync}.test.mjs
 | `security` | 只读审查，`default_write_scope: []`，验证阶段提供安全证据 |
 | `docs` | 同步 README、接口文档、操作手册和变更记录 |
 
-扩展角色时，在目标工作区的 `.pm-agent/roles/` 下添加 `<role_id>.yaml`。角色声明的工具权限仍受 [项目策略](../src/pm_orchestrator/policy.py) 限制。
+扩展角色时，在目标工作区的 `.pm-agent/roles/` 下添加 `<role_id>.yaml`。角色和执行实例的 ID 应避开只读咨询专用的 `consult:` 前缀。角色声明的工具权限仍受[项目策略](../src/pm_orchestrator/policy.py)限制。
 
 ## 目录结构
 

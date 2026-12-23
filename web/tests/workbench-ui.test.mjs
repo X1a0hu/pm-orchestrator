@@ -10,7 +10,8 @@ const vite = await createServer({
   server: {middlewareMode: true, hmr: false, ws: false, watch: null}, optimizeDeps: {noDiscovery: true},
 });
 const {Sidebar} = await vite.ssrLoadModule("/src/components/Sidebar.tsx");
-const {ChatStage} = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
+const {ChatStage, shouldFollowLatest} = await vite.ssrLoadModule("/src/components/ChatStage.tsx");
+const {RightDrawer} = await vite.ssrLoadModule("/src/components/RightDrawer.tsx");
 const {CollaborationBoard} = await vite.ssrLoadModule("/src/components/CollaborationBoard.tsx");
 const {InlineApprovalCard} = await vite.ssrLoadModule("/src/components/InlineApprovalCard.tsx");
 const {WorkOrdersView} = await vite.ssrLoadModule("/src/components/WorkOrdersView.tsx");
@@ -35,6 +36,15 @@ const chat = (data, activeBotId = "pm") => render(ChatStage, {detail: data, acti
 const sidebar = data => render(Sidebar, {projects: [project], roles: [], selectedProjectId: "main", detail: data,
   activeBotId: "pm", activeView: "chat", skin: "midnight", engines, config});
 
+test("streaming replies keep the last message in view unless the reader leaves the bottom", () => {
+  const screen = scrollTop => ({scrollTop, clientHeight: 420, scrollHeight: 1290});
+  assert.ok(shouldFollowLatest(screen(520), 520, true)); // new card before the scheduled scroll event
+  assert.ok(shouldFollowLatest(screen(530), 520, true)); // browser scroll anchoring
+  assert.equal(shouldFollowLatest(screen(330), 520, true), false);
+  assert.equal(shouldFollowLatest(screen(400), 330, false), false);
+  assert.ok(shouldFollowLatest(screen(869), 400, false));
+});
+
 test("planned assignees and previous consultants keep independent actions and model scopes", () => {
   const html = sidebar(detail);
   assert.match(html, /计划成员.*writer · 设置当前会话模型.*咨询成员.*界面设计师 · 查看成员记录/s);
@@ -43,6 +53,35 @@ test("planned assignees and previous consultants keep independent actions and mo
   assert.doesNotMatch(sidebar({...detail, dispatch_issue: "已过期"}), /计划成员/);
   assert.doesNotMatch(sidebar({...detail, workflow: {mode: "plan", plan: null}}), /待确认|待处理 1/);
   assert.doesNotMatch(sidebar({...detail, running: true}), /待确认/);
+});
+
+test("the sidebar distinguishes active discussion and execution from requests for approval", () => {
+  const html = render(Sidebar, {projects: [project,
+    {...project, project_id: "question", title: "等待计划补充", has_plan: false},
+    {...project, project_id: "idea", title: "并行讨论", running: true, discussing: true},
+    {...project, project_id: "task", title: "已开工", running: true, executing: true},
+    {...project, project_id: "follow", title: "审批追问", running: true, discussing: true, pending_approval_count: 2}],
+    roles: [], selectedProjectId: "main", detail, activeBotId: "pm", activeView: "chat", skin: "midnight", engines, config});
+  assert.match(html, /进行中 3.*待处理 2/s);
+  assert.equal(html.match(/>待确认</g)?.length, 1);
+  assert.match(html, /并行讨论<.*>讨论中<.*已开工<.*>执行中<.*审批追问<.*待审批 2/s);
+});
+
+test("live advice and member history follow the current turn while a previous plan remains open", () => {
+  const event = (event_type, actor = "pm", payload = {}) => ({event_type, actor, payload, created_at: project.created_at});
+  const state = {...detail, running: true, discussing: true, events: [
+    event("conversation.started"), event("conversation.consulting", "pm", {message_id: "q", requested_by: "user", members: [
+      {role_id: "architect", backend: "antigravity", model: "gemini-test"}, {role_id: "qa", backend: "codex"},
+    ]}), event("consult.started", "architect", {excerpt: "重试怎么处理？"}), event("consult.started", "qa"),
+    event("consult.completed", "architect", {excerpt: "操作保持幂等"}),
+  ].map((e, seq) => ({...e, seq: seq + 1}))};
+  const html = sidebar(state);
+  assert.match(html, /咨询成员.*系统架构师.*已回复.*gemini-test.*测试工程师.*咨询中/s);
+  assert.doesNotMatch(html, /界面设计师|施工中/);
+  assert.match(chat(state, "architect"), /咨询记录 · 只读摘录.*我 · 点名.*重试怎么处理.*操作保持幂等/s);
+  const next = sidebar({...state, events: [...state.events, event("conversation.completed"), event("conversation.started")]});
+  assert.match(next, /界面设计师.*查看咨询记录/s);
+  assert.doesNotMatch(next, /系统架构师|测试工程师|咨询中|施工中|参与讨论/);
 });
 
 test("all workspaces and current sessions have distinct sidebar controls and one search field", () => {
@@ -120,6 +159,35 @@ test("consultant history exposes only the selected role's public excerpts, inclu
   assert.match(html, /咨询记录 · 只读摘录.*怎样排列按钮.*保留主操作.*未保存咨询摘录.*未收到有效建议/s);
   assert.doesNotMatch(html, /private|other-role|composer-dock|确认并开工/);
   assert.equal(html.match(/class="chat-day-stamp"/g).length, 1);
+});
+
+test("the inspector separates work and read-only advice with the same underlying member ID", () => {
+  const event = (seq, actor, event_type, payload) => ({seq, actor, event_type, payload, created_at: project.created_at});
+  const state = {...detail, workflow: {mode: "execute", consultants: []},
+    brief: {selected_members: [{...planned, role_id: "ui", instance_id: "ui", rationale: "本轮设计任务"}]}, events: [
+      event(1, "ui", "consult.started", {excerpt: "旧问题"}),
+      event(2, "ui", "consult.completed", {excerpt: "旧回复"}),
+      event(3, "pm", "conversation.consulting", {requested_by: "user"}),
+      event(4, "ui", "consult.started", {excerpt: "本轮问题"}),
+      event(5, "ui", "consult.completed", {excerpt: "本轮回复", memory: "private"}),
+      event(6, "qa", "consult.completed", {excerpt: "其他成员回复"})]};
+  const drawer = inspectedMember => render(RightDrawer, {detail: state, inspectedMember, activeBotId: "pm", open: true});
+  assert.match(drawer("consult:ui"), /成员记录.*界面设计师 · 只读咨询.*界面设计师 · 任务记录.*我 · 点名.*本轮问题.*本轮回复.*旧问题.*旧回复/s);
+  assert.doesNotMatch(drawer("consult:ui"), /本轮设计任务|private|其他成员回复/);
+  assert.match(drawer("member:ui"), /本轮设计任务/);
+  assert.doesNotMatch(drawer("member:ui"), /本轮问题|旧回复|其他成员回复/);
+});
+
+test("opening a message hit locates its actual sequence or shows the safe excerpt outside the loaded window", () => {
+  const state = {...detail, history: {message_offset: 84}, messages: ["第一条", "第二条"].map((content, i) => (
+    {role: "user", actor: "user", kind: "request", message_id: String(i), metadata: {}, content}))};
+  const hit = {seq: 86, project_id: "main", created_at: project.created_at, role: "user", match: "已脱敏", before: "", after: ""};
+  const locate = overrides => render(ChatStage, {detail: state, searchHit: {...hit, ...overrides}, activeBotId: "pm", engines, config});
+  assert.match(locate({}), /第一条.*data-located="true".*第二条.*已定位搜索结果/s);
+  assert.match(locate({seq: 84}), /更早的消息摘录 · 第 84 条.*<mark>已脱敏<.*加载更早的消息/s);
+  for (const old of [{created_at: "earlier"}, {project_id: "other"}]) {
+    assert.doesNotMatch(locate(old), /已脱敏|data-located|已定位搜索结果/);
+  }
 });
 
 test("transcript groups consecutive local dates and offers copy only on replies", () => {

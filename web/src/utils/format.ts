@@ -4,6 +4,13 @@ const engines: Record<HarnessBackend, string> = {
   codex: "Codex", antigravity: "Antigravity", custom_api: "Custom API",
 };
 
+// The engine picker advertises Gemini support. Historical routes keep the
+// actual engine and model names, including non-Gemini Antigravity models.
+export function engineChoiceLabel(backend: HarnessBackend, displayName?: string) {
+  if (backend === "antigravity") return "Antigravity · Gemini";
+  return displayName ?? (backend === "custom_api" ? "自定义接口" : engines[backend]);
+}
+
 export const routingTierLabels: Record<RoutingTier, string> = {
   fast: "快捷", balanced: "均衡", deep: "深入",
 };
@@ -262,6 +269,10 @@ export const ROLE_LABELS: Record<string, string> = {
 };
 
 export function roleLabel(roleId: string): string {
+  if (roleId.startsWith("consult:")) {
+    const id = roleId.slice("consult:".length);
+    return (Object.hasOwn(ROLE_LABELS, id) ? ROLE_LABELS[id] : id) + " · 顾问";
+  }
   return Object.hasOwn(ROLE_LABELS, roleId) ? ROLE_LABELS[roleId] : roleId;
 }
 

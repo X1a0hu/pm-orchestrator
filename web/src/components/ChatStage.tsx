@@ -6,20 +6,24 @@ import {
 import { ChatWelcome, Starters } from "./ChatWelcome";
 import { DayStamp, MessageByline } from "./MessageTools";
 import { TurnQueue } from "./TurnQueue";
+import { useConsultation } from "./ConsultantPicker";
+import { ConsultationCard } from "./ConsultationCard";
+import { advisorId, consultationRounds } from "../utils/consultation";
 import { verificationLabel } from "../utils/verification";
-import { stopProject } from "../api/client";
+import { stopProject, type MessageHit } from "../api/client";
+import { MessageContext } from "./MessageSearch";
 import { messageCursor } from "../api/projectSync";
 import { EarlierHistory } from "./EarlierHistory";
 import { currentOrders, resumeLabel } from "../utils/progress";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
-import { MemberThread } from "./MemberThread";
+import { inspectionOptions, MemberThread } from "./MemberThread";
 import { ReworkCard } from "./ReworkCard";
 import { DispatchPreviewCard } from "./DispatchPreviewCard";
 import { AgentMessage } from "./AgentMessage";
 import type {
-  Attachment, DialogAction, QueuedTurn, Turn,
+  Attachment, DialogAction, QueuedTurn, RoleManifest, Turn,
   ConfigResponse,
   CreateProjectPayload,
   HarnessesResponse,
@@ -53,6 +57,13 @@ function basename(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
 }
 
+// A streamed card can grow between pinLatest and its scroll event. A new
+// gap alone does not indicate that the reader scrolled up to older messages.
+export function shouldFollowLatest(el: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">,
+                                   previousTop: number, following: boolean) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 64 || (following && el.scrollTop >= previousTop);
+}
+
 function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailResponse}) {
   const latest = detail.view.latest_review?.summary === text;
   const orders = latest ? currentOrders(detail) : [];
@@ -72,6 +83,9 @@ function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailRespo
 }
 
 interface ChatStageProps {
+  roles: RoleManifest[];
+  searchHit?: MessageHit | null;
+  onClearSearch?: () => void;
   primaryId?: string;
   onOpenPrimary: () => void;
   config: ConfigResponse | null;
@@ -92,6 +106,7 @@ interface ChatStageProps {
   hidden: boolean;
   backgroundQueue?: boolean;
   onToggleDrawer: () => void;
+  onInspectMember?: (id: string) => void;
   onOpenNewDialog: () => void;
   onRefresh: () => void;
   onEarlier: () => Promise<void>;
@@ -117,6 +132,9 @@ async function attachment(file: File): Promise<Attachment> {
 }
 
 export function ChatStage({
+  roles = [],
+  searchHit,
+  onClearSearch,
   primaryId,
   onOpenPrimary,
   config,
@@ -137,6 +155,7 @@ export function ChatStage({
   hidden,
   backgroundQueue = false,
   onToggleDrawer,
+  onInspectMember,
   onOpenNewDialog,
   onRefresh,
   onEarlier,
@@ -170,8 +189,8 @@ export function ChatStage({
 
   const activeMember = useMemo(() => {
     if (!detail || isPmChannel) return null;
-    if (detail.workflow.mode !== "execute" && detail.workflow.consultants?.includes(activeBotId)) {
-      return {roleId: activeBotId};
+    if (detail.workflow.mode !== "execute" && inspectionOptions(detail).has(advisorId(activeBotId))) {
+      return {roleId: activeBotId, advisor: true};
     }
     const fromBrief = detail.brief?.selected_members.find(
       (m) => m.instance_id === activeBotId
@@ -187,11 +206,21 @@ export function ChatStage({
   const pmScrollTop = useRef(0);
   const anchor = useRef<{row: Element; top: number} | null>(null);
   const latestMessage = detail && messageCursor(detail);
+  const located = detail && searchHit && searchHit.project_id === detail.view.project_id && searchHit.created_at === detail.created_at
+    ? searchHit : null;
+  const priorCount = detail?.history?.message_offset ?? 0;
+  const foundRow = useRef<HTMLDivElement>(null);
   const [unread, setUnread] = useState(false);
+  function pinLatest(el: HTMLDivElement) {
+    el.scrollTop = el.scrollHeight;
+    pmScrollTop.current = el.scrollTop;
+  }
+
   function showLatest() {
+    if (located) onClearSearch?.();
     anchor.current = null;
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) pinLatest(el);
     followBottom.current = true;
     setUnread(false);
   }
@@ -222,14 +251,26 @@ export function ChatStage({
     }
     // Restore a reader's position on return. Follow new layout only at the
     // end of the conversation, including delayed Markdown and composer growth.
-    el.scrollTop = followBottom.current ? el.scrollHeight : pmScrollTop.current;
+    if (followBottom.current) pinLatest(el);
+    else el.scrollTop = pmScrollTop.current;
     const resize = new ResizeObserver(() => {
-      if (followBottom.current) el.scrollTop = el.scrollHeight;
+      if (followBottom.current) pinLatest(el);
     });
     resize.observe(el);
     if (el.firstElementChild) resize.observe(el.firstElementChild);
     return () => resize.disconnect();
   }, [activeBotId, hidden, isPmChannel, detail?.view.project_id]);
+
+  // A deep result can predate thousands of messages. Reuse its safe excerpt
+  // until paging reaches the actual row. Keep the live SSE cursors untouched.
+  const earlierHit = !!located && located.seq <= priorCount;
+  useLayoutEffect(() => {
+    const row = foundRow.current;
+    if (!located || !row || hidden || !isPmChannel) return;
+    followBottom.current = false;
+    row.focus({preventScroll: true});
+    row.scrollIntoView({block: "center"});
+  }, [located, earlierHit, hidden, isPmChannel]);
 
   useEffect(() => {
     if (!followBottom.current) setUnread(true);
@@ -279,7 +320,7 @@ export function ChatStage({
   const firstQueued = queue[0];
   const queuePending = queue.length > 0 || !!detail?.queueSyncing;
   const waitingForQueue = useRef("");
-  const enqueueAttempt = useRef<{text: string; mode: string; id: string} | null>(null);
+  const enqueueAttempt = useRef<{key: string; id: string} | null>(null);
   const [queueHold, setQueueHold] = useState<{id: string; error?: string} | null>(null);
   const held = !!firstQueued && queueHold?.id === firstQueued.queued_id;
   const queueError = held ? queueHold?.error : "";
@@ -299,11 +340,21 @@ export function ChatStage({
   const fileRef = useRef<HTMLInputElement>(null);
   const composerEnabled = !busy && !submitting && !readingFiles && !stoppingDiscussion && isPmChannel &&
     (!detail ? !!config : live || (!detail.running && (canAnswer || canIterate)));
+  const defaults = defaultHarness(engines);
+  const detecting = !detail && !!checkingEngines;
+  const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
+  const needsSetup = !detail && !detecting && (!engines || !canStartLive);
+  const consultation = useConsultation({roles, engines, config: detail?.harness_config ?? defaults,
+    workspace: detail?.workspace_path !== config?.workspace ? detail?.workspace_path : undefined,
+    disabled: !composerEnabled, enabled: live && mode !== "auto" && !detecting && !needsSetup,
+    input: composer, text: composerText, setText: value => { setComposerText(value); setComposerError(""); },
+    onSettings: onOpenSettings});
+  const consultants = consultation.selected;
   const hasDraft = !!composerText.trim() || !!files.length;
   useEffect(() => {
-    onDraftChange?.(hasDraft || editing);
+    onDraftChange?.(hasDraft || editing || !!consultants);
     return () => onDraftChange?.(false);
-  }, [hasDraft, editing, onDraftChange]);
+  }, [hasDraft, editing, consultants, onDraftChange]);
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
   const canEditPlan = canManagePlan && !!plan && !hasDraft && !editing && mode !== "auto" && !detail?.workspace_busy;
   const canExecute = canEditPlan && !detail?.dispatch_issue;
@@ -390,21 +441,17 @@ export function ChatStage({
     }
   }
 
-  const defaults = defaultHarness(engines);
-  const canStartLive = engines?.defaults || engines?.harnesses.some(h => h.authenticated) || config?.llm.configured;
-  const detecting = !detail && !!checkingEngines;
-  const needsSetup = !detail && !detecting && (!engines || !canStartLive);
   const shouldQueue = discussing || queuePending;
 
   const composerPlaceholder = detecting ? "可以先写下需求…" : needsSetup ? "输入需求，配置引擎后发送…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
-    mode === "auto" ? "描述本次需求，发送后自动开工…" :
+    mode === "auto" ? "描述本次需求，发送后自动开工…" : consultants?.length ? "想请这些成员一起看什么？" :
     shouldQueue ? "补充消息，排队发送…" : plan && mode === "assistant" ? "继续追问，或选「规划」修改计划…" :
-    mode === "assistant" ? "向 PM 提问，或描述你想做的改动…" : mode === "plan" ?
+    mode === "assistant" ? "向 PM 提问，或输入 @ 点名成员…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
 
   async function sendMessage(generatePlan = false) {
-    if (detecting) return;
+    if (detecting || consultation.invalid) return;
     if (generatePlan && (!canManagePlan || hasDraft || plan)) return;
     if (mode === "auto" && (!autoAvailable || generatePlan || !composerText.trim())) return;
     const text = composerText.trim() || (generatePlan
@@ -423,7 +470,7 @@ export function ChatStage({
         await onQuickCreate({
           mode: "live",
           primary_workspace: !primaryId && mode !== "auto" ? config?.workspace : undefined,
-          ...creationOptions(mode), attachments: files,
+          ...creationOptions(mode), attachments: files, consultants,
           harness_config: defaults,
           workspace_path: config?.workspace,
           user_request: text,
@@ -437,19 +484,20 @@ export function ChatStage({
           await onDialog({text, mode: "plan", auto_execute: true, attachments: files});
         } else {
           const turnMode = generatePlan ? "plan" : mode;
-          const retry = enqueueAttempt.current?.text === text && enqueueAttempt.current.mode === turnMode;
+          const key = JSON.stringify([turnMode, text, consultants]);
+          const retry = enqueueAttempt.current?.key === key;
           if (shouldQueue || retry) {
             if (files.length) throw new Error("附件仅在本轮使用。请等前面的消息处理完后再发送，本次输入仍保留。");
             // Keep the same id if acknowledgement was lost. No attachment bytes or executable actions are serialized.
-            if (enqueueAttempt.current?.text !== text || enqueueAttempt.current.mode !== turnMode) {
+            if (enqueueAttempt.current?.key !== key) {
               const bytes = crypto.getRandomValues(new Uint8Array(16));
-              enqueueAttempt.current = {text, mode: turnMode, id: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("")};
+              enqueueAttempt.current = {key, id: Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("")};
             }
-            await onDialog({queue_action: "add", queued_id: enqueueAttempt.current.id, text, mode: turnMode,
+            await onDialog({queue_action: "add", queued_id: enqueueAttempt.current.id, text, mode: turnMode, consultants,
               workspace: detail.workspace_path, created_at: detail.created_at});
             enqueueAttempt.current = null;
           } else {
-            const turn: Turn = {text, mode: turnMode, attachments: files};
+            const turn: Turn = {text, mode: turnMode, attachments: files, consultants};
             await onDialog(turn);
           }
         }
@@ -461,6 +509,7 @@ export function ChatStage({
       }
       showLatest();
       setEditingPlan(false);
+      consultation.reset();
       setComposerText("");
       setFiles([]);
     } catch (err) {
@@ -484,18 +533,20 @@ export function ChatStage({
     ? "alert"
     : "idle";
 
+  const rounds = useMemo(() => consultationRounds(detail?.events ?? [], discussing || planning), [detail?.events, discussing, planning]);
+  const modelTarget = activeMember?.advisor ? advisorId(activeBotId) : activeBotId;
   const dispatchEvent = detail && routedEvent(detail.events, activeMember?.fromOrder);
   const demoTitle = config?.demo_scenarios?.find(item => item.id === detail?.demo_scenario)?.title ?? detail?.demo_scenario ?? "离线演练";
   const {full: modelPillText, short: shortModel} = !live ? {full: "演示 · " + demoTitle, short: demoTitle}
     : dispatchEvent ? {
       full: routingSummary(dispatchEvent).model,
       short: String(dispatchEvent.payload.model || "引擎默认模型"),
-    } : modelDisplay(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", activeBotId,
+    } : modelDisplay(engines, detail?.harness_config ?? defaults, activeMember?.roleId ?? "pm", modelTarget,
       activeMember?.fromOrder?.routing_tier ?? activeMember?.fromBrief?.routing_tier);
   const chooseModel = () => {
     if (needsSetup) return onConfigureEngines();
     if (detail?.mode === "demo") return onOpenNewDialog();
-    onOpenSettings(activeMember || detail?.harness_config.role_bindings[activeBotId] ? activeBotId : "");
+    onOpenSettings(activeMember || detail?.harness_config.role_bindings[activeBotId] ? modelTarget : "");
   };
   const activeWorkspacePath = detail?.workspace_path || config?.workspace || "";
   const workspaceTitle = config?.workspace && activeWorkspacePath !== config.workspace
@@ -658,18 +709,24 @@ export function ChatStage({
         <div className="chat-scroll" ref={scrollRef} onScroll={event => {
           const el = event.currentTarget;
           if (!el.clientHeight) return;
+          followBottom.current = shouldFollowLatest(el, pmScrollTop.current, followBottom.current);
           pmScrollTop.current = el.scrollTop;
           if (anchor.current) anchor.current.top = anchor.current.row.getBoundingClientRect().top;
-          followBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
           if (followBottom.current) setUnread(false);
         }}>
           <div className="chat-column">
-            <EarlierHistory label="加载更早的消息" remaining={detail.history?.message_offset ?? 0} onEarlier={earlierMessages} />
+            {located && earlierHit && <div className="message-hit located-excerpt" ref={foundRow} tabIndex={-1}>
+              <strong>更早的消息摘录 · 第 {located.seq} 条</strong>
+              <div className="message-hit-context"><MessageContext hit={located}/></div>
+            </div>}
+            <EarlierHistory label="加载更早的消息" remaining={priorCount} onEarlier={earlierMessages} />
             {detail.messages.map((msg, index) => {
               // Keep past notices in history when another turn moves the release card away.
               if (delivery && !planning && index === detail.messages.length - 1 && msg.role === "system" &&
                   ["status", "error"].includes(msg.kind) && msg.content === detail.delivery?.summary) return null;
               const human = isHumanActor(msg.actor, msg.role);
+              const found = located?.seq === priorCount + index + 1;
+              const round = human && rounds.get(msg.message_id);
               const isError = msg.kind === "error";
               const roleId = authorRoles.get(msg.actor) ?? msg.actor;
               const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
@@ -679,7 +736,7 @@ export function ChatStage({
               return (
                 <Fragment key={msg.message_id}>
                 <DayStamp date={msg.created_at} previous={detail.messages[index - 1]?.created_at}/>
-                <div className={
+                <div ref={found ? foundRow : undefined} tabIndex={found ? -1 : undefined} data-located={found || undefined} className={
                     human
                       ? "bubble-row bubble-row--user"
                       : "bubble-row bubble-row--bot"
@@ -701,6 +758,7 @@ export function ChatStage({
                         ? <ReviewSummary text={msg.content} detail={detail}/>
                         : <AgentMessage text={msg.content || questions.join("\n")} />}
                     {Array.isArray(msg.metadata.attachments) && <small>{msg.metadata.attachments.join(" · ")}</small>}
+                    {human && Array.isArray(msg.metadata.consultants) && !msg.metadata.consultants.length && <small>仅 PM 回答</small>}
                     {msg.kind === "plan" && msg.metadata.revision !== plan?.revision && Array.isArray(msg.metadata.scope) && <div className="plan-scope">
                       方案 v{String(msg.metadata.revision)} · 写入范围：{msg.metadata.scope.join("、")}
                     </div>}
@@ -712,6 +770,12 @@ export function ChatStage({
                       </div>}
                   </div>
                 </div>
+                {round && <ConsultationCard round={round} onExpand={() => { followBottom.current = false; }}
+                  onInspect={onInspectMember}
+                  onInvite={live && composerEnabled && !editing && mode !== "auto" && !files.length && !consultants ? ids => {
+                    if (!hasDraft) setSelectedMode(assistantAvailable ? "assistant" : "chat");
+                    consultation.select(ids);
+                  } : undefined}/>}
                 </Fragment>
               );
             })}
@@ -792,8 +856,9 @@ export function ChatStage({
       )}
 
       {isPmChannel && <div className="composer-dock">
-        {unread && <button type="button" className="jump-latest" onClick={showLatest}>
-          <ArrowDown size={14} aria-hidden/>{detail?.view.pending_approvals.length ? "有待处理审批，前往查看" : "有新进展，回到最新"}
+        {(unread || located) && <button type="button" className="jump-latest" onClick={showLatest}>
+          <ArrowDown size={14} aria-hidden/>{detail?.view.pending_approvals.length ? "有待处理审批，前往查看" :
+            located ? "已定位搜索结果，回到最新" : "有新进展，回到最新"}
         </button>}
         <form className="composer-shell" onSubmit={event => {
           event.preventDefault();
@@ -824,6 +889,8 @@ export function ChatStage({
             {plan && mode === "chat" && !scopeLocked && <p className="delivery-note" role="status">
               发送对话会清除待确认计划。想保留这版计划，请用「智能」追问。
             </p>}
+            {consultation.chips}
+            {consultation.suggestions}
             {!!files.length && <div className="composer-files">
               {files.map((file,i) => <button type="button" className="btn" key={i} aria-label={"移除附件 " + file.name}
                 onClick={() => setFiles(items => items.filter((_,n) => i !== n))}>
@@ -840,11 +907,9 @@ export function ChatStage({
               className="composer-textarea"
               placeholder={composerPlaceholder}
               value={composerText}
-              onChange={(event) => {
-                setComposerText(event.target.value);
-                if (composerError) setComposerError("");
-              }}
+              {...consultation.inputProps}
               onKeyDown={(event) => {
+                if (consultation.handleKey(event)) return;
                 if (mode !== "auto" && !editing && event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   event.currentTarget.form?.requestSubmit();
@@ -867,6 +932,7 @@ export function ChatStage({
                     finally { setReadingFiles(false); }
                   }}/>
                 <button type="button" className="icon-btn add-file" aria-label="添加图片或文本文件" title="添加图片或文本文件" disabled={!composerEnabled} onClick={() => fileRef.current?.click()}><Paperclip size={17}/></button>
+                {consultation.picker}
                 {editing ? <button type="button" className="btn cancel-edit" disabled={!composerEnabled} onClick={() => {
                   setEditingPlan(false); setSelectedMode(manualMode.current); fillComposer("");
                 }}>取消编辑</button> : mode !== "auto" && <div className="dialog-modes" role="group" aria-label="工作模式">
@@ -890,10 +956,10 @@ export function ChatStage({
                 <button type="button" className="btn btn--delivery" disabled={!composerEnabled || !composerText.trim()}
                   onClick={() => void sendMessage()}><Rocket size={15}/>发送并自动交付</button>
               ) : editing ? (
-                <button type="submit" className="btn btn--primary" disabled={!composerEnabled || !composerText.trim()}>
+                <button type="submit" className="btn btn--primary" disabled={!composerEnabled || !composerText.trim() || consultation.invalid}>
                   {shouldQueue ? "排队提交" : "提交修改"}
                 </button>
-              ) : <button type="submit" className="send-circle-btn" disabled={!composerEnabled || !hasDraft}
+              ) : <button type="submit" className="send-circle-btn" disabled={!composerEnabled || !hasDraft || consultation.invalid}
                 aria-label={shouldQueue ? "排队发送" : live && mode === "plan" ? (plan ? "更新计划" : "生成计划") : "发送消息"}>
                 <ArrowUp size={19} strokeWidth={2.4}/>
               </button>}
@@ -905,8 +971,8 @@ export function ChatStage({
               <FolderOpen size={14}/><span className="composer-folder-name">{basename(activeWorkspacePath)}</span><ChevronDown size={12}/>
             </button>}
             {deliveryEnabled && !detecting && !needsSetup && !scopeLocked && !editing && <button type="button" className="auto-mode"
-              aria-pressed={mode === "auto"} disabled={!autoAvailable || !composerEnabled}
-              title={automaticHint} onClick={() => {
+              aria-pressed={mode === "auto"} disabled={!autoAvailable || !composerEnabled || !!consultants}
+              title={consultants ? "恢复 PM 按需邀请后可使用自动交付" : automaticHint} onClick={() => {
                 if (mode === "auto") setSelectedMode(manualMode.current);
                 else { manualMode.current = selectedMode; setSelectedMode("auto"); }
               }}><Rocket size={14}/>{mode === "auto" ? "关闭自动交付" : "自动交付"}</button>}

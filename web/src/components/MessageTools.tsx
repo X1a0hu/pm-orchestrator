@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Copy, Info } from "lucide-react";
+import { Check, Copy, Info, UserRound } from "lucide-react";
 import { formatTime } from "../utils/format";
 import { BotAvatar } from "./BotAvatar";
 
@@ -28,7 +28,8 @@ export function MessageByline({name, roleId, actor, date, text}: {
   }
   const at = new Date(date);
   return <div className="bubble-author-row">
-    {actor === "system" ? <Info size={17}/> : <BotAvatar roleId={roleId} instanceId={actor} size={25}/>}
+    {actor === "system" ? <Info size={17}/> : actor === "user" ? <UserRound size={17} aria-hidden/>
+      : <BotAvatar roleId={roleId} instanceId={actor} size={25}/>}
     <strong>{name}</strong>
     <time dateTime={date} title={formatTime(date)}>{Number.isFinite(at.getTime()) && shortTime.format(at)}</time>
     {text && <button type="button" className="icon-btn copy-reply" onClick={copy}

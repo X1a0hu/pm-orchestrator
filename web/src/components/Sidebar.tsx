@@ -1,17 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown, ChevronRight, FileText, LayoutDashboard, ListChecks, LockKeyhole, MessagesSquare,
-  Moon, PanelLeftClose, PanelLeftOpen, Search, Settings2, ShieldCheck, SlidersHorizontal,
-  SquarePen, Sun, X, type LucideIcon,
+  PanelLeftClose, PanelLeftOpen, Search, Settings2, ShieldCheck, SlidersHorizontal,
+  SquarePen, X, type LucideIcon,
 } from "lucide-react";
 import type {
   ConfigResponse, HarnessesResponse, ProjectDetailResponse, ProjectSummary, RoleManifest, RoutingTier, SessionChange,
 } from "../types/api";
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
+import { activeAdvisors, advisorStatus } from "../utils/consultation";
 import { currentOrders } from "../utils/progress";
 import { readPreference, savePreference } from "../utils/preferences";
+import type { Skin } from "../utils/skin";
+import { SkinPicker } from "./SkinPicker";
 import { primarySession } from "../utils/primarySession";
 import { SessionTree } from "./SessionTree";
+import { MessageSearch } from "./MessageSearch";
+import type { MessageHit } from "../api/client";
 import { WorkspaceList, type WorkspaceNavigation } from "./WorkspaceList";
 import { BotAvatar, type BotMood } from "./BotAvatar";
 
@@ -23,7 +28,7 @@ interface SidebarProps {
   onModels: (role: string, session?: boolean) => void;
   open: boolean;
   inactive?: boolean;
-  skin: "midnight" | "daylight";
+  skin: Skin;
   config: ConfigResponse | null;
   workspaceNavigation: WorkspaceNavigation;
   roles: RoleManifest[];
@@ -32,23 +37,23 @@ interface SidebarProps {
   detail: ProjectDetailResponse | null;
   activeView: ActiveView;
   activeBotId: string;
-  onSelectProject: (projectId: string, view?: "chat" | "board") => void;
+  onSelectProject: (projectId: string, view?: "chat" | "board", hit?: MessageHit) => void;
   onGoHome: () => void;
   onSelectBot: (instanceId: string) => void;
   onSelectView: (view: ActiveView) => void;
   onOpenNewDialog: (path?: string, demo?: boolean) => void;
   onSessionChange: SessionChange;
-  onToggleSkin: () => void;
+  onSkinChange: (skin: Skin) => void;
   onLogout?: () => void;
   onOpenMobile: () => void;
   onCloseMobile: () => void;
 }
 
 function moodForStatus(status: string, running = false): BotMood {
-  if (["blocked", "failed", "reconciling_operation"].includes(status)) return "alert";
-  if (["clarifying", "waiting_user", "waiting_approval", "awaiting_review"].includes(status)) return "waiting";
-  if (running || ["in_progress", "execution", "planning", "rework"].includes(status)) return "working";
-  return ["accepted", "completed"].includes(status) ? "ok" : "idle";
+  if (["blocked", "failed", "interrupted", "reconciling_operation"].includes(status)) return "alert";
+  if (["clarifying", "waiting", "waiting_user", "waiting_approval", "awaiting_review"].includes(status)) return "waiting";
+  if (running || ["asking", "in_progress", "execution", "planning", "rework"].includes(status)) return "working";
+  return ["accepted", "completed", "replied"].includes(status) ? "ok" : "idle";
 }
 
 function closeSessionMenu() {
@@ -57,14 +62,17 @@ function closeSessionMenu() {
   }
 }
 
-type Member = {instanceId: string; roleId: string; status: string; subtitle: string; tier?: RoutingTier | null};
+type Member = {instanceId: string; roleId: string; status: string; statusText?: string; subtitle: string; tier?: RoutingTier | null};
 
 function participants(detail: ProjectDetailResponse | null): Member[] {
   if (!detail) return [];
   if (detail.workflow.mode !== "execute") {
+    const current = activeAdvisors(detail);
+    if (current) return current.map(({role, state, model}) => ({
+      instanceId: role, roleId: role, status: state, statusText: advisorStatus[state], subtitle: model,
+    }));
     return (detail.workflow.consultants ?? []).map(id => ({
-      instanceId: id, roleId: id, status: detail.running ? "in_progress" : "idle",
-      subtitle: detail.running ? "参与讨论" : "查看咨询记录",
+      instanceId: id, roleId: id, status: "idle", subtitle: "查看咨询记录",
     }));
   }
   const team = new Map<string, Member>();
@@ -131,8 +139,7 @@ function RosterGroup({kind, roster, startOpen = true, needle, engines, detail, s
       const purpose = assigned ? "查看成员记录" : session ? "设置当前会话模型" : "设置新会话默认模型";
       const selected = assigned && active === m.instanceId;
       return <button key={m.instanceId} type="button" className="roster-item" aria-current={selected ? "page" : undefined}
-        aria-label={name + " · " + purpose + (assigned && m.status !== "idle" ? " · " + statusLabel(m.status) : "")}
-        title={purpose + " · " + name + " · " + (assigned ? m.subtitle : binding)}
+        title={name + " · " + purpose + " · " + (assigned ? m.subtitle : binding)}
         onClick={() => {
           if (assigned) onSelectBot(m.instanceId);
           else onModels(m.instanceId, session);
@@ -141,10 +148,11 @@ function RosterGroup({kind, roster, startOpen = true, needle, engines, detail, s
         <BotAvatar roleId={m.roleId} instanceId={m.instanceId} size={34} mood={moodForStatus(m.status)}/>
         <span className="roster-item-body">
           <span className="roster-item-top"><span className="roster-name">{name}</span>
-            {assigned && m.status !== "idle" && <small data-tone={moodForStatus(m.status)}>{statusLabel(m.status)}</small>}
+            {assigned && m.status !== "idle" && <small data-tone={moodForStatus(m.status)}>{m.statusText ?? statusLabel(m.status)}</small>}
           </span>
           <span className="roster-preview">{m.subtitle}</span>
         </span>
+        <span className="visually-hidden">{purpose}</span>
         {!assigned && <SlidersHorizontal className="member-action" size={14} aria-hidden/>}
       </button>;
     })}
@@ -154,9 +162,10 @@ function RosterGroup({kind, roster, startOpen = true, needle, engines, detail, s
 export function Sidebar({
   engines = null, onSettings, onModels, open, inactive, skin, config, workspaceNavigation, roles, projects, selectedProjectId,
   detail, activeView, activeBotId, onSelectProject, onGoHome, onSelectBot, onSelectView,
-  onOpenNewDialog, onSessionChange, onToggleSkin, onLogout, onOpenMobile, onCloseMobile,
+  onOpenNewDialog, onSessionChange, onSkinChange, onLogout, onOpenMobile, onCloseMobile,
 }: SidebarProps) {
   const [query, setQuery] = useState("");
+  const [searchMessages, setSearchMessages] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-sidebar") === "compact");
   const search = useRef<HTMLInputElement>(null);
   const primary = primarySession(projects);
@@ -170,7 +179,7 @@ export function Sidebar({
     instanceId: m.instance_id, roleId: m.role_id, status: "idle", subtitle: m.rationale, tier: m.routing_tier,
   })) : [];
   const needle = query.trim().toLowerCase();
-  const theme = skin === "midnight" ? "切换浅色模式" : "切换深色模式";
+  const canSearchMessages = !!config && !!needle && !workspaceNavigation?.disabled;
   const defaults = defaultHarness(engines);
   const provider = engines?.defaults || engines?.harnesses.some(h => h.authenticated)
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
@@ -226,9 +235,7 @@ export function Sidebar({
       <div className="rail-spacer"/>
       <button type="button" className="icon-btn rail-models" title="新会话默认模型" aria-label="新会话默认模型" onClick={() => onModels("")}><SlidersHorizontal size={18}/></button>
       {onLogout && <button type="button" className="icon-btn rail-models" title="锁定退出" aria-label="锁定退出" onClick={onLogout}><LockKeyhole size={17}/></button>}
-      <button type="button" className="icon-btn" title={theme} aria-label={theme} onClick={onToggleSkin}>
-        {skin === "midnight" ? <Sun size={18}/> : <Moon size={18}/>}
-      </button>
+      <SkinPicker skin={skin} onChange={onSkinChange}/>
       <button type="button" className="icon-btn" title="引擎与 API" aria-label="引擎与 API" onClick={onSettings}><Settings2 size={19}/></button>
     </nav>
     <div className="workspace-roster" id="workspace-roster">
@@ -244,13 +251,26 @@ export function Sidebar({
       <div className="sidebar-search-wrap">
         <div className="search-box">
           <Search size={15} aria-hidden/>
-          <input id="roster-search" ref={search} type="search" className="search-input" aria-label="搜索工作区、会话或成员"
-            aria-keyshortcuts="Control+k Meta+k" placeholder="搜索工作区、会话或成员" value={query}
+          <input id="roster-search" ref={search} type="search" className="search-input" aria-label="搜索工作区、会话或成员，按回车搜索消息"
+            aria-keyshortcuts="Control+k Meta+k" placeholder="搜索会话、成员或消息" value={query}
+            onKeyDown={event => {
+              if (event.key === "Enter" && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && canSearchMessages) {
+                event.preventDefault();
+                setSearchMessages(true);
+              }
+            }}
             onChange={event => setQuery(event.target.value)}/>
           {query ? <button type="button" className="icon-btn clear-search" aria-label="清空搜索" onClick={() => {
             setQuery(""); search.current?.focus();
           }}><X size={14}/></button> : <kbd aria-hidden="true">{typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>}
         </div>
+        {config && needle && <button type="button" className="search-messages-btn" aria-haspopup="dialog"
+          disabled={!canSearchMessages} onClick={() => setSearchMessages(true)}>
+          <MessagesSquare size={15} aria-hidden/>搜索消息<span>当前工作区</span><kbd aria-hidden="true">Enter</kbd>
+        </button>}
+        {config && searchMessages && <MessageSearch initial={query.trim()} workspace={config.workspace} projects={projects}
+          onClose={() => { setSearchMessages(false); search.current?.focus(); }}
+          onSelect={hit => { setSearchMessages(false); setQuery(""); onSelectProject(hit.project_id, "chat", hit); onCloseMobile(); }}/>}
       </div>
       <div className="sidebar-scroll" onScroll={closeSessionMenu}>
         <div className="roster-group pm-roster">

@@ -10,10 +10,13 @@
 @import url("./views.css");
 @import url("./review.css");
 @import url("./dialogs.css");
+@import url("./message-search.css");
 @import url("./memory.css");
 @import url("./usage.css");
 @import url("./board.css");
 @import url("./transcript.css");
+@import url("./consultation.css");
+@import url("./appearance.css");
 
 .error-strip {
   overflow-wrap: anywhere;

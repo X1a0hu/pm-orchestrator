@@ -21,12 +21,18 @@ interface Props {
 
 const demoGroup = "离线演示";
 // Only a cue to open the conversation. A list summary cannot authorize a turn.
-function attentionLabel(p: ProjectSummary, hasPlan = true) {
+function attentionLabel(p: ProjectSummary, hasPlan = p.has_plan ?? true) {
   if (p.pending_approval_count || p.status === "waiting_approval") return "待审批";
+  if (p.status === "reconciling_operation") return "待核对";
+  if (p.running) return "";
   if (p.status === "plan" && hasPlan) return "待确认";
   if (["waiting_user", "clarifying"].includes(p.status)) return "待回复";
-  if (p.status === "reconciling_operation") return "待核对";
   return "";
+}
+
+function activityLabel(p: ProjectSummary) {
+  if (p.discussing) return p.executing ? "执行与讨论" : "讨论中";
+  return p.executing ? "执行中" : "进行中";
 }
 const labels = {
   rename: "重命名会话", archive: "归档会话", restore: "恢复会话",
@@ -148,11 +154,12 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
     } catch { return []; }
   });
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-collapse-projects") === "1");
-  const [onlyPending, setOnlyPending] = useState(false);
+  const [filter, setFilter] = useState<"running" | "pending" | null>(null);
   const attentionFor = (p: ProjectSummary) => attentionLabel(p, p.project_id === selectedId ? selectedHasPlan : undefined);
   const pending = projects.filter(p => p.session_state === "active" && attentionFor(p)).length;
-  const filtering = onlyPending && pending > 0;
-  useEffect(() => { if (!pending) setOnlyPending(false); }, [pending]);
+  const running = projects.filter(p => p.session_state === "active" && p.running).length;
+  const filtering = filter && (filter === "running" ? running : pending) > 0 ? filter : null;
+  useEffect(() => { if (!filtering) setFilter(null); }, [filtering]);
   const [bin, setBin] = useState<"archived" | "trashed" | null>(null);
   const [prompt, setPrompt] = useState<Prompt | null>(null);
   const [error, setError] = useState("");
@@ -166,7 +173,7 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
     if (needle && ![p.title, p.user_request, p.project_id, path].some(text => text?.toLowerCase().includes(needle))) continue;
     if (p.session_state === "archived" || p.session_state === "trashed") {
       inactive[p.session_state].push(p);
-    } else if (!filtering || attentionFor(p)) {
+    } else if (!filtering || (filtering === "running" ? p.running : attentionFor(p))) {
       if (!groups.has(path)) groups.set(path, []);
       groups.get(path)!.push(p);
     }
@@ -201,7 +208,7 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
     const attention = attentionFor(p);
     const archived = p.session_state === "archived";
     const trashed = p.session_state === "trashed";
-    const subtitle = [folder(p), statusLabel(p.status), "v" + p.current_spec_version,
+    const subtitle = [folder(p), p.running ? activityLabel(p) : statusLabel(p.status), "v" + p.current_spec_version,
       p.mode === "live" && engineLabel(p.harness_config)].filter(Boolean).join(" · ");
     return <div key={p.project_id} className={selectedId === p.project_id ? "session-row is-active" : "session-row"}>
       {archived || trashed
@@ -212,7 +219,9 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
             aria-current={p.project_id === selectedId ? "true" : undefined} title={title + "\n" + subtitle}>
             <span>{title}</span>
             {p.is_primary && <span className="session-pin" title="主会话" aria-label="主会话"><Pin size={13} aria-hidden /></span>}
-            {attention ? <span className="session-attention">{attention}{p.pending_approval_count > 1 ? " " + p.pending_approval_count : ""}</span>
+            {attention ? <span className="session-attention">{p.running && <i className="session-busy-dot" role="img" aria-label={activityLabel(p)}/>}
+              {attention}{p.pending_approval_count > 1 ? " " + p.pending_approval_count : ""}</span>
+              : p.running ? <span className="session-running">{activityLabel(p)}</span>
               : <time className="roster-time" dateTime={p.updated_at}>{sessionTime(p.updated_at)}</time>}
           </button>}
       <More label={"会话操作：" + title}>
@@ -240,22 +249,28 @@ export function SessionTree({ projects, workspace, selectedId, selectedHasPlan, 
           <ChevronDown size={14} className={collapsed && !needle ? "group-chevron is-collapsed" : "group-chevron"} />
           项目会话
         </span>
-        {!pending && <span className="group-count">{[...groups.values()].reduce((sum, group) => sum + group.length, 0)}</span>}
+        {!pending && !running && <span className="group-count">{[...groups.values()].reduce((sum, group) => sum + group.length, 0)}</span>}
       </button>
-      {pending > 0 && <button type="button" className="session-filter" aria-pressed={filtering}
-        title={filtering ? "显示全部会话" : "只看待处理会话"} onClick={() => { setOnlyPending(!filtering); collapse(false); }}>
+      {running > 0 && <button type="button" className="session-filter session-filter-running" aria-pressed={filtering === "running"}
+        title={filtering === "running" ? "显示全部会话" : "只看正在讨论或执行的会话"}
+        onClick={() => { setFilter(filtering === "running" ? null : "running"); collapse(false); }}>
+        进行中 {running}
+      </button>}
+      {pending > 0 && <button type="button" className="session-filter" aria-pressed={filtering === "pending"}
+        title={filtering === "pending" ? "显示全部会话" : "只看待处理会话"}
+        onClick={() => { setFilter(filtering === "pending" ? null : "pending"); collapse(false); }}>
         待处理 {pending}
       </button>}
     </div>
     {(!collapsed || needle) && paths.map(path => {
       const demo = path === demoGroup;
-      const open = !!needle || !folded.includes(path);
+      const open = !!needle || !!filtering || !folded.includes(path);
       const name = basename(path);
       const duplicate = paths.some(other => other !== path && basename(other) === name);
       const FolderIcon = open ? FolderOpen : Folder;
       return <div key={path}>
         <div className="session-folder">
-          <button type="button" className="folder-toggle" title={path} aria-expanded={open} disabled={!!needle}
+          <button type="button" className="folder-toggle" title={path} aria-expanded={open} disabled={!!needle || !!filtering}
             onClick={() => saveFolded(open ? [...folded, path] : folded.filter(p => p !== path))}>
             <FolderIcon size={16} />
             <span>{name}</span>

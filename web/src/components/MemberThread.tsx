@@ -1,5 +1,5 @@
 import { ChevronDown, Terminal } from "lucide-react";
-import type { ProjectDetailResponse, RoleAssignment } from "../types/api";
+import type { ProjectDetailResponse, ProjectEvent, RoleAssignment } from "../types/api";
 import { memberLabel, shortHash, statusLabel } from "../utils/format";
 import { consultationText } from "../utils/collaboration";
 import { DayStamp, MessageByline } from "./MessageTools";
@@ -7,25 +7,65 @@ import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
 import { FileList, TaskContent } from "./TaskContent";
 import { TurnActivity } from "./ChatActivity";
+import { advisorId } from "../utils/consultation";
 
-export function MemberThread({ detail, activeBotId, activeMember, connected }: {
+// A role can advise and also work on the same project. Keep those transcripts
+// separate even when the work order's instance ID is the same as the role ID.
+export function inspectionOptions(detail: ProjectDetailResponse) {
+  const options = new Map<string, {roleId: string; instanceId: string; advisor: boolean; fromBrief?: RoleAssignment}>();
+  function addAdvisor(roleId: string) {
+    if (roleId && roleId !== "pm") options.set(advisorId(roleId), {roleId, instanceId: roleId, advisor: true});
+  }
+  for (const role of detail.workflow.consultants ?? []) addAdvisor(role);
+  for (const event of detail.events) {
+    if (event.event_type === "conversation.consulting" && Array.isArray(event.payload.members)) {
+      for (const m of event.payload.members) if (typeof m?.role_id === "string") addAdvisor(m.role_id);
+    }
+    if (event.event_type === "consult.started") addAdvisor(event.actor.replace(/^consult:/, ""));
+  }
+  for (const m of detail.brief?.selected_members ?? []) {
+    options.set("member:" + m.instance_id, {roleId: m.role_id, instanceId: m.instance_id, advisor: false, fromBrief: m});
+  }
+  for (const o of detail.view.work_orders) {
+    const id = "member:" + o.instance_id;
+    if (!options.has(id)) options.set(id, {roleId: o.role_id, instanceId: o.instance_id, advisor: false});
+  }
+  return options;
+}
+
+function exchangesFor(events: ProjectEvent[], id: string, newestFirst: boolean) {
+  const pairs: {event: ProjectEvent; text: string; speaker: string}[][] = [];
+  let requested = false;
+  for (const event of events) {
+    if (event.event_type === "conversation.started") requested = false;
+    if (event.event_type === "conversation.consulting") requested = event.payload.requested_by === "user";
+    if (event.actor !== id && event.actor !== advisorId(id)) continue;
+    const text = consultationText(event);
+    if (!text) continue;
+    const question = event.event_type === "consult.started";
+    if (question || !pairs.length) pairs.push([]);
+    pairs.at(-1)!.push({event, text, speaker: question ? requested ? "user" : "pm" : id});
+  }
+  return (newestFirst ? pairs.reverse() : pairs).flat();
+}
+
+export function MemberThread({ detail, activeBotId, activeMember, connected, inspecting }: {
   detail: ProjectDetailResponse;
   activeBotId: string;
   connected: boolean;
-  activeMember: { roleId: string; fromBrief?: RoleAssignment } | null;
+  inspecting?: boolean;
+  activeMember: { roleId: string; fromBrief?: RoleAssignment; advisor?: boolean } | null;
 }) {
-  if (detail.workflow.mode !== "execute" && detail.workflow.consultants?.includes(activeBotId)) {
-    const exchanges = detail.events.filter(e => e.actor === activeBotId || e.actor === "consult:" + activeBotId)
-      .map(event => ({event, text: consultationText(event)})).filter(record => record.text);
+  if (activeMember?.advisor) {
+    const exchanges = exchangesFor(detail.events, activeBotId, !!inspecting);
     return <div className="chat-column member-thread" aria-label="咨询记录">
       <span className="consultation-heading">咨询记录 · 只读摘录</span>
       {exchanges.length === 0 && <p className="field-helper">{detail.discussing ? "正在等待成员回复…" : "当前记录中没有可显示的咨询摘录。"}</p>}
-      {exchanges.map(({event, text}, index) => {
-        const speaker = event.event_type === "consult.started" ? "pm" : activeBotId;
+      {exchanges.map(({event, text, speaker}, index) => {
         return <article className="bubble-row bubble-row--bot" key={event.seq}>
           <DayStamp date={event.created_at} previous={exchanges[index - 1]?.event.created_at}/>
           <MessageByline actor={speaker} roleId={speaker} date={event.created_at} text={text}
-            name={speaker === "pm" ? "PM 主助手" : memberLabel(speaker)}/>
+            name={speaker === "pm" ? "PM 主助手" : speaker === "user" ? "我 · 点名" : memberLabel(speaker)}/>
           <p className={event.event_type === "consult.failed" ? "bubble bubble--error" : "bubble bubble--bot consult-text"}>{text}</p>
         </article>;
       })}

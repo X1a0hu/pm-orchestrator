@@ -74,6 +74,8 @@ class ToolCallRequest:
     id: str
     name: str
     arguments: dict[str, Any]
+    # Opaque provider metadata for the next Chat Completions request only.
+    thought_signature: str | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)

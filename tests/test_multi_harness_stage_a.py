@@ -181,7 +181,9 @@ def test_probe_and_config(fakes, monkeypatch):
     for key in ("", None):
         store.update(api_key=key, model="other")
         assert store.resolve().api_key == "sk-test-1234"
-    assert store.update(preset="openai").base_url is None
+    with pytest.raises(OrchestratorError, match="API Key"):
+        store.update(preset="openai")
+    assert store.update(preset="openai", api_key="sk-different-key").base_url is None
     assert h.probe_all_harnesses(fakes)[2].default_model == "gpt-4.1-mini"
 
 

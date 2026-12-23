@@ -49,17 +49,51 @@ from pm_orchestrator.workspace import (
     normalize_relative,
 )
 
-CUSTOM_API_PRESETS = {
-    "deepseek": dict(base_url="https://api.deepseek.com/v1", default_model="deepseek-chat"),
-    "openrouter": dict(base_url="https://openrouter.ai/api/v1", default_model="deepseek/deepseek-chat"),
-    "siliconflow": dict(base_url="https://api.siliconflow.cn/v1", default_model="deepseek-ai/DeepSeek-V3"),
-    "openai": dict(base_url=None, default_model="gpt-4.1-mini"),
-    "custom": dict(base_url=None, default_model="deepseek-chat"),
+GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+# Google's OpenAI compatibility layer accepts a different subset for each model.
+_GEMINI_EFFORTS = {
+    "gemini-helium": ["minimal", "low", "medium", "high", "xhigh"],
+    "gemini-4-neon": ["low", "medium", "high", "xhigh"],
+    "gemini-4-carbon": ["low", "medium", "high"],
+    "gemini-4-hydrogen": ["low", "medium", "high", "xhigh"],
 }
+CUSTOM_API_PRESETS = {
+    "deepseek": {"base_url": "https://api.deepseek.com/v1", "default_model": "deepseek-chat",
+                 "suggested_models": ["deepseek-chat", "deepseek-reasoner"]},
+    "gemini": {"base_url": GEMINI_OPENAI_URL, "default_model": "gemini-helium",
+               "suggested_models": list(_GEMINI_EFFORTS)},
+    "openrouter": {"base_url": "https://openrouter.ai/api/v1", "default_model": "deepseek/deepseek-chat"},
+    "siliconflow": {"base_url": "https://api.siliconflow.cn/v1", "default_model": "deepseek-ai/DeepSeek-V3"},
+    "openai": {"base_url": None, "default_model": "gpt-4.1-mini"},
+    "custom": {"base_url": None, "default_model": "deepseek-chat"},
+}
+_UNSET = object()
 
 
 def mask_api_key(key: str) -> str:
-    return ("sk-****" + key[-4:] if len(key) > 8 else "****") if key else ""
+    if len(key) <= 8:
+        return "****" if key else ""
+    return ("sk-****" if key.startswith("sk-") else "****") + key[-4:]
+
+
+def _endpoint(url: str | None) -> str:
+    # The SDK adds a final slash. Keep all other differences, including paths.
+    return (url or "").removesuffix("/")
+
+
+def _validate_preset_url(preset: str, url: str | None) -> None:
+    if preset == "gemini" and _endpoint(url) != _endpoint(GEMINI_OPENAI_URL):
+        raise OrchestratorError("Gemini 预设仅支持 Google 官方地址。使用其他网关请选自定义。")
+
+
+def gemini_catalog(config: OpenAIConfig, models: list[str]) -> dict | None:
+    if _endpoint(config.base_url) != _endpoint(GEMINI_OPENAI_URL):
+        return None
+    normalized = (name.removeprefix("models/") for name in models)
+    names = list(dict.fromkeys(name for name in normalized if name and not name.startswith("-")))
+    return {"models": names, "options": {
+        name: {"efforts": efforts, "fast": False} for name, efforts in _GEMINI_EFFORTS.items()
+    }}
 
 
 class CustomAPIConfigStore:
@@ -82,7 +116,9 @@ class CustomAPIConfigStore:
 
     def _config(self, saved, workspace):
         if (saved.get("api_key") or "").strip():
-            return OpenAIConfig(**{k: v for k, v in saved.items() if k != "preset"})
+            config = OpenAIConfig(**{k: v for k, v in saved.items() if k != "preset"})
+            _validate_preset_url(saved.get("preset", "custom"), config.base_url)
+            return config
         if self.settings_file or workspace is None:
             return OpenAIConfig.from_env(self.settings_file or self.default_env)
         return OpenAIConfig.from_env(Path(workspace) / ".env", fallback_file=self.default_env)
@@ -99,28 +135,46 @@ class CustomAPIConfigStore:
             config = self._config(saved, workspace)
             url = urlsplit(config.base_url or "")
             public = urlunsplit((url.scheme, url.netloc.rpartition("@")[2], url.path, "", ""))
-            return CustomAPIConfigView(configured=True, preset=saved.get("preset", "custom"),
+            stored = bool((saved.get("api_key") or "").strip())
+            preset = saved.get("preset", "custom")
+            if not stored:
+                preset = next((name for name, details in CUSTOM_API_PRESETS.items() if name != "custom"
+                               and _endpoint(config.base_url) == _endpoint(details["base_url"])), "custom")
+            return CustomAPIConfigView(configured=True, stored_key=stored, preset=preset,
                 base_url=public.replace(config.api_key, "***") if public else None,
                 model=config.model.replace(config.api_key, "***"), timeout_seconds=config.timeout_seconds,
                 masked_api_key=mask_api_key(config.api_key))
         except (OrchestratorError, ValueError):
             return CustomAPIConfigView(configured=False)
 
-    def update(self, *, preset=None, base_url=None, model=None, api_key=None, timeout_seconds=None):
+    def update(self, *, preset=None, base_url=_UNSET, model=None, api_key=None, timeout_seconds=None):
         old = self._read()
         preset = preset or old.get("preset", "custom")
         if preset not in CUSTOM_API_PRESETS:
             raise OrchestratorError("未知 API 预设")
         defaults = CUSTOM_API_PRESETS[preset]
-        previous = old if old.get("preset") == preset else {}
-        url = base_url or previous.get("base_url", defaults["base_url"])
+        previous = old if old.get("preset", "custom") == preset else {}
+        # An omitted URL edits the current connection. Explicit null resets to the preset.
+        url = (previous.get("base_url", defaults["base_url"]) if base_url is _UNSET
+               else (base_url or "").strip() or defaults["base_url"])
+        _validate_preset_url(preset, url)
         if url:
-            parsed = urlsplit(url)
+            try:
+                parsed = urlsplit(url)
+            except ValueError as exc:
+                raise OrchestratorError("无效的 API 地址") from exc
             if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment:
                 raise OrchestratorError("请使用不含凭据的 HTTP(S) API 地址")
-        data = dict(preset=preset, api_key=(api_key or "").strip() or old.get("api_key", ""), base_url=url,
-                    model=model or previous.get("model", defaults["default_model"]),
-                    timeout_seconds=old.get("timeout_seconds", 90.) if timeout_seconds is None else timeout_seconds)
+        key = (api_key or "").strip()
+        if not key and _endpoint(url) == _endpoint(previous.get("base_url")):
+            key = (previous.get("api_key") or "").strip()
+        if not key:
+            raise OrchestratorError("请输入 API Key。切换服务商或接口地址后需要重新填写。")
+        data = {"preset": preset, "api_key": key, "base_url": url,
+                "model": model or previous.get("model", defaults["default_model"]),
+                "timeout_seconds": old.get("timeout_seconds", 90.) if timeout_seconds is None else timeout_seconds}
+        if len(key) > 8 and (key in data["model"] or key in (url or "")):
+            raise OrchestratorError("请从 API 地址和模型名中移除密钥")
         if data["timeout_seconds"] <= 0 or not data["model"].strip():
             raise OrchestratorError("无效的模型或超时设置")
         encoded = json.dumps(data, allow_nan=False)
@@ -1260,6 +1314,11 @@ class RoutingAgentRunner:
         checkpoint()
         actor = member.instance_id if member else "pm"
         role_id = member.role_id if member else "pm"
+        # Execution instances are model-proposed. Keep the host's read-only
+        # consultant routes private to discussion(), including on old resumes.
+        if role_id.startswith("consult:") or (actor.startswith("consult:") and (
+                usage_phase != "consult" or actor != f"consult:{role_id}")):
+            raise PolicyViolationError("consult: 前缀仅用于只读咨询，请为执行成员选择其他编号")
         dedicated = self.harness_config.role_bindings.get("review") if review and member is None else None
         tier = getattr(member, "routing_tier", None)
         binding = current_binding() or dedicated or self.effective_binding(role_id, actor, tier)

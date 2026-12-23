@@ -11,8 +11,10 @@
 | 引擎 | 启动和回退方式 |
 | --- | --- |
 | Codex · `codex` | 优先 `codex app-server --stdio`，初始化不可用时回退到 `codex exec`。沿用本机 Codex 的 `model_provider` 及自定义网关。 |
-| Antigravity · `antigravity` | 优先 `agy acp --stdio`，初始化不可用时回退到 Headless（`stream-json`）。仅在没有 CLI 时尝试已安装的 Python SDK。 |
-| OpenAI 兼容 API · `custom_api` | 工作台提供 OpenAI、DeepSeek、OpenRouter、硅基流动等预设，也可填写自己的服务地址。 |
+| Antigravity · `antigravity` | 可选本机已授权的 Gemini 模型。优先 `agy acp --stdio`，初始化不可用时回退到 Headless（`stream-json`）。仅在没有 CLI 时尝试已安装的 Python SDK。 |
+| OpenAI 兼容 API · `custom_api` | 提供 [Gemini](gemini.md)、OpenAI、DeepSeek、OpenRouter、硅基流动等预设，也可填写自己的服务地址。 |
+
+同一个服务共用一份已保存的兼容接口配置。切换服务商或修改接口地址时请重新输入对应密钥。保存后，所有选用 `custom_api` 的会话后续都会使用新接口。希望保留已有兼容接口时，可以用本机 Antigravity 邀请 Gemini 参与讨论。
 
 两种本机引擎按项目和角色复用只读会话，空闲 5 分钟或累计 12 次调用后轮换。更换模型、快照变化或重启后，系统通过 SQLite 中的摘要和近期消息交接。认证或策略错误不会触发回退，已发出的任务不会自动重试。Linux 上 Codex 沙箱无法隔离读写时，仍可只读讨论，依赖该沙箱的开发任务会暂停。
 
@@ -31,7 +33,7 @@ OPENAI_MODEL=gpt-4.1-mini
 pm-orchestrator serve --workspace ../pm-demo --env-file .env
 ```
 
-工作台保存的 API 密钥优先，配置文件权限为 `0600`，界面只显示掩码。使用环境文件时，`--env-file` 优先于自动选择。未指定文件时，先查目标项目的 `.env`。如果其中没有密钥，则整体回退到启动工作区的 `.env`，避免把启动密钥发往另一个网关。进程环境变量会覆盖文件中的对应值。
+工作台保存的 API 密钥优先，配置文件权限为 `0600`，界面只显示掩码。未保存工作台密钥时，显式的 `--env-file` 优先于自动选择，进程环境变量覆盖文件中的对应值。进程已提供 `OPENAI_API_KEY` 时，连接参数只从进程和指定文件或启动工作区的 `.env` 读取，避免将进程密钥发往目标目录设置的网关。若进程没有提供密钥且未指定文件，先查目标项目的 `.env`。目标文件没有密钥时，整组参数回退到启动工作区的 `.env`。
 
 ### 工作区与访问控制
 
@@ -73,11 +75,21 @@ pm-orchestrator serve --workspace ../pm-demo --env-file .env
 
 直接派工仍保存版本化规格和审计事件。计划卡显示[派工预览](assistant.md#确认前看什么)时，确认的成员、任务范围和模型配置会随计划一起校验。实际文件变更会再次检查范围和风险，必要时补充专业复核。CLI 和离线演练保留原有立项流程。
 
+## 外观和会话筛选
+
+在登录页或左侧导航底部点调色盘图标，选择 **深色**、**浅色**、**经典蓝** 或 **跟随系统**。偏好只保存在当前浏览器。跟随系统会即时响应系统的深浅色变化。更换外观会保留正在编辑的内容。
+
+按 **Ctrl + K** 或 **⌘ + K** 输入关键词，立即筛选工作区、会话和成员。按 Enter 或点击 **搜索消息**，在当前工作区检索你和 PM 的历史对话。可以展开查看原句和上下文，再回到[命中消息](message-search.md)。
+
+多个任务并行时，点「项目会话」旁的 **进行中**，只看正在讨论或执行的会话。**待处理** 可筛选需要回复、确认、审批或核对的会话。再次点击同一项可恢复全部列表。任务结束后，筛选计数会自动更新。切换到其他会话不会停止服务端已经开始的工作。
+
 ## 进度和智能看板
 
 左侧导航可以在对话、看板、工单、方案和证据之间切换。手机点左上角菜单展开，桌面点左上角按钮收起或展开会话列表。按 Ctrl + K 或 ⌘ + K 直接搜索。查看同一会话的其他页面或成员记录时，PM 输入框的未发送文字和附件会保留在当前页面内存中。切换会话、切换工作区、刷新页面或锁定退出后会清空。
 
 工作台先显示最近 80 条消息。向上翻到顶部可[加载更早的消息](history.md)。项目检查器中的[模型用量](usage.md)按需查询调用次数、已上报的 Token 和缓存数据。在模型选择的「应用范围」切到「默认模型」，可将每轮咨询人数设为 0 到 3。
+
+输入 `@` 或点 **点名**，可以[只邀请指定成员](assistant.md#点名咨询)。展开一条回复，点 **咨询记录**，可在右侧对照该顾问之前的建议。也可以通过 **项目检查器 → 成员记录** 切换顾问和执行成员。宽屏下能同时看到 PM 对话，窄屏下用抽屉查看。查看记录复用当前会话的事件，保留输入内容，不调用模型。
 
 PM 对话和成员记录在工作时显示最近三项进度和已用时间，点「查看全部」可回看本轮记录。工具活动只显示动作类别，测试结束不代表测试已通过。向上翻阅历史时，新进展会显示在输入区上方，点提示可回到最新位置。
 
@@ -101,7 +113,7 @@ Codex / Antigravity 单次调用默认连续 5 分钟无有效活动或累计 30
 
 ## 中断后继续
 
-排队列表显示每条消息的模式和当前状态。点击消息可展开全文。要撤回排队消息，点右侧的 × 并选择「确认移除」。停止当前回复会暂停队列，待发消息仍然保留。
+排队列表显示每条消息的模式、点名名单和当前状态。点击消息可展开全文。发送前会重新核对可用角色和人数上限。要撤回排队消息，点右侧的 × 并选择「确认移除」。停止当前回复会暂停队列，待发消息仍然保留。
 
 断线时工作台会重新读取状态。发送失败的排队消息会暂停，核对会话后可手动重试或取消。详情和事件流省略内部文件哈希清单 `batch_base_files`，服务端保留完整断点，文件差异仍通过 `latest_changeset` 提供。
 
@@ -160,11 +172,13 @@ curl -sS http://127.0.0.1:8765/api/projects \
 
 | 方法和路径 | 用途 |
 | --- | --- |
+| `GET /api/projects` | 列出会话。可选查询参数 `workspace` 防止切换目录后读错列表。返回的 `running`、`discussing`、`executing` 表示当前任务状态，`has_plan` 表示有待确认草稿。 |
+| `POST /api/workspace/messages/search` | 按关键词查找当前工作区的[消息原文和上下文](message-search.md#web-api)。 |
 | `GET /api/projects/{id}` | 查看 `executing` 和 `discussing`。`current_order_ids` 只含当前批次，`view.work_orders` 保留历史。 |
-| `POST /turn` | 提交 `text` 和 `mode`（`assistant`、`chat` 或 `plan`），继续讨论或制定计划。 |
+| `POST /turn` | 提交 `text` 和 `mode`（`assistant`、`chat` 或 `plan`），可用 [`consultants`](assistant.md#接口) 指定本轮顾问。 |
 | `POST /history` | 按序号读取[早期消息或事件](history.md)，可与 `X-PM-History-Limit` 配合使用。 |
 | `POST /usage` | 按成员、模型、阶段或执行轮次查询[用量](usage.md)。 |
-| `POST /queue` | 排队、暂停、取消或发送普通文字。传 `queue_action`（`add`、`pause`、`cancel`、`send`）、`workspace`、`created_at` 和 `queued_id`。新增时带 `text` 和 `mode`。 |
+| `POST /queue` | 排队、暂停、取消或发送普通文字。传 `queue_action`（`add`、`pause`、`cancel`、`send`）、`workspace`、`created_at` 和 `queued_id`。新增时带 `text` 和 `mode`，可选 `consultants`。 |
 | `POST /memory/search`、`POST /memory`、`POST /memory/forget` | [检索和管理项目记忆](memory.md#存储与接口)。 |
 | `POST /execute` | 提交 `plan` 字段，值为详情中完整的 `workflow.plan` 对象。 |
 | `POST /stop?lane=discussion` | 停止讨论。`lane=execution` 停止执行，省略 `lane` 则停止两者。 |

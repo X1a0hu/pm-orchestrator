@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { RefreshCw, RotateCcw, X, Zap } from "lucide-react";
 import { getModels, type ModelCatalog } from "../api/client";
 import type { HarnessBackend, HarnessesResponse, ProjectHarnessConfig, ReasoningEffort, RoleAssignment, RoleManifest, RoutingTier } from "../types/api";
 import { roleTargets, routingTiers, updateModel, updateTier, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
-import { modelLabel, roleLabel, routingTierLabels } from "../utils/format";
+import { engineChoiceLabel, modelLabel, roleLabel, routingTierLabels } from "../utils/format";
+import { advisorTargets } from "../utils/consultation";
 
 // Pickers for the same engine share a pending request and update together.
 function createCatalog(backend: HarnessBackend) {
@@ -156,12 +157,13 @@ interface DialogProps {
   workspace?: string;
   initialRole: string;
   session: boolean;
+  creating?: boolean;
   running: boolean;
   onClose: () => void;
   onSave: (config: ProjectHarnessConfig | null) => Promise<void>;
 }
 
-export function ModelDialog({ engines, config, roles, members = [], workspace, initialRole, session, running, onSave, onClose }: DialogProps) {
+export function ModelDialog({ engines, config, roles, members = [], workspace, initialRole, session, creating, running, onSave, onClose }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
   const [target, setTarget] = useState(initialRole ? "role:" + initialRole : "");
   // Keep the two namespaces separate even for a custom role named “fast”.
@@ -176,18 +178,20 @@ export function ModelDialog({ engines, config, roles, members = [], workspace, i
   const instances = new Map(members.filter(m => m.instance_id !== m.role_id && !reserved.has(m.instance_id))
     .map(m => [m.instance_id, m]));
   const targets = roleTargets(available.roles, draft, initialRole).filter(id => !instances.has(id));
+  const advisors = advisorTargets(available.roles, targets);
+  const advisor = advisors.has(role) ? role.slice("consult:".length) : "";
   const member = instances.get(role);
   const binding = tier ? draft.tier_bindings?.[tier] : draft.role_bindings[role];
-  const fallback = member && (draft.role_bindings[member.role_id] ??
+  const fallback = advisor ? draft.role_bindings[advisor] : member && (draft.role_bindings[member.role_id] ??
     (member.routing_tier ? draft.tier_bindings?.[member.routing_tier] : undefined));
-  const inherited = tier ? "未启用此档位" : member
+  const inherited = tier ? "未启用此档位" : advisor ? "沿用角色 · " + modelLabel(engines, draft, advisor) : member
     ? "沿用角色或任务配置 · " + modelLabel(engines, draft, member.role_id, "", member.routing_tier)
     : role && !["pm", "review"].includes(role) && draft.tier_bindings
       ? "按任务档位或默认模型" : "跟随默认 · " + modelLabel(engines, draft);
   const backend = binding?.backend ?? fallback?.backend ?? draft.default_backend;
   const inheritedModel = fallback ? fallback.model : draft.default_model;
   const model = (target ? binding?.model : draft.default_model) ?? "";
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = ref.current!;
     dialog.showModal();
     return () => dialog.close();
@@ -211,10 +215,10 @@ export function ModelDialog({ engines, config, roles, members = [], workspace, i
     }
   }
   return <dialog ref={ref} className="app-dialog model-dialog" aria-label="模型选择"
-    onCancel={event => { event.preventDefault(); if (!busy) onClose(); }}>
+    onCancel={event => { event.preventDefault(); event.stopPropagation(); if (!busy) onClose(); }}>
     <form onSubmit={event => { event.preventDefault(); void save(draft); }}>
       <div className="dialog-head">
-        <strong>{session ? "当前会话模型" : "新会话默认模型"}</strong>
+        <strong>{creating ? "仅设置本次新会话" : session ? "当前会话模型" : "新会话默认模型"}</strong>
         <button type="button" className="icon-btn" disabled={busy} onClick={onClose} aria-label="关闭"><X size={16}/></button>
       </div>
       <div className="dialog-body">
@@ -232,11 +236,17 @@ export function ModelDialog({ engines, config, roles, members = [], workspace, i
               </option>)}
             </optgroup>}
             <optgroup label="按角色或成员">
-              {targets.map(id => <option key={id} value={"role:" + id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
+              {targets.filter(id => !advisors.has(id)).map(id => <option key={id} value={"role:" + id}>{roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}</option>)}
             </optgroup>
+            {!!advisors.size && <optgroup label="仅用于只读咨询">
+              {Array.from(advisors, id => <option key={id} value={"role:" + id}>
+                {roleLabel(id)}{draft.role_bindings[id] ? " · 已指定" : ""}
+              </option>)}
+            </optgroup>}
           </select>
         </label>
-        {tier ? <span className="field-helper">选择引擎即可启用此档位。PM 可按任务选用已启用的档位，指定成员和角色的设置优先。档位不改变权限或验收要求。</span>
+        {advisor ? <span className="field-helper">只为{roleLabel(advisor)}的咨询选择模型。可选 Antigravity 接入 Gemini，或在引擎设置中配置 Gemini 兼容接口。执行和终审仍沿用各自的设置。</span>
+          : tier ? <span className="field-helper">选择引擎即可启用此档位。PM 可按任务选用已启用的档位，指定成员和角色的设置优先。档位不改变权限或验收要求。</span>
           : <span className="field-helper">完整流程中，QA 和 PM 终审须独立于被审代码的作者。请为开发与审查分别指定模型，使用同一模型的其他引擎仍视为同一作者。</span>}
         {role === "review" && <span className="field-helper">代码终审可单独指定模型，项目经理仍可使用原模型讨论和规划。QA 与作者模型冲突时也可选用此模型。</span>}
         {member && <span className="field-helper">此设置仅用于当前会话中编号为 {role} 的成员，优先于角色和任务档位。更改后请更新待确认的派工预览。</span>}
@@ -254,7 +264,7 @@ export function ModelDialog({ engines, config, roles, members = [], workspace, i
             onChange={e => update(e.target.value as HarnessBackend | "")}>
             {target && <option value="">{inherited}</option>}
             {engines?.harnesses.map(h => <option key={h.backend} value={h.backend}>
-              {h.display_name}{h.authenticated ? "" : h.available ? " · 未就绪" : " · 未安装"}
+              {engineChoiceLabel(h.backend, h.display_name)}{h.authenticated ? "" : h.available ? " · 未就绪" : " · 未安装"}
             </option>)}
           </select>
         </label>

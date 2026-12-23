@@ -31,6 +31,16 @@
 }
 .drawer-title svg { color: var(--color-ink-secondary); }
 .drawer-scroll > .segment-row { display: grid; grid-template-columns: 1fr 1fr; }
+.drawer-scroll > .segment-row[data-members=true] { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.drawer-scroll > .segment-row[data-members=true] .segment-btn { white-space: normal; height: auto; min-height: 32px; }
+.drawer-scroll > .segment-row[data-members=true] svg { display: none; }
+.drawer-member { min-width: 0; container-type: inline-size; }
+.drawer-member > .select { width: 100%; text-overflow: ellipsis; margin-bottom: 14px; }
+.drawer-member .member-thread { gap: 12px; padding-bottom: 8px; }
+.drawer-member .chat-column .bubble--bot:not(.bubble--error), .drawer-member .member-task { font-size: 14px; }
+.drawer-member .bubble-author-row { flex-wrap: wrap; }
+.drawer-member .bubble-author-row strong { overflow-wrap: anywhere; }
+.drawer-member .bubble-author-row time, .drawer-member .chat-day-stamp { color: var(--color-ink-secondary); }
 .drawer-scroll .segment-btn { padding-inline: 4px; justify-content: center; }
 .drawer-scroll .segment-btn[aria-pressed="true"] svg { color: var(--color-accent-text); }
 .drawer-scroll .activity-order-row .header-pill { max-width: 70%; }

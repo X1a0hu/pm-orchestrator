@@ -15,6 +15,8 @@
 
 快捷档 `fast` 和 Codex 的速度开关 Fast 相互独立。前者代表一组用户选择的模型参数，后者对应 `service_tier: "priority"`，可能增加用量。选择快捷档不会自动开启 Codex Fast。
 
+在 **应用范围 → 仅用于只读咨询** 中可单独指定顾问模型，点名和 PM 自动咨询都会使用。以界面设计师为例，先查 `role_bindings["consult:ui"]`，未指定时查 `role_bindings["ui"]`，最后沿用会话默认模型。只读咨询不采用工单的任务档位。执行成员的编号不能使用保留前缀 `consult:`。参见 [Gemini 与 Codex 混合配置](gemini.md)。
+
 ## 配置示例
 
 以下是创建真实会话时的 `harness_config` 示例。请将示例模型 ID 替换为相应引擎已支持的模型，按需省略未使用的档位。配置对象中不需要填入凭据。

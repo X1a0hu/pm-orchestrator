@@ -440,6 +440,9 @@ def test_budget_preserves_relevant_and_recallable_items(store):
 
 def test_credential_redaction_and_attachment_exclusion_before_archiving(store):
     assert memory.redact("pm_orchestrator") == "pm_orchestrator"
+    google_key = "AIza" + "aB_-9" * 7
+    assert memory.redact(f"顾问 {google_key} 已接入") == "顾问 [已隐藏] 已接入"
+    assert memory.redact("AIza 示例") == "AIza 示例"
     sensitive = 'password="two words"\nAuthorization: Basic abc123\n---' \
                 '\n-----BEGIN PRIVATE KEY-----\nraw-value\n-----END PRIVATE KEY-----'
     entry = change(store, text=sensitive)

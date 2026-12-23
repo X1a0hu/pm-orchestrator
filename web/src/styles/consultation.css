@@ -1,0 +1,192 @@
+/* One-turn routing in the composer */
+.pick-advisors, .consultant-chips button, .consultation-card button, .consultant-heading button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 4px 8px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-accent-text);
+  cursor: pointer;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.pick-advisors {
+  flex: none;
+  color: var(--color-ink-secondary);
+  padding-inline: 6px;
+}
+.pick-advisors[data-selected=true], .consultant-chips button {
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
+}
+:is(.pick-advisors, .consultant-chips button, .consultation-card button, .consultant-heading button):hover:not(:disabled) {
+  color: var(--color-ink);
+  background: var(--color-raised);
+}
+.consultant-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.consultant-chips button { max-width: 100%; padding-left: 6px; border-radius: 18px; }
+.consultant-chips button > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.consultant-chips [role=alert] { color: var(--color-danger); font-size: 12px; }
+.mention-matches {
+  min-width: 0;
+  max-height: min(200px, 26dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--color-inset);
+  padding: 4px;
+  border: 1px solid var(--color-edge-strong);
+  border-radius: var(--radius-sm);
+}
+.mention-matches button, .consultant-option > button:first-child {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  width: 100%;
+  cursor: pointer;
+  color: var(--color-ink);
+  text-align: left;
+  font-size: 13px;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+}
+.mention-matches button { min-height: 44px; }
+.mention-matches button[aria-selected=true] { background: var(--color-selected); box-shadow: inset 3px 0 var(--color-accent); }
+.mention-matches button:hover { background: var(--color-raised-hover); }
+.mention-matches small, .consultant-option small, .consultation-member-info small, .consultation-excerpt small {
+  font-size: 12px;
+  color: var(--color-ink-secondary);
+  font-weight: 400;
+}
+.mention-matches small, .mention-matches strong, .consultant-option small, .consultation-member-info small,
+.consultation-member-info strong, .consultation-preview {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.mention-matches strong, .consultation-member-info strong { flex: 0 0 auto; max-width: 52%; }
+.mention-matches small { margin-left: auto; }
+
+/* The picker uses the same model scopes in the main input and new-session form. */
+.app-dialog.consultant-picker { width: min(440px, calc(100% - 24px)); max-height: min(92dvh, 760px); }
+.consultant-picker .dialog-body { gap: 10px; }
+.consultant-picker .consultant-modes { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.consultant-modes button {
+  font-size: 13px;
+  font-weight: 550;
+  cursor: pointer;
+  border-radius: 9px;
+  border: 1px solid var(--color-edge-strong);
+  min-height: 40px;
+  color: var(--color-ink-secondary);
+  background: transparent;
+}
+.consultant-modes button:hover, .consultant-option:not([data-active=true]):has(button:first-child:hover:enabled) {
+  background: var(--color-raised);
+}
+.consultant-modes button[aria-pressed=true], .consultant-option[data-active=true] {
+  border-color: var(--color-accent-border);
+  background: var(--color-accent-soft);
+  color: var(--color-accent-text);
+}
+.consultant-hint { color: var(--color-ink-secondary); font-size: 12.5px; line-height: 1.65; }
+.consultant-heading { display: flex; align-items: center; gap: 8px; min-height: 30px; font-size: 13px; }
+.consultant-heading span { color: var(--color-ink-secondary); font-variant-numeric: tabular-nums; }
+.consultant-heading button { margin-left: auto; }
+.consultant-options { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.consultant-option {
+  display: flex;
+  align-items: center;
+  padding-right: 6px;
+  border: 1px solid var(--color-edge);
+  border-radius: 11px;
+}
+.consultant-option > button:first-child { padding-block: 7px; }
+.consultant-option > button:first-child:disabled { opacity: .55; cursor: not-allowed; }
+.consultant-option button > span:not(:first-child, :last-child) { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.consultant-option .icon-btn { width: 36px; height: 36px; }
+.consultant-check {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  margin-left: auto;
+  flex: none;
+  border: 1px solid var(--color-ink-tertiary);
+  border-radius: 5px;
+}
+.consultant-option[data-active=true] .consultant-check {
+  color: var(--color-accent-ink);
+  background: var(--color-accent);
+  border-color: transparent;
+}
+
+/* Compact, keyboard-expandable public replies below the original question. */
+.consultation-card {
+  border: 1px solid var(--color-edge-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-card);
+  color: var(--color-ink);
+  font-size: 13px;
+}
+.consultation-card header, .consultation-member summary, .consultation-member-info > span:first-child {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.consultation-card header {
+  min-height: 40px;
+  padding: 4px 8px 4px 14px;
+  border-radius: var(--radius-md) var(--radius-md) 0 0;
+  background: var(--color-inset);
+  font-size: 12px;
+  color: var(--color-ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.consultation-card header strong { color: var(--color-ink); font-weight: 600; font-size: 13px; }
+.consultation-card header button { margin-left: auto; }
+.consultation-member { border-top: 1px solid var(--color-edge); }
+.consultation-member summary { padding: 10px 14px; list-style: none; cursor: pointer; min-height: 52px; }
+.consultation-member summary::-webkit-details-marker { display: none; }
+.consultation-member summary:hover { background: var(--color-accent-soft); }
+.consultation-member summary:focus-visible { outline-offset: -3px; }
+.consultation-member:last-child summary { border-radius: 0 0 var(--radius-md) var(--radius-md); }
+.consultation-member-info { min-width: 0; flex: 1; }
+.consultation-member summary > svg:last-child { flex: none; color: var(--color-ink-secondary); }
+.consultation-member[open] summary > svg:last-child { transform: rotate(180deg); }
+.consultation-preview { margin-top: 1px; color: var(--color-ink-secondary); }
+.consultation-member[open] :is(.consultation-preview, .consultation-member-info small) { display: none; }
+.consultation-status { color: var(--color-accent-text); font-size: 12px; }
+.consultation-member[data-state=replied] .consultation-status { color: var(--color-success); }
+.consultation-member:is([data-state=failed], [data-state=interrupted]) .consultation-status { color: var(--color-warning); }
+.consultation-excerpt { padding: 0 14px 12px 53px; overflow-wrap: anywhere; }
+.consultation-excerpt p { margin: 6px 0; white-space: pre-wrap; font-size: 14px; line-height: 1.75; }
+.consultation-excerpt p strong { display: block; color: var(--color-ink-secondary); font-size: 12px; }
+.consultation-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-left: -6px; }
+@container (max-width: 610px) {
+  .composer-toolbar .pick-advisors { width: 34px; height: 36px; padding-inline: 0; }
+  .composer-toolbar .pick-advisors > span { display: none; }
+}
+@container (max-width: 480px) {
+  .consultation-member summary { gap: 7px; padding: 10px; }
+  .consultation-member-info > span:first-child { display: block; }
+  .consultation-member-info strong { max-width: 100%; }
+  .consultation-card header { gap: 6px; padding-inline: 10px 4px; }
+  .consultation-excerpt { padding: 0 12px 10px; }
+  .composer-toolbar .composer-engine-pill { padding-inline: 4px; gap: 0; flex: none; min-height: 36px; min-width: 30px; justify-content: center; }
+  .composer-toolbar .composer-engine-pill .engine-icon { display: block; }
+  .composer-toolbar .composer-engine-pill :is(.model-short, svg:last-child) { display: none; }
+}
+@media (pointer: coarse) {
+  .consultant-option .icon-btn, .consultant-modes button, .consultant-heading button, .consultation-card button { min-height: 44px; }
+  .consultant-option .icon-btn { width: 44px; }
+  .consultant-chips button { min-height: 38px; }
+}

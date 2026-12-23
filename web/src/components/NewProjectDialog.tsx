@@ -6,13 +6,14 @@ import type {
 } from "../types/api";
 import { CloseIcon } from "./Icons";
 import { Readiness } from "./HarnessSettingsDialog";
-import { ModelPicker } from "./ModelPicker";
+import { ModelDialog, ModelPicker } from "./ModelPicker";
+import { useConsultation } from "./ConsultantPicker";
+import { advisorTargets } from "../utils/consultation";
 import { roleTargets, routingTiers, updateModel, updateTier, useWorkspaceRoles, type ModelTuning } from "../utils/modelConfig";
-import { defaultHarness, modelLabel, roleLabel, routingTierLabels } from "../utils/format";
+import { defaultHarness, engineChoiceLabel, modelLabel, roleLabel, routingTierLabels } from "../utils/format";
 import { automaticHint, creationOptions, deliveryHint, type ComposerMode } from "../utils/delivery";
 
 const backends = ["codex", "antigravity", "custom_api"] as const;
-const labels = {codex: "Codex", antigravity: "Antigravity", custom_api: "自定义接口"};
 
 const intents = {
   auto: ["自动判断", "根据需求和目录现状判断变更范围。"],
@@ -34,7 +35,7 @@ interface NewProjectDialogProps {
 }
 
 export function NewProjectDialog({
-  roles, engines, onSettings,
+  roles = [], engines, onSettings,
   open,
   initialPath,
   initialDemo,
@@ -54,6 +55,7 @@ export function NewProjectDialog({
   const [workflow, setWorkflow] = useState<ComposerMode>("plan");
   const [advanced, setAdvanced] = useState(false);
   const [override, setOverride] = useState<ProjectHarnessConfig | null>(null);
+  const [consultationTarget, setConsultationTarget] = useState<string | null>(null);
   const harness = override ?? defaultHarness(engines);
   const {default_backend: backend, role_bindings: bindings} = harness;
   const status = (key: HarnessBackend) => engines?.harnesses.find(h => h.backend === key);
@@ -66,6 +68,10 @@ export function NewProjectDialog({
 
   const [path, setPath] = useState(initialPath ?? config?.workspace ?? "");
   const deliveryEnabled = mode === "live" && !!config?.auto_delivery_enabled && path === config.workspace;
+  const roleWorkspace = path === config?.workspace ? undefined : path;
+  const consultation = useConsultation({roles, engines, config: harness, workspace: roleWorkspace, onSettings: setConsultationTarget,
+    disabled: submitting, enabled: open && mode === "live" && workflow !== "auto", input: requestRef,
+    text: userRequest, setText: value => { setMode(mode); setUserRequest(value); setError(""); }});
   useEffect(() => {
     if (!deliveryEnabled && workflow === "auto") setWorkflow("plan");
   }, [deliveryEnabled, workflow]);
@@ -84,7 +90,9 @@ export function NewProjectDialog({
     if (!open) {
       setMode(null);
       setOverride(null);
+      setConsultationTarget(null);
       setAdvanced(false);
+      consultation.reset();
     } else if (engines && !modeChoice) {
       // Refreshing credentials must not silently switch an offline draft to live.
       setMode(mode);
@@ -138,7 +146,7 @@ export function NewProjectDialog({
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
-    if (submitting) return;
+    if (submitting || consultation.invalid) return;
     if (mode === "live" && !userRequest.trim()) {
       setError("请填写需求描述。");
       requestRef.current?.focus();
@@ -151,6 +159,7 @@ export function NewProjectDialog({
         mode,
         ...(mode === "live" && {
           ...creationOptions(workflow === "auto" && !deliveryEnabled ? "plan" : workflow),
+          consultants: consultation.selected,
           harness_config: harness,
           workspace_path: path, create_workspace_if_missing: create, change_intent: intent,
         }),
@@ -239,6 +248,8 @@ export function NewProjectDialog({
             <label htmlFor="new-project-request" className="field-label">
               {mode === "demo" ? "需求描述（留空采用默认）" : "需求描述（必填）"}
             </label>
+            {consultation.chips}
+            {consultation.suggestions}
             <textarea
               ref={requestRef}
               id="new-project-request"
@@ -249,11 +260,8 @@ export function NewProjectDialog({
                   : "例如：做一个能按天安排行程的旅行助手"
               }
               value={userRequest}
-              onChange={(event) => {
-                setMode(mode);
-                setUserRequest(event.target.value);
-                if (error) setError("");
-              }}
+              {...consultation.inputProps}
+              onKeyDown={consultation.handleKey}
               required={mode === "live"}
               aria-invalid={mode === "live" && !!error && !userRequest.trim()}
               aria-describedby={error ? "new-project-error" : undefined}
@@ -272,9 +280,12 @@ export function NewProjectDialog({
               <div className="dialog-modes" role="group" aria-label="会话方式">
                 <button type="button" aria-pressed={workflow === "plan"} onClick={() => setWorkflow("plan")}>先规划</button>
                 <button type="button" aria-pressed={workflow === "chat"} onClick={() => setWorkflow("chat")}>只对话</button>
-                {deliveryEnabled && <button type="button" className="auto-mode" aria-pressed={workflow === "auto"}
+                {deliveryEnabled && <button type="button" className="auto-mode"
+                  disabled={!!consultation.selected} title={consultation.selected ? "请先恢复 PM 按需邀请" : automaticHint}
+                  aria-pressed={workflow === "auto"}
                   onClick={() => setWorkflow("auto")}>自动交付</button>}
               </div>
+              {consultation.picker}
               <span className="field-helper">
                 {workflow === "chat" ? "只读讨论，随时可以生成计划。" :
                   !deliveryEnabled ? "确认计划后才会修改文件。" : workflow === "auto" ? automaticHint : deliveryHint}
@@ -291,13 +302,13 @@ export function NewProjectDialog({
               <button type="button" className="btn" onClick={onSettings}>引擎与 API</button>
             </div>
             {unready.length > 0 && <span role="status" className="field-helper field-helper--error">
-              部分引擎尚未就绪，请检查{unready.map(key => labels[key]).join("、")}。
+              部分引擎尚未就绪，请检查{unready.map(key => engineChoiceLabel(key, status(key)?.display_name)).join("、")}。
             </span>}
             <details className="new-project-advanced" open={advanced}
               onToggle={event => setAdvanced(event.currentTarget.open)}>
               <summary className="field-label">高级设置 · 引擎、模型、角色与变更意图</summary>
               {open && advanced && <ProjectOptions engines={engines} harness={harness}
-                roles={roles} workspace={path === config?.workspace ? undefined : path}
+                roles={roles} workspace={roleWorkspace}
                 onChange={next => { setOverride(next); setError(""); }} intent={intent} setIntent={setIntent} />}
             </details>
           </>}
@@ -311,13 +322,16 @@ export function NewProjectDialog({
           <button
             type="submit"
             className={workflow === "auto" && deliveryEnabled ? "btn btn--delivery" : "btn btn--primary"}
-            disabled={submitting}
+            disabled={submitting || consultation.invalid}
           >
             {submitting ? "正在创建…" : mode === "demo" ? "启动演示" :
               workflow === "auto" && deliveryEnabled ? "发送并自动交付" : workflow === "chat" ? "发送" : "生成计划"}
           </button>
         </div>
       </form>
+      {open && consultationTarget !== null && <ModelDialog engines={engines} config={harness} roles={roles}
+        workspace={roleWorkspace} initialRole={consultationTarget} session running={submitting} creating
+        onClose={() => setConsultationTarget(null)} onSave={async next => { setOverride(next); setError(""); }}/>}
     </dialog>
   );
 }
@@ -333,6 +347,9 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
 }) {
   const {default_backend: backend, role_bindings: bindings} = harness;
   const available = useWorkspaceRoles(roles, workspace);
+  const targets = roleTargets(available.roles, harness);
+  const advisors = advisorTargets(available.roles, targets);
+  const label = (key: HarnessBackend) => engineChoiceLabel(key, engines?.harnesses.find(h => h.backend === key)?.display_name);
   const tuning = {effort: harness.default_effort, service_tier: harness.default_service_tier};
 
   function bindingRow(id: string, title: string, binding: RoleHarnessBinding | undefined, empty: string,
@@ -342,7 +359,7 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
       <select id={id} className="select" value={binding?.backend ?? ""}
         onChange={e => onChange(update(e.target.value as HarnessBackend | ""))}>
         <option value="">{empty}</option>
-        {backends.map(k => <option key={k} value={k}>{labels[k]}</option>)}
+        {backends.map(k => <option key={k} value={k}>{label(k)}</option>)}
       </select>
       <ModelPicker key={binding?.backend ?? "inherit"} label={title + "模型"} engines={engines}
         disabled={!binding} backend={binding?.backend ?? backend}
@@ -362,7 +379,7 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
               onChange(updateModel(harness, "", key));
             }
           }}>
-          {labels[key]}{key === "custom_api" ? " (DeepSeek 等)" : " (本机)"}
+          {label(key)}{key !== "custom_api" && " (本机)"}
           <Readiness status={engines?.harnesses.find(h => h.backend === key)} />
         </button>)}
       </div>
@@ -381,9 +398,14 @@ function ProjectOptions({engines, harness, roles, workspace, onChange, intent, s
     <details className="role-engines">
       <summary className="field-label">按角色混搭引擎（可选） · {Object.keys(bindings).length} 项覆盖</summary>
       {available.error && <span className="field-helper field-helper--error" role="alert">{available.error}</span>}
-      {roleTargets(available.roles, harness).map(role => bindingRow("engine-" + role, roleLabel(role), bindings[role],
+      {targets.filter(id => !advisors.has(id)).map(role => bindingRow("engine-" + role, roleLabel(role), bindings[role],
         harness.tier_bindings && !["pm", "review"].includes(role) ? "按档位或默认模型" : "跟随项目默认",
         (key, model, options) => updateModel(harness, role, key, model, options)))}
+      {!!advisors.size && <details className="role-engines">
+        <summary className="field-label">仅用于只读咨询</summary>
+        {Array.from(advisors, id => bindingRow("engine-" + id, roleLabel(id), bindings[id], "沿用角色模型",
+          (key, model, options) => updateModel(harness, id, key, model, options)))}
+      </details>}
     </details>
     <div className="field">
       <span className="field-label">变更意图</span>

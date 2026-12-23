@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
@@ -154,6 +155,17 @@ _ATTACHED_TURN = '''(COALESCE(json_array_length(data,'$.metadata.attachments'),0
 _PUBLIC_MESSAGES = f'''json_extract(data,'$.role') IN ('pm','user') AND json_extract(data,'$.kind') IN
     ('request','answer','question','chat','plan','iteration')
     AND NOT {_ATTACHED_TURN}'''
+
+# Apply the same allowlist to hits, titles and neighbouring messages. Legacy
+# rows can be malformed. Never truncate a credential before redacting it.
+_SEARCHABLE_MESSAGE = f"""length(CAST(data AS BLOB)) <= 262144 AND json_valid(data)
+    AND {_PUBLIC_MESSAGES} AND json_type(data,'$.content')='text'
+    AND json_extract(data,'$.project_id')=messages.project_id
+    AND COALESCE(json_type(data,'$.metadata'),'object')='object'
+    AND COALESCE(json_type(data,'$.metadata.attachments'),'array')='array'
+    AND COALESCE(json_type(data,'$.metadata.from_attachments'),'false')='false'"""
+_SEARCH_ROWS = 1000
+_SEARCH_CHARS = 512 * 1024
 
 # Only these routine events can be skipped inside an idle chat snapshot.
 # A new, unknown or malformed event always forces the full event read.
@@ -654,6 +666,56 @@ class StateStore:
             *scope, *scope, limit, offset)
         return [MemorySource(**row) for row in rows]
 
+    def search_messages(self, query: str, *, before: int | None = None, limit: int = 12,
+                        target: str | None = None) -> dict:
+        """Search one bounded window of the active database in insertion order."""
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        hits = []
+        remaining = _SEARCH_CHARS
+        cursor = None
+        with self._transaction(read_only=True) as db:
+            # Keep hidden rows in the scan budget too. An archive with millions
+            # of messages must not turn one page into an unbounded table scan.
+            rows = db.execute(f'''SELECT messages.rowid, messages.project_id, seq, m.created_at, m.title,
+                    CASE WHEN m.project_id IS NOT NULL AND {_SEARCHABLE_MESSAGE}
+                         THEN json_extract(data,'$.role','$.content','$.created_at') END AS visible
+                FROM messages LEFT JOIN project_meta m ON m.project_id=messages.project_id
+                 AND m.session_state='active' AND m.mode='live' AND (? IS NULL OR m.workspace_path=?)
+                WHERE messages.rowid<? ORDER BY messages.rowid DESC LIMIT ?''',
+                (target, target, before or 2**63 - 1, _SEARCH_ROWS + 1))
+            for index, row in enumerate(rows):
+                if index == _SEARCH_ROWS or remaining <= 0 or len(hits) >= limit:
+                    return {'hits': hits, 'next_before': cursor}
+                cursor = row['rowid']
+                if not row['visible']:
+                    continue
+                role, body, sent_at = json.loads(row['visible'])
+                remaining -= len(body)
+                text = redact(body)
+                if not (match := pattern.search(text)):
+                    continue
+                pid, seq = row['project_id'], row['seq']
+                nearby = {r['seq']: r for r in db.execute(f'''
+                    SELECT seq, json_extract(data,'$.role') AS role, json_extract(data,'$.content') AS content
+                    FROM messages WHERE project_id=? AND seq IN (1,?,?) AND {_SEARCHABLE_MESSAGE}''',
+                    (pid, seq - 1, seq + 1))}
+                # user_request can repeat an excluded attachment turn. Only
+                # fall back to the first message if it passed the same filter.
+                title = row['title'] or (nearby[1]['content'] if 1 in nearby else '')
+                start, end = match.span()
+                hit = {
+                    'project_id': pid, 'created_at': row['created_at'], 'seq': seq,
+                    'title': ' '.join(redact(title).split())[:120], 'role': role,
+                    'sent_at': redact(sent_at)[:80] if isinstance(sent_at, str) else '',
+                    'before': ('…' if start > 320 else '') + text[max(0, start - 320):start],
+                    'match': match.group(), 'after': text[end:end + 320] + ('…' if end + 320 < len(text) else ''),
+                }
+                for name, position in (('previous', seq - 1), ('next', seq + 1)):
+                    if other := nearby.get(position):
+                        hit[name] = {'role': other['role'], 'text': excerpt(other['content'], 240)}
+                hits.append(hit)
+        return {'hits': hits, 'next_before': None}
+
     def list_projects(self, *, include_inactive: bool = False, workspace: str = '') -> list[ProjectSummary]:
         # Fetch the sidebar in one snapshot. Keep work orders separate so a
         # project with many orders doesn't repeat its metadata in every row.
@@ -666,6 +728,7 @@ class StateStore:
                         AND COALESCE(json_extract(data,'$.status'),'pending')='pending') AS pending_approval_count,
                     json_extract(b.data,'$.selected_members') AS members,
                     json_extract(w.data,'$.mode') AS workflow_mode, json_extract(w.data,'$.consultants') AS consultants,
+                    COALESCE(json_extract(w.data,'$.mode')='plan' AND json_type(w.data,'$.plan')='object', 0) AS has_plan,
                     {_STEP_FLAGS}
                 FROM projects p JOIN project_meta m USING(project_id)
                 LEFT JOIN briefs b USING(project_id) LEFT JOIN workflows w USING(project_id)
@@ -1052,7 +1115,7 @@ class StateStore:
                 if prior:
                     if prior['data']:
                         original = QueuedTurn.model_validate_json(prior['data'])
-                        if (original.mode, original.text) != (item.mode, item.text):
+                        if original.model_copy(update={'paused': item.paused}) != item:
                             raise OrchestratorError('消息编号已被不同内容使用')
                     return  # An acknowledgement may have been lost after acceptance or cancellation.
                 if len(self.pending_turns(pid)) >= 100:
@@ -1090,7 +1153,8 @@ class StateStore:
                 # Check ordering and acknowledge in the transaction that commits the user message.
                 queue = self.pending_turns(message.project_id)
                 if (message.role != 'user' or not queue or queue[0].queued_id != queued_id
-                        or queue[0].text != message.content or queue[0].mode != message.metadata.get('mode')):
+                        or queue[0].text != message.content or queue[0].mode != message.metadata.get('mode')
+                        or queue[0].consultants != message.metadata.get('consultants')):
                     raise QueueChangedError('排队消息已处理、已取消或次序已变化')
                 if message.metadata.get('queue_automatic') and (
                         queue[0].paused or self._hold_queued_turn(db, message.project_id, queue[0])):

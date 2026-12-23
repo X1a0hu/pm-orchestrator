@@ -1,6 +1,6 @@
 import { criterionLabel, staleReview, verificationLabel } from "../utils/verification";
-import { useState } from "react";
-import { Activity, ClipboardCheck, PanelRightClose, PanelsTopLeft } from "lucide-react";
+import { useLayoutEffect, useRef, useState } from "react";
+import { Activity, ClipboardCheck, PanelRightClose, PanelsTopLeft, UsersRound } from "lucide-react";
 import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import {
   activityLabel,
@@ -17,6 +17,8 @@ import { BotAvatar } from "./BotAvatar";
 import { ProjectMemory } from "./ProjectMemory";
 import { UsagePanel } from "./UsagePanel";
 import { EarlierHistory } from "./EarlierHistory";
+import { inspectionOptions, MemberThread } from "./MemberThread";
+import { advisorId } from "../utils/consultation";
 
 interface RightDrawerProps {
   workspace?: string;
@@ -27,6 +29,9 @@ interface RightDrawerProps {
   detail: ProjectDetailResponse | null;
   features?: FeatureSettings;
   activeBotId: string;
+  inspectedMember: string;
+  onInspectMember: (id: string) => void;
+  connected: boolean;
   onClose: () => void;
   onSelectBot: (instanceId: string) => void;
 }
@@ -39,16 +44,29 @@ export function RightDrawer({
   open,
   detail,
   features,
+  activeBotId,
+  inspectedMember,
+  onInspectMember,
+  connected,
   onClose,
   onSelectBot,
 }: RightDrawerProps) {
   const [section, setSection] = useState<"overview" | "timeline">("overview");
+  const scroll = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => { if (scroll.current) scroll.current.scrollTop = 0; }, [inspectedMember]);
   const workOrdersEnabled = features?.work_orders_enabled ?? true;
   const devopsEnabled = features?.devops_enabled ?? true;
 
   if (!open) return null;
   const orders = detail ? currentOrders(detail) : [];
   const delivery = detail && deliveryInfo(detail);
+  const members = detail ? inspectionOptions(detail) : null;
+  const selected = members?.get(inspectedMember);
+  const preferred = detail?.workflow.mode === "execute" ? "member:" + activeBotId : advisorId(activeBotId);
+  function show(next: typeof section) {
+    onInspectMember("");
+    setSection(next);
+  }
 
   return (
     <aside className="right-drawer" aria-label="项目实时检查器抽屉">
@@ -64,7 +82,7 @@ export function RightDrawer({
         </button>
       </div>
 
-      <div className="drawer-scroll">
+      <div className="drawer-scroll" ref={scroll}>
         {!detail ? (
           <div className="drawer-card">
             <span className="drawer-section-label">等待任务启动</span>
@@ -76,32 +94,45 @@ export function RightDrawer({
           </div>
         ) : (
           <>
-            <div className="segment-row" role="group" aria-label="检查器视图">
+            <div className="segment-row" role="group" aria-label="检查器视图" data-members={!!members?.size}>
               <button
                 type="button"
                 className="segment-btn"
-                aria-pressed={section === "overview"}
-                onClick={() => setSection("overview")}
+                aria-pressed={!selected && section === "overview"}
+                onClick={() => show("overview")}
               >
                 <ClipboardCheck size={15}/>{workOrdersEnabled ? "交付与工单" : "交付概览"}
               </button>
+              {!!members?.size && <button type="button" className="segment-btn" aria-pressed={!!selected}
+                onClick={() => { if (!selected) onInspectMember(members.has(preferred) ? preferred : members.keys().next().value!); }}>
+                <UsersRound size={15}/>成员记录
+              </button>}
               <button
                 type="button"
                 className="segment-btn"
-                aria-pressed={section === "timeline"}
-                onClick={() => setSection("timeline")}
+                aria-pressed={!selected && section === "timeline"}
+                onClick={() => show("timeline")}
               >
                 <Activity size={15}/>事件流 ({detail.events.at(-1)?.seq ?? 0})
               </button>
             </div>
 
-            {detail.mode === "live" && workspace && createdAt && <ProjectMemory
+            {!selected && detail.mode === "live" && workspace && createdAt && <ProjectMemory
               workspace={workspace} createdAt={createdAt} detail={detail} onChange={onMemoryChange} />}
 
-            {section === "overview" && detail.mode === "live" && workspace && createdAt && <UsagePanel
+            {!selected && section === "overview" && detail.mode === "live" && workspace && createdAt && <UsagePanel
               workspace={workspace} createdAt={createdAt} projectId={detail.view.project_id} running={detail.running} />}
 
-            {section === "timeline" ? (
+            {selected ? <div className="drawer-member">
+              <select className="select" value={inspectedMember} aria-label="查看成员记录"
+                onChange={event => onInspectMember(event.target.value)}>
+                {Array.from(members!, ([id, m]) => <option key={id} value={id}>
+                  {memberLabel(m.roleId, m.instanceId)} · {m.advisor ? "只读咨询" : "任务记录"}
+                </option>)}
+              </select>
+              <MemberThread key={inspectedMember} detail={detail} activeBotId={selected.instanceId} activeMember={selected}
+                inspecting connected={connected}/>
+            </div> : section === "timeline" ? (
               <div className="drawer-card">
                 <span className="drawer-section-label">审计记录</span>
                 {!detail.events.length && <p className="field-helper">暂无事件</p>}

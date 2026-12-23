@@ -19,7 +19,7 @@ from pm_orchestrator.workspace import _opaque_path, _sensitive, in_scope
 _CREDENTIAL = re.compile(
     r"(?i)(?:bearer\s+|authorization:\s*basic\s+|(?:api[_-]?key|password|token|secret|密钥|密码)[\"']?\s*[:=]\s*)"
     r"(?:\"[^\"\n]*\"|'[^'\n]*'|[\"']?[^\s,;，；\"']+)|(?<![a-z0-9])(?:sk-|ghp_|github_pat_)[a-z0-9_-]{8,}"
-    r"|(?<![a-z0-9])pm_[a-z0-9_-]{24,}"
+    r"|(?<![a-z0-9])pm_[a-z0-9_-]{24,}|(?<![a-z0-9])AIza[a-z0-9_-]{35}"
     r"|https?://[^/\s]+:[^/\s]+@|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)")
 
 
