@@ -377,6 +377,13 @@ test("a prepared redispatch keeps the previous failure available without a new b
   const html = render(WorkOrdersView, {detail: retry});
   assert.match(html, /去对话确认派工.*上次受阻（1）.*原工单只读.*旧错误/s);
   assert.doesNotMatch(html, /已阻断|hidden-redispatch-key/);
+  assert.match(sidebar(retry), /data-tone="waiting">上次受阻.*旧错误/s);
+  const earlier = {...previous, order_id: "archived-order"};
+  const withHistory = {...retry, view: {...retry.view, work_orders: [earlier, previous]}};
+  const history = workOrderList(withHistory, {showHistory: true});
+  assert.equal(history.active.order, earlier);
+  assert.equal(history.active.status, "blocked");
+  assert.equal(workOrderList(retry, {features: {qa_enabled: false}}).active.status, "blocked");
   const changed = render(WorkOrdersView, {detail: {...retry, candidate_changed: true}});
   assert.match(changed, /已阻断.*阻断说明.*旧错误/s);
   assert.doesNotMatch(changed, /上次受阻|去对话确认派工/);
