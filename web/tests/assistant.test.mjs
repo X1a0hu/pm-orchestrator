@@ -214,6 +214,45 @@ test("a rejected QA launch has one candidate-bound action and preserves the curr
   }
 });
 
+test("a confirmed QA resume only archives the original launch and missing report from that exact attempt", () => {
+  const timestamp = n => new Date(Date.UTC(2026, 1, 1, 2, 0, n)).toISOString();
+  const reason = "invalid model selection (old)";
+  const qa = {order_id: "q", role_id: "qa", instance_id: "qa", phase: "verification", spec_version: 3,
+    base_snapshot: "abc", project_id: "main", status: "in_progress", attempt_id: "fresh", goal: "检查页面", criteria_ids: []};
+  const ev = (seq, actor, event_type, payload) => ({project_id: "main", seq, actor, event_type, payload, created_at: timestamp(seq)});
+  const start = (n, attempt_id) => ev(n, "qa", "work.started", {order_id: "q", version: 3, snapshot: "abc", attempt_id});
+  const resume = n => ev(n, "pm", "project.resumed", {order_ids: ["q"], phase: "verification", snapshot: "abc"});
+  const events = [start(1, "first"), ev(2, "qa", "work.blocked", {order_id: "q", reason}),
+    ev(4, "system", "project.error", {error: reason}), resume(5), start(6, "second"),
+    ev(7, "qa", "work.blocked", {order_id: "q", reason: "bad report"}),
+    ev(9, "pm", "project.reviewed", {snapshot: "abc", verdict: "blocked", reviewed_attempts: {q: "second"}, failed: []}),
+    resume(10), start(11, "fresh")];
+  const error = {role: "system", actor: "system", kind: "error", project_id: "main", metadata: {},
+    created_at: timestamp(3), message_id: "first", content: reason};
+  const messages = [error, {...error, role: "pm", actor: "pm", kind: "review_summary", message_id: "summary",
+    metadata: {verdict: "blocked"}, created_at: timestamp(8), content: "终审 blocked：旧记录"},
+    {...error, message_id: "again", created_at: timestamp(12)}];
+  const state = {...detail, messages, events, running: true, executing: true, workflow: {mode: "execute", plan},
+    current_order_ids: ["q"], view: {...detail.view, status: "execution", current_spec_version: 3, work_orders: [qa]}};
+  const html = render(state);
+  assert.match(html, /首次启动错误已修正.*上次终审缺少 QA 报告.*旧记录.*bubble--error.*invalid model selection/s);
+  assert.equal(html.match(/bubble--error/g)?.length, 1);
+  assert.doesNotMatch(html, /恢复独立验收|>继续验收</);
+  for (const patch of [{actor: "other"}, {project_id: "other"}, ...[{order_ids: ["other"]}, {phase: "rework"}, {snapshot: "old"}]
+    .map(fields => ({payload: {...resume(5).payload, ...fields}}))]) {
+    const changed = events.map(e => e.event_type === "project.resumed" ? {...e, ...patch} : e);
+    assert.doesNotMatch(render({...state, events: changed}), /首次启动错误已修正|上次终审缺少 QA 报告/);
+  }
+  for (const values of [{snapshot: "old"}, {failed: ["AC-01"]}, {reviewed_attempts: {q: "other"}}]) {
+    const changed = events.map(e => e.event_type === "project.reviewed" ? {...e, payload: {...e.payload, ...values}} : e);
+    assert.doesNotMatch(render({...state, events: changed}), /上次终审缺少 QA 报告/);
+  }
+  const duplicate = {...error, message_id: "duplicate"};
+  assert.doesNotMatch(render({...state, messages: [duplicate, ...messages]}), /首次启动错误已修正/);
+  assert.doesNotMatch(render({...state, events: [...events, ev(13, "pm", "batch.started", {})]}), /首次启动错误已修正|上次终审缺少/);
+  assert.doesNotMatch(render({...state, candidate_changed: true}), /首次启动错误已修正|上次终审缺少/);
+});
+
 test("pin, unpin, assistant messages and explicit confirmation use distinct request bodies", async t => {
   const calls = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {

@@ -1,6 +1,7 @@
 import { ChevronDown, Terminal } from "lucide-react";
-import type { ProjectDetailResponse, ProjectEvent, RoleAssignment } from "../types/api";
-import { memberLabel, shortHash, statusLabel } from "../utils/format";
+import type { FeatureSettings, ProjectDetailResponse, ProjectEvent, RoleAssignment } from "../types/api";
+import { memberLabel, shortHash } from "../utils/format";
+import { ticketContext, ticketLabel } from "../utils/workOrders";
 import { consultationText } from "../utils/collaboration";
 import { DayStamp, MessageByline } from "./MessageTools";
 import { AgentMessage } from "./AgentMessage";
@@ -49,8 +50,9 @@ function exchangesFor(events: ProjectEvent[], id: string, newestFirst: boolean) 
   return (newestFirst ? pairs.reverse() : pairs).flat();
 }
 
-export function MemberThread({ detail, activeBotId, activeMember, connected, inspecting }: {
+export function MemberThread({ detail, activeBotId, activeMember, connected, inspecting, features }: {
   detail: ProjectDetailResponse;
+  features?: FeatureSettings;
   activeBotId: string;
   connected: boolean;
   inspecting?: boolean;
@@ -72,21 +74,25 @@ export function MemberThread({ detail, activeBotId, activeMember, connected, ins
     </div>;
   }
   const orders = detail.view.work_orders.filter(o => o.instance_id === activeBotId).reverse();
+  const tickets = ticketContext(detail, features);
   return (
     <div className="chat-column member-thread">
       <TurnActivity key={activeBotId} member={activeBotId} detail={detail} connected={connected}/>
       {orders.map((order) => {
+        const status = tickets.status(order);
         const result = [...detail.deliverables].reverse().find(d => d.order_id === order.order_id);
         return <article key={order.order_id} className="member-task">
           <header>
             <h2>任务说明 <small>v{order.spec_version}</small></h2>
-            <span className={order.status === "accepted" ? "chip chip--ok" :
-              order.status === "blocked" ? "chip chip--bad" : "chip chip--accent"}>
-              {statusLabel(order.status)}
+            <span className={status === "accepted" ? "chip chip--ok" :
+              status === "blocked" ? "chip chip--bad" : "chip chip--accent"}>
+              {order === tickets.comparing?.qa ? "基线复测中" : ticketLabel(status)}
             </span>
           </header>
-          {order.blocked_reason && <div className="task-warning"><strong>阻断原因</strong>
-            <AgentMessage text={order.blocked_reason}/></div>}
+          {order.blocked_reason && (status === "ready" || status === "redispatch" ?
+            <details className="order-previous-error"><summary>查看上次受阻原因</summary>
+              <AgentMessage text={order.blocked_reason}/></details> :
+            <div className="task-warning"><strong>阻断原因</strong><AgentMessage text={order.blocked_reason}/></div>)}
           <TaskContent detail={detail} order={order}/>
           {result && <div className="task-result">
             <h3>交付结果</h3>

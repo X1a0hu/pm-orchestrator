@@ -9,12 +9,13 @@ import { TurnQueue } from "./TurnQueue";
 import { useConsultation } from "./ConsultantPicker";
 import { ConsultationCard } from "./ConsultationCard";
 import { advisorId, consultationRounds } from "../utils/consultation";
-import { verificationLabel } from "../utils/verification";
+import { resumedQANotices, verificationLabel } from "../utils/verification";
 import { stopProject, type MessageHit } from "../api/client";
 import { MessageContext } from "./MessageSearch";
 import { messageCursor } from "../api/projectSync";
 import { EarlierHistory } from "./EarlierHistory";
-import { baselineRecheck, currentOrders, redispatchPlan, resumeLabel, verificationResume } from "../utils/progress";
+import { currentOrders, resumeLabel } from "../utils/progress";
+import { ticketContext } from "../utils/workOrders";
 import { automaticHint, creationOptions, deliveryHint, deliveryInfo, type ComposerMode } from "../utils/delivery";
 import { ActivitySummaryCard, ExecutionProgress, TurnActivity } from "./ChatActivity";
 import { InlineApprovalCard } from "./InlineApprovalCard";
@@ -331,11 +332,10 @@ export function ChatStage({
   const executionView = !planning && (detail?.workflow.mode === "execute" || scopeLocked);
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
-  const retryPlan = redispatchPlan(detail, config?.features);
-  const verification = verificationResume(detail, config?.features);
-  const comparing = baselineRecheck(detail);
-  const pendingQA = verification && detail
-    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked") : comparing?.qa;
+  const {retry: retryPlan, resume: verification, comparing, ready, liveLabel} =
+    useMemo(() => ticketContext(detail, config?.features), [detail, config?.features]);
+  const recovered = useMemo(() => resumedQANotices(detail), [detail]);
+  const pendingQA = ready || comparing?.qa;
   // A later report failure can follow an older launch error. Collapse only
   // the exact system notice from the same QA order and the matching review.
   const reportInterrupted = verification?.reason === "report" || !!comparing?.qa.blocked_reason &&
@@ -344,6 +344,8 @@ export function ChatStage({
     event.event_type === "work.blocked" && event.payload.order_id === pendingQA.order_id &&
     String(event.payload.reason).startsWith("invalid model selection ("));
   const launchReason = reportInterrupted ? priorLaunch && priorLaunch.payload.reason : pendingQA?.blocked_reason;
+  const matchingErrors = launchReason ? detail?.messages.filter(msg => msg.role === "system" && msg.kind === "error" &&
+    msg.content === launchReason) : undefined;
   const lastReview = detail?.view.latest_review;
   const pausedReview = reportInterrupted && pendingQA && lastReview && lastReview.spec_version === pendingQA.spec_version &&
     lastReview.snapshot_hash === pendingQA.base_snapshot && lastReview.reviewed_attempts?.[pendingQA.order_id] === pendingQA.attempt_id
@@ -608,9 +610,9 @@ export function ChatStage({
     <span className="model-full">{modelPillText}</span><span className="model-short">{shortModel}</span><ChevronDown size={14}/>
   </button>;
   const modeLabel = mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话";
-  const stageStatus = comparing ? "基线复测中" : planning ? "PM 正在规划" : verification ? "可继续验收" :
+  const stageStatus = liveLabel || (planning ? "PM 正在规划" : verification ? "可继续验收" :
     retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
-    plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel;
+    plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel);
   const starters = !detail && mode !== "auto" && <Starters
     scenarios={config?.demo_scenarios ?? []} offline={needsSetup} busy={busy}
     canFill={composerEnabled && !hasDraft} onFill={(text, next) => {
@@ -744,7 +746,7 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              {comparing ? "基线复测中" : executing ? "研发进行中" : verification ? "待验收" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
+              {liveLabel ? "验收中" : executing ? "研发进行中" : verification ? "待验收" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
               <span
@@ -793,9 +795,11 @@ export function ChatStage({
               const found = located?.seq === priorCount + index + 1;
               const round = human && rounds.get(msg.message_id);
               const isError = msg.kind === "error";
-              const launchError = isError && !found && msg.role === "system" && msg.content === launchReason;
+              const previous = recovered.get(msg.message_id);
+              const launchError = isError && !found && msg.role === "system" &&
+                (previous === "launch" || matchingErrors?.length === 1 && matchingErrors[0] === msg);
               const interruptedReview = !found && msg.role === "pm" && msg.kind === "review_summary" &&
-                pausedReview?.verdict === "blocked" && msg.content === "终审 blocked：" + pausedReview.summary;
+                (previous === "review" || pausedReview?.verdict === "blocked" && msg.content === "终审 blocked：" + pausedReview.summary);
               const roleId = authorRoles.get(msg.actor) ?? msg.actor;
               const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
               const questions = Array.isArray(msg.metadata?.questions)
@@ -823,7 +827,7 @@ export function ChatStage({
                   >
                     {launchError || interruptedReview ? <div className="review-summary"><details
                       onToggle={event => { if (event.currentTarget.open) followBottom.current = false; }}>
-                      <summary>{interruptedReview ? "上次终审缺少 QA 报告 · 查看完整记录" : reportInterrupted
+                      <summary>{interruptedReview ? "上次终审缺少 QA 报告 · 查看完整记录" : reportInterrupted || previous === "launch"
                         ? "首次启动错误已修正 · 查看原始记录" : "上次验收未启动 · 查看原始错误"}<ChevronDown size={14} aria-hidden/></summary>
                       {interruptedReview ? <AgentMessage text={msg.content}/> : <div>{msg.content}</div>}
                     </details></div> : human || isError ? <div>{msg.content}</div> :
@@ -981,7 +985,8 @@ export function ChatStage({
         </div>
       ) : (
         <div className="chat-scroll" ref={scrollRef}>
-          <MemberThread detail={detail} activeBotId={activeBotId} activeMember={activeMember} connected={streamConnected} />
+          <MemberThread detail={detail} activeBotId={activeBotId} activeMember={activeMember} connected={streamConnected}
+            features={config?.features} />
         </div>
       )}
 

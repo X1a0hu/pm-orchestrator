@@ -9,8 +9,7 @@ import type {
 } from "../types/api";
 import { defaultHarness, memberLabel, modelLabel, statusLabel } from "../utils/format";
 import { activeAdvisors, advisorStatus } from "../utils/consultation";
-import { baselineRecheck, currentOrders, redispatchPlan, verificationResume } from "../utils/progress";
-import { ticketLabel, ticketStatus } from "../utils/workOrders";
+import { ticketContext, ticketLabel } from "../utils/workOrders";
 import { readPreference, savePreference } from "../utils/preferences";
 import type { Skin } from "../utils/skin";
 import { SkinPicker } from "./SkinPicker";
@@ -65,7 +64,7 @@ function closeSessionMenu() {
 
 type Member = {instanceId: string; roleId: string; status: string; statusText?: string; subtitle: string; tier?: RoutingTier | null};
 
-function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: boolean, awaitingQA: boolean, comparing: boolean): Member[] {
+function participants(detail: ProjectDetailResponse | null, tickets: ReturnType<typeof ticketContext>): Member[] {
   if (!detail) return [];
   if (detail.workflow.mode !== "execute") {
     const current = activeAdvisors(detail);
@@ -81,13 +80,13 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
     team.set(m.instance_id, {instanceId: m.instance_id, roleId: m.role_id, status: "pending", subtitle: m.rationale});
   }
   // Support orders can introduce a member after the brief has been accepted.
-  for (const order of currentOrders(detail)) {
+  for (const order of tickets.current) {
     const id = order.instance_id;
-    const state = ticketStatus(order, awaitingQA || comparing ? "verification" : awaitingRedispatch ? "redispatch" : undefined);
+    const state = tickets.status(order);
     const retry = state === "ready";
     team.set(id, {instanceId: id, roleId: order.role_id, status: retry || state === "redispatch" ? "waiting" : order.status,
       statusText: ticketLabel(state),
-      subtitle: retry && comparing ? "正在复测改动前的基线" :
+      subtitle: retry && tickets.comparing ? "正在复测改动前的基线" :
         retry ? (detail.verification_resume?.reason === "report" ? "QA 报告无效，可继续验收" : "模型参数已修正，可继续验收")
         : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
@@ -175,11 +174,10 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState(() => readPreference("pm-orch-sidebar") === "compact");
   const search = useRef<HTMLInputElement>(null);
   const primary = primarySession(projects);
-  const awaitingRedispatch = !!redispatchPlan(detail, config?.features);
-  const awaitingQA = !!verificationResume(detail, config?.features);
-  const comparing = !!baselineRecheck(detail);
-  const team = useMemo(() => participants(detail, awaitingRedispatch, awaitingQA, comparing),
-    [detail, awaitingRedispatch, awaitingQA, comparing]);
+  const tickets = useMemo(() => ticketContext(detail, config?.features), [detail, config?.features]);
+  const awaitingRedispatch = !!tickets.retry;
+  const awaitingQA = !!tickets.ready;
+  const team = useMemo(() => participants(detail, tickets), [detail, tickets]);
   const preview = detail?.workflow.mode === "plan" && !detail.dispatch_issue && detail.workflow.plan?.dispatch_preview;
   const assigned = team.length > 0;
   const available = roles.filter(r => r.id !== "pm").map(r => ({
@@ -194,7 +192,7 @@ export function Sidebar({
   const provider = engines?.defaults || engines?.harnesses.some(h => h.authenticated)
     ? modelLabel(engines, defaults) : config?.llm.configured ? config.llm.model : "配置默认模型";
   const last = detail?.messages.at(-1);
-  const pmStatus = comparing ? "execution" : detail?.view.status ?? "idle";
+  const pmStatus = tickets.comparing ? "execution" : detail?.view.status ?? "idle";
   const pmMood = awaitingRedispatch || awaitingQA ? "waiting" : moodForStatus(pmStatus, detail?.running);
   const pmLabel = awaitingQA ? "待验收" : awaitingRedispatch ? "待确认" : pmMood === "working" ? "工作中" : statusLabel(pmStatus);
   const pmSelected = activeView === "chat" && activeBotId === "pm";
@@ -239,7 +237,7 @@ export function Sidebar({
       <RailButton label="对话" icon={MessagesSquare} selected={activeView === "chat"} onClick={() => go("chat")}/>
       <RailButton label="智能看板" icon={LayoutDashboard} selected={activeView === "board"} onClick={() => go("board")}/>
       {config?.features?.work_orders_enabled !== false && <RailButton label="工单与进度" icon={ListChecks}
-        selected={activeView === "tasks"} count={detail ? currentOrders(detail).length : 0} onClick={() => go("tasks")}/>}
+        selected={activeView === "tasks"} count={tickets.current.length} onClick={() => go("tasks")}/>}
       <RailButton label="方案与契约" icon={FileText} selected={activeView === "spec"} onClick={() => go("spec")}/>
       <RailButton label="证据与审批" icon={ShieldCheck} selected={activeView === "evidence"}
         count={detail?.view.pending_approvals.length} onClick={() => go("evidence")}/>

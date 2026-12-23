@@ -8,9 +8,8 @@ import {
   formatTime,
   memberLabel,
   shortHash,
-  statusLabel,
 } from "../utils/format";
-import { currentOrders } from "../utils/progress";
+import { ticketContext, ticketLabel } from "../utils/workOrders";
 import { deliveryInfo } from "../utils/delivery";
 import { AgentMessage } from "./AgentMessage";
 import { BotAvatar } from "./BotAvatar";
@@ -58,7 +57,9 @@ export function RightDrawer({
   const devopsEnabled = features?.devops_enabled ?? true;
 
   if (!open) return null;
-  const orders = detail ? currentOrders(detail) : [];
+  const tickets = ticketContext(detail, features);
+  const orders = tickets.current;
+  const previous = !!detail && staleReview(detail);
   const delivery = detail && deliveryInfo(detail);
   const members = detail ? inspectionOptions(detail) : null;
   const selected = members?.get(inspectedMember);
@@ -131,7 +132,7 @@ export function RightDrawer({
                 </option>)}
               </select>
               <MemberThread key={inspectedMember} detail={detail} activeBotId={selected.instanceId} activeMember={selected}
-                inspecting connected={connected}/>
+                inspecting connected={connected} features={features}/>
             </div> : section === "timeline" ? (
               <div className="drawer-card">
                 <span className="drawer-section-label">审计记录</span>
@@ -173,7 +174,7 @@ export function RightDrawer({
                         detail.view.code_accepted ? "chip chip--ok" : "chip"
                       }
                     >
-                      {verificationLabel(detail)}
+                      {tickets.label || verificationLabel(detail)}
                     </span>
                   </div>
                   {delivery && <div className="activity-detail" role="status">
@@ -223,8 +224,9 @@ export function RightDrawer({
                         方案锁定后将按交付物自动派单。
                       </span>
                     ) : (
-                      orders.map((order) => (
-                        <div key={order.order_id} className="activity-order-row">
+                      orders.map((order) => {
+                        const status = tickets.status(order);
+                        return <div key={order.order_id} className="activity-order-row">
                           <button
                             type="button"
                             className="header-pill"
@@ -239,24 +241,24 @@ export function RightDrawer({
                           </button>
                           <span
                             className={
-                              order.status === "accepted"
+                              status === "accepted"
                                 ? "chip chip--ok"
-                                : order.status === "blocked"
+                                : status === "blocked"
                                 ? "chip chip--bad"
                                 : "chip chip--accent"
                             }
                           >
-                            {statusLabel(order.status)}
+                            {ticketLabel(status)}
                           </span>
-                        </div>
-                      ))
+                        </div>;
+                      })
                     )}
                   </div>
                 )}
 
                 {detail.view.latest_review ? (
                   <div className="drawer-card">
-                    <span className="drawer-section-label">{staleReview(detail) ? "历史结论 · 需重新验证" : "最新终审结论"}</span>
+                    <span className="drawer-section-label">{tickets.label ? "上次终审记录" : previous ? "历史结论 · 需重新验证" : "最新终审结论"}</span>
                     <div className="ask-card-subtitle">
                       <AgentMessage text={detail.view.latest_review.summary}/>
                     </div>
@@ -265,14 +267,14 @@ export function RightDrawer({
                         <span className="mono-xs">{c.criterion_id}</span>
                         <span
                           className={
-                            !staleReview(detail) && c.status === "verified"
+                            !previous && c.status === "verified"
                               ? "chip chip--ok"
                               : c.status === "failed"
                               ? "chip chip--bad"
                               : "chip"
                           }
                         >
-                          {staleReview(detail) ? "已失效" : criterionLabel(c)}
+                          {previous ? "已失效" : criterionLabel(c)}
                         </span>
                       </div>
                     ))}

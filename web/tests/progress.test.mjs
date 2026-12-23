@@ -126,6 +126,15 @@ test("only the current independent QA attempt can be shown as regenerating a rep
     const events = detail.events.map(e => e === retry ? {...retry, ...patch} : e);
     assert.equal(executionProgress({...detail, events}).stage, "独立验证");
   }
+  for (const fields of [{base_snapshot: "old"}, {project_id: "other"}, {spec_version: 1}]) {
+    const work_orders = detail.view.work_orders.map(o => o.role_id === "qa" ? {...o, ...fields} : o);
+    const mismatch = executionProgress({...detail, view: {...detail.view, work_orders}});
+    assert.equal(mismatch.verifying, false);
+    assert.equal(mismatch.resubmitting, false);
+  }
+  const empty = structuredClone(detail);
+  empty.view.current_snapshot = empty.view.work_orders[2].base_snapshot = empty.events.at(-2).payload.snapshot = "";
+  assert.equal(executionProgress(empty).resubmitting, false);
   detail.answer_orders = [{status: "in_progress", instance_id: "qa", answer_for: "qa"}];
   assert.equal(executionProgress(detail).verifying, false);
   assert.equal(executionProgress(detail).resubmitting, false);

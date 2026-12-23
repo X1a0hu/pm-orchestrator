@@ -1,6 +1,6 @@
 import type { ProjectDetailResponse, ProjectEvent } from "../types/api";
 import { memberLabel, roleLabel, statusLabel } from "./format";
-import { currentOrders } from "./progress";
+import { ticketContext, ticketLabel } from "./workOrders";
 
 export const groups = ["咨询", "方案", "评审", "派工", "求助", "交付", "返工", "审批", "决策"] as const;
 type Group = (typeof groups)[number];
@@ -40,7 +40,7 @@ const deliveryKey = (id: string, snapshot: unknown, attempt: unknown) => JSON.st
 const questionKey = (id: string, request: unknown) => JSON.stringify([id, text(request)]);
 
 // Actor is the subject of the event. For a dispatch or review request it is the recipient.
-export function collaboration(detail: ProjectDetailResponse) {
+export function collaboration(detail: ProjectDetailResponse, tickets = ticketContext(detail)) {
   const roles = new Map([["pm", "pm"]]);
   for (const member of detail.brief?.selected_members ?? []) roles.set(member.instance_id, member.role_id);
   for (const order of detail.view.work_orders) roles.set(order.instance_id, order.role_id);
@@ -161,6 +161,12 @@ export function collaboration(detail: ProjectDetailResponse) {
         add(e, "pm", actor, "返工", e.event_type === "work.reverify" ? "重新验证" : "补充核查", goal);
         break;
       case "project.resumed":
+        if (p.phase === "verification") {
+          for (const id of list(p.order_ids)) {
+            const order = orders.get(id);
+            if (order?.role_id === "qa") add(e, "pm", order.instance_id, "决策", "继续验收", "开发改动已保留，继续独立验收。");
+          }
+        }
         if (p.phase === "rework" && list(p.extra_rework_ids).length) {
           const members = list(p.extra_rework_ids).map(id => orders.get(id)?.instance_id ?? id);
           add(e, "pm", undefined, "决策", "追加返工", members.join("、") + " · 每单最多再修 " + (p.attempts || 1) + " 次");
@@ -260,13 +266,13 @@ export function collaboration(detail: ProjectDetailResponse) {
     unique.add(labels.get(id)!);
   }
   const name = (id: string) => labels.get(id) ?? id;
-  const active = currentOrders(detail);
+  const active = tickets.current;
   const activeIds = new Set(active.map(o => o.order_id));
   const help = (detail.help_exchanges ?? []).filter(x => activeIds.has(x.request.work_order_id));
   const pendingHelp = new Set(help.filter(x => x.request.blocks_current_order && !x.verification &&
     x.status !== "resolved" && x.status !== "replied").map(x => questionKey(x.request.work_order_id, x.target_order_id)));
   const done = new Set(active.filter(o => ["accepted", "awaiting_review"].includes(o.status)).map(o => o.order_id));
-  const blocked = active.filter(o => o.status === "blocked");
+  const blocked = active.filter(o => tickets.status(o) === "blocked");
   const dependencies = active.filter(o => o.dependencies.length).map(order => ({
     order,
     upstream: order.dependencies.map(id => ({id: orders.get(id)?.instance_id ?? id, submitted: done.has(id),
@@ -278,7 +284,7 @@ export function collaboration(detail: ProjectDetailResponse) {
   for (const [id, action] of busy) {
     if (id.startsWith("consult:") ? detail.discussing : detail.executing) state.set(id, action);
   }
-  for (const order of active) state.set(order.instance_id, statusLabel(order.status));
+  for (const order of active) state.set(order.instance_id, ticketLabel(tickets.status(order)));
   for (const {order} of waiting) state.set(order.instance_id, "等待依赖");
   if (detail.executing) for (const order of detail.answer_orders ?? []) {
     if (order.status === "in_progress" && order.answer_for && activeIds.has(order.answer_for)) {

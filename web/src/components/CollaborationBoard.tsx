@@ -7,6 +7,7 @@ import type { FeatureSettings, ProjectDetailResponse, ProjectSummary } from "../
 import { collaboration, groups, type BoardData, type Exchange } from "../utils/collaboration";
 import { activityAction, formatTime, shortHash, statusLabel } from "../utils/format";
 import { deliveryInfo } from "../utils/delivery";
+import { ticketContext } from "../utils/workOrders";
 import { BotAvatar } from "./BotAvatar";
 import { MenuIcon } from "./Icons";
 import { ReworkCard, type GrantRework } from "./ReworkCard";
@@ -222,13 +223,14 @@ function ActivityFeed({data, member, target, workOrdersEnabled, onReset}: {
   </section>;
 }
 
-function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
+function BoardContent({detail, tickets, workOrdersEnabled, onOrders, onApproval}: {
   detail: ProjectDetailResponse;
+  tickets: ReturnType<typeof ticketContext>;
   workOrdersEnabled: boolean;
   onOrders: () => void;
   onApproval: () => void;
 }) {
-  const data = useMemo(() => collaboration(detail), [detail]);
+  const data = useMemo(() => collaboration(detail, tickets), [detail, tickets]);
   const [{member, target}, setFocus] = useState<{member: string; target?: string}>({member: ""});
   const {active, blocked, waiting, done, name} = data;
   const pending = detail.view.pending_approvals;
@@ -237,10 +239,15 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
   const working = active.filter(o => o.status === "in_progress");
   const latest = detail.events.at(-1);
   const delivery = deliveryInfo(detail);
-  const showChat = !!delivery || !workOrdersEnabled || pending.length || detail.awaiting_input || !active.length || (detail.view.status === "blocked" && !needsAttention);
+  const showChat = !!delivery || !workOrdersEnabled || pending.length || detail.awaiting_input || !active.length ||
+    tickets.ready || tickets.retry || (detail.view.status === "blocked" && !needsAttention);
   const insight = pending.length ? `有 ${pending.length} 项操作等待你审批` :
     paused.length ? `${paused.map(o => name(o.instance_id)).join("、")} 已暂停返工，可在上方追加次数并复验` :
     blocked.length ? `${blocked.map(o => name(o.instance_id)).join("、")} ${workOrdersEnabled ? "的工单受阻" : "执行受阻"}` :
+    tickets.comparing ? "正在隔离副本中复测改动前的基线，完成后将继续独立验收" :
+    tickets.ready ? "开发改动已保留，回到对话即可继续独立验收" :
+    tickets.retry ? "PM 已准备好新的派工方案，请回到对话确认" :
+    tickets.label ? tickets.label :
     detail.view.status === "blocked" ? "当前流程受阻，请在对话中查看原因" :
     detail.awaiting_input ? "PM 正在等待你确认需求" :
     delivery ? delivery.title :
@@ -258,7 +265,8 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
       <div className="board-insight-title">
         <GitPullRequestArrow size={16} /><strong>{insight}</strong>
         <button className="board-link" onClick={showChat ? onApproval : onOrders}>
-          {pending.length ? "处理审批" : showChat ? "查看对话" : "查看工单"}<ChevronRight size={15} />
+          {pending.length ? "处理审批" : tickets.ready ? "去对话继续验收" : tickets.retry ? "去对话确认派工" :
+            showChat ? "查看对话" : "查看工单"}<ChevronRight size={15} />
         </button>
       </div>
       {delivery && detail.delivery?.summary && <p>{detail.delivery.summary}</p>}
@@ -281,6 +289,7 @@ function BoardContent({detail, workOrdersEnabled, onOrders, onApproval}: {
 
 export function CollaborationBoard({detail, features, projects, connected, onMenu, onNew, onChat, onOrders, onApproval, onSelect, onGrant}: BoardProps) {
   const workOrdersEnabled = features?.work_orders_enabled ?? true;
+  const tickets = useMemo(() => ticketContext(detail, features), [detail, features]);
   const active = projects.filter(p => p.session_state === "active");
   return <section className="main-stage collaboration-board" aria-label="智能看板">
     <header className="stage-header">
@@ -300,11 +309,11 @@ export function CollaborationBoard({detail, features, projects, connected, onMen
             {active.map(p =>
               <option key={p.project_id} value={p.project_id}>{p.title || p.user_request.slice(0, 72) || p.project_id} · {p.mode === "demo" ? "离线演示" : p.workspace_path.split("/").pop()}</option>)}
           </select>
-          {detail && <span className="chip">{statusLabel(detail.view.status)}</span>}
+          {detail && <span className="chip">{tickets.label || statusLabel(detail.view.status)}</span>}
         </div>}
         {detail ? <>
           {workOrdersEnabled && <ReworkCard detail={detail} onGrant={onGrant} />}
-          <BoardContent detail={detail} workOrdersEnabled={workOrdersEnabled} onOrders={onOrders} onApproval={onApproval} />
+          <BoardContent detail={detail} tickets={tickets} workOrdersEnabled={workOrdersEnabled} onOrders={onOrders} onApproval={onApproval} />
         </> : <div className="board-empty">
           <Network size={32} /><h2>{active.length ? "选择要查看的会话" : "还没有可查看的会话"}</h2>
           <p>{active.length ? "从上方选择会话，查看成员分工和交接记录。" : "新建会话后，即可在这里追踪 PM 和各成员的协作。"}</p>

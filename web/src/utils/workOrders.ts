@@ -1,6 +1,6 @@
 import type { FeatureSettings, ProjectDetailResponse, WorkOrder, WorkOrderStatus } from "../types/api";
 import { memberLabel, roleLabel, statusLabel } from "./format";
-import { baselineRecheck, currentOrders, redispatchPlan, verificationResume } from "./progress";
+import { baselineRecheck, currentOrders, executionProgress, redispatchPlan, verificationResume } from "./progress";
 
 export type TicketStatus = WorkOrderStatus | "verifying" | "ready" | "redispatch";
 
@@ -18,6 +18,25 @@ export function ticketStatus(order: WorkOrder, recovery?: "verification" | "redi
     if (recovery === "redispatch") return "redispatch";
   }
   return order.phase === "verification" && order.status === "in_progress" ? "verifying" : order.status;
+}
+
+// The saved order remains blocked until PM has checked the candidate. All
+// current-session views share its display status, without changing the log.
+export function ticketContext(detail: ProjectDetailResponse | null, features?: FeatureSettings) {
+  const current = detail?.view.work_orders?.length ? currentOrders(detail) : [];
+  const resume = verificationResume(detail, features);
+  const ready = resume && current.find(order => order.role_id === "qa" && order.status === "blocked");
+  const comparing = baselineRecheck(detail);
+  const retry = redispatchPlan(detail, features);
+  const status = (order: WorkOrder) => ticketStatus(order,
+    order === ready || order === comparing?.qa ? "verification" : retry && current.includes(order) ? "redispatch" : undefined);
+  const progress = detail?.executing && detail.view.status === "execution" && !detail.candidate_changed &&
+    !detail.view.pending_approvals?.length && current.some(o => o.status === "in_progress" && o.phase === "verification")
+    ? executionProgress(detail) : null;
+  const liveLabel = comparing ? "基线复测中" :
+    progress?.verifying && !progress.blocked ? progress.resubmitting ? "正在重新生成报告" : "独立验收中" : "";
+  const label = ready ? "可继续验收" : retry ? "重新派工待确认" : liveLabel;
+  return {current, ready, resume, comparing, retry, status, liveLabel, label, resubmitting: !!progress?.resubmitting};
 }
 
 function searchOrder(order: WorkOrder, query: string, detail: ProjectDetailResponse) {
@@ -48,19 +67,14 @@ interface OrderFilters {
 
 export function workOrderList(detail: ProjectDetailResponse | null, filters: OrderFilters) {
   const {showHistory, query, statusFilter = "all", selectedId, features} = filters;
-  const current = detail ? currentOrders(detail) : [];
+  const {current, ready, retry, status, liveLabel} = ticketContext(detail, features);
   const ids = new Set(current.map(o => o.order_id));
   const history = (detail?.view.work_orders ?? []).filter(o => !ids.has(o.order_id)).reverse();
   const historical = !!showHistory && history.length > 0;
   const scope = historical ? history : current;
-  const resume = verificationResume(detail, features);
-  const ready = resume && current.find(o => o.role_id === "qa" && o.status === "blocked");
-  const comparing = baselineRecheck(detail);
-  const retry = redispatchPlan(detail, features);
   const term = query?.trim().toLowerCase();
   const results = scope.map(order => ({
-    order, status: ticketStatus(order, order === ready || order === comparing?.qa ? "verification" :
-      !historical && retry ? "redispatch" : undefined),
+    order, status: status(order),
     match: term && detail ? searchOrder(order, term, detail) : undefined,
   })).filter(item => !term || item.match);
   const options = priority.map(status => ({status, count: results.filter(item => item.status === status).length}))
@@ -74,5 +88,5 @@ export function workOrderList(detail: ProjectDetailResponse | null, filters: Ord
     !["waiting_approval", "reconciling_operation"].includes(detail.view.status);
   const next = ready ? "继续验收" : retry ? "确认派工" :
     detail?.view.pending_approvals.length ? "查看审批" : canResume ? "继续任务" : "";
-  return {current, history, historical, scope, results, visible, active, options, next};
+  return {current, history, historical, scope, results, visible, active, options, next, liveLabel};
 }

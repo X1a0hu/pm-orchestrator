@@ -347,6 +347,47 @@ test("only a current blocked QA order with a valid recovery offer appears as rea
   }
 });
 
+test("the PM, board, inspector and QA task agree throughout a recovery without erasing the audit history", () => {
+  const qa = {...verifier, project_id: "main", base_snapshot: "abc", status: "blocked", blocked_reason: "上次报告未解析"};
+  const state = {...batch, running: false, executing: false, resume_available: true,
+    verification_resume: {key: "private-key", reason: "report"},
+    events: [{seq: 1, project_id: "main", actor: "qa", event_type: "work.blocked", created_at: project.created_at,
+      payload: {order_id: qa.order_id, reason: qa.blocked_reason}}],
+    view: {...batch.view, status: "blocked", current_snapshot: "abc", work_orders: [previous, writer, qa]}};
+  const drawer = (inspectedMember = "", features) => render(RightDrawer, {detail: state, inspectedMember, features, activeBotId: "pm", open: true});
+  const board = features => render(CollaborationBoard, {detail: state, projects: [project], connected: true, features});
+  assert.match(board(), /可继续验收.*去对话继续验收.*报告阻塞.*上次报告未解析/s);
+  assert.match(drawer(), /可继续验收.*测试工程师.*待验收/s);
+  assert.match(drawer("member:qa"), /待验收.*查看上次受阻原因.*上次报告未解析/s);
+  assert.match(chat(state, "qa"), /待验收.*查看上次受阻原因/s);
+  for (const features of [{qa_enabled: false}, {work_orders_enabled: false}]) {
+    assert.doesNotMatch(board(features), /去对话继续验收|可继续验收/);
+    assert.match(drawer("member:qa", features), /已阻断.*阻断原因/s);
+  }
+  Object.assign(state, {executing: true, running: true, resume_available: false, verification_resume: undefined});
+  state.events.push({seq: 2, actor: "pm", project_id: "main", event_type: "baseline.recheck_started", created_at: project.created_at,
+    payload: {source_run_id: "orig", spec_version: 3, candidate_snapshot: "abc"}});
+  for (const page of [board(), drawer(), drawer("member:qa"), chat(state, "qa"), render(WorkOrdersView, {detail: state})]) {
+    assert.match(page, /基线复测中/);
+    assert.doesNotMatch(page, /去对话继续验收|已阻断|当前流程受阻|工单受阻|private-key/);
+  }
+  assert.match(board(), /报告阻塞.*上次报告未解析/s);
+  const stale = render(WorkOrdersView, {detail: {...state, verification_resume: {key: "stale-key"}}});
+  assert.match(stale, /基线复测中 · 查看上次受阻原因/);
+  assert.doesNotMatch(stale, /上次验收未启动|去对话继续验收|stale-key/);
+  assert.equal(qa.status, "blocked");
+  state.candidate_changed = true;
+  assert.match(board(), /已阻断.*工单受阻/s);
+  assert.match(drawer("member:qa"), /已阻断.*阻断原因/s);
+  state.candidate_changed = false;
+  state.view.status = "execution";
+  Object.assign(qa, {status: "in_progress", blocked_reason: "", attempt_id: "new"});
+  state.events.push({seq: 3, actor: "pm", project_id: "main", event_type: "project.resumed", created_at: project.created_at,
+    payload: {phase: "verification", order_ids: [qa.order_id], snapshot: "abc"}});
+  assert.match(board(), /独立验收中.*继续验收.*开发改动已保留.*报告阻塞/s);
+  assert.match(drawer(), /独立验收中/);
+});
+
 test("historical details do not inherit the current brief or checks for a reused member and spec", () => {
   const reviewed = {...batch, view: {...batch.view, latest_review: {spec_version: 3,
     criteria_statuses: [{criterion_id: "AC-01", status: "verified", assurance: "independent"}]}}};

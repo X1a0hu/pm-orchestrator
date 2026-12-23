@@ -2,7 +2,7 @@ import { useState } from "react";
 import { ArrowRight, FileText } from "lucide-react";
 import type { DraftPlan, FeatureSettings, ProjectDetailResponse, UnifiedSpec } from "../types/api";
 import { statusLabel } from "../utils/format";
-import { baselineRecheck, redispatchPlan, verificationResume } from "../utils/progress";
+import { ticketContext } from "../utils/workOrders";
 import { AgentMessage } from "./AgentMessage";
 import { ReviewBadge, ReviewPage, ReviewText } from "./ReviewPage";
 import { SpecRecords } from "./SpecRecords";
@@ -67,9 +67,9 @@ function SpecContent({detail, features, onOpenPm, onEvidence}: SpecContentProps)
   const [selected, setSelected] = useState<number | null>(null);
   const {specs, spec, plan, current, historical} = specSelection(detail, selected);
   const intent = !historical && spec && detail.brief?.change_intent;
-  const comparing = !historical && baselineRecheck(detail);
-  const projectBlocked = !historical && !comparing && detail.view.status === "blocked";
-  const next = projectBlocked && (verificationResume(detail, features) ? "继续验收" : redispatchPlan(detail, features) ? "确认派工" : "");
+  const tickets = ticketContext(detail, features);
+  const projectBlocked = !historical && !tickets.comparing && detail.view.status === "blocked";
+  const next = projectBlocked && (tickets.resume ? "继续验收" : tickets.retry ? "确认派工" : "");
   if (!spec && !plan) return <div className="review-panel review-empty">
     <FileText size={26} aria-hidden/><h1>尚未生成统一方案</h1>
     <p>完成需求澄清和方案汇总后，可在这里查看条款、验收项和评审意见。</p>
@@ -83,7 +83,7 @@ function SpecContent({detail, features, onOpenPm, onEvidence}: SpecContentProps)
           {spec ? <>
             <h1>{historical ? "历史方案" : "统一方案"} v{spec.version}</h1>
             <ReviewBadge tone={tones[spec.status]}>{statusLabel(spec.status)}</ReviewBadge>
-            {comparing && <ReviewBadge tone="accent">基线复测中</ReviewBadge>}
+            {!historical && tickets.liveLabel && <ReviewBadge tone="accent">{tickets.liveLabel}</ReviewBadge>}
             {projectBlocked && !next && spec.status !== "blocked" && <ReviewBadge tone="danger">项目已阻断</ReviewBadge>}
             {intent && <span className="review-context">{intents[intent]}</span>}
             {next && onOpenPm && <button type="button" className="review-link" onClick={onOpenPm}>

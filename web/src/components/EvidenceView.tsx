@@ -3,7 +3,7 @@ import { ArrowRight, CircleAlert, ClipboardList, FileSearch, History } from "luc
 import type { FeatureSettings, ProjectDetailResponse } from "../types/api";
 import { evidenceOverview, type EvidenceOverview } from "../utils/evidence";
 import { shortHash, statusLabel } from "../utils/format";
-import { baselineRecheck, executionProgress, redispatchPlan, verificationResume } from "../utils/progress";
+import { ticketContext } from "../utils/workOrders";
 import { modelSource, verificationLabel } from "../utils/verification";
 import { AcceptanceList, ApprovalList, BaselineList, ChangeList, EvidenceList, HostChecks } from "./EvidenceRecords";
 import { ExecutionLedger } from "./ExecutionLedger";
@@ -35,9 +35,7 @@ function Coverage({rows, passed, failed, pending}: EvidenceOverview) {
 function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, features?: FeatureSettings) {
   const {view} = detail;
   const {historical, report, reasons, rows, failed} = data;
-  const resume = verificationResume(detail, features);
-  const retryPlan = redispatchPlan(detail, features);
-  const comparing = baselineRecheck(detail);
+  const {resume, retry: retryPlan, comparing, liveLabel, resubmitting} = ticketContext(detail, features);
   const recovery = !!(resume || retryPlan || comparing);
   const pendingApproval = !!view.pending_approvals?.length;
   const block = !comparing && (view.status === "blocked" || !historical && report?.verdict === "blocked");
@@ -65,13 +63,8 @@ function reviewState(data: EvidenceOverview, detail: ProjectDetailResponse, feat
       report?.summary || "当前流程暂停，请核对阻断原因与工单。");
   }
   if (detail.candidate_changed) return state("需重新验证", "warning", "候选文件已变化，需要重新核对当前版本。");
-  if (detail.executing && view.status === "execution") {
-    const progress = executionProgress(detail);
-    if (!progress.blocked && progress.resubmitting)
-      return state("正在重新生成报告", "accent", "QA 正在根据已有检查结果重新生成验收报告，已完成的检查不会重复执行。");
-    if (!progress.blocked && progress.verifying)
-      return state("独立验收中", "accent", "QA 正在核验当前候选，验收结论以本轮终审为准。");
-  }
+  if (liveLabel) return state(liveLabel, "accent", resubmitting ?
+    "QA 正在根据已有检查结果重新生成验收报告，已完成的检查不会重复执行。" : "QA 正在核验当前候选，验收结论以本轮终审为准。");
   if (historical) return state("需重新验证", "warning", "规格、快照或执行轮次已变化，上次终审结果已归入历史记录。");
   if (rows.some(row => row.missing)) return state("证据待核验", "warning", "部分验收项缺少本轮可核对的实测证据，请展开对应条目查看。");
   if (!report) return state("待验收", "neutral", "工单执行和验证完成后，这里会显示终审结果。");

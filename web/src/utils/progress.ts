@@ -138,12 +138,18 @@ export function executionProgress(detail: ProjectDetailResponse) {
   const workers = running.map(o => o.instance_id);
   const answering = detail.answer_orders?.find(a => a.status === "in_progress" &&
     orders.some(o => o.order_id === a.answer_for && o.instance_id === a.instance_id));
-  const verifying = !answering && running.length > 0 && running.every(o => o.phase === "verification");
+  const verificationWork = !answering && running.length > 0 && running.every(o => o.phase === "verification");
+  // Legacy sessions can show the generic phase. Replacing the recorded verdict
+  // or showing a retry requires the live orders to match the current candidate.
+  const {current_snapshot, current_spec_version, project_id} = detail.view;
+  const verifying = verificationWork && !detail.candidate_changed && !!project_id && !!current_snapshot &&
+    !!current_spec_version && running.every(o => o.project_id === project_id && o.spec_version === current_spec_version &&
+      o.base_snapshot === current_snapshot);
   const qa = running[0];
   const resubmitting = verifying && running.length === 1 && qa.role_id === "qa" && !!qa.attempt_id && !!retry &&
-    retry.project_id === detail.view.project_id && retry.actor === qa.instance_id && retry.payload.order_id === qa.order_id &&
-    retry.payload.attempt_id === qa.attempt_id && retry.payload.snapshot === detail.view.current_snapshot;
-  if (verifying) stage = resubmitting ? "正在重新生成验收报告" : "独立验证";
+    retry.project_id === project_id && retry.actor === qa.instance_id && retry.payload.order_id === qa.order_id &&
+    retry.payload.attempt_id === qa.attempt_id && retry.payload.snapshot === current_snapshot;
+  if (verificationWork) stage = resubmitting ? "正在重新生成验收报告" : "独立验证";
   if (answering && detail.executing) {
     stage = "只读答疑";
     workers.push(answering.instance_id);

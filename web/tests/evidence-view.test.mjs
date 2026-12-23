@@ -211,7 +211,8 @@ test("current QA work takes precedence over a historical verdict without manufac
   const detail = blocked();
   detail.running = detail.executing = true;
   detail.view.status = "execution";
-  Object.assign(detail.view.work_orders[0], {phase: "verification", status: "in_progress", attempt_id: "new", blocked_reason: ""});
+  Object.assign(detail.view.work_orders[0], {project_id: "p", phase: "verification", base_snapshot: "snapshot",
+    status: "in_progress", attempt_id: "new", blocked_reason: ""});
   assert.match(renderPage(detail), /独立验收中.*上次终审记录/s);
   detail.events.push({event_type: "qa.report_retry", project_id: "p", actor: "qa-worker", payload: {
     snapshot: "snapshot", attempt_id: "new", order_id: "task",
