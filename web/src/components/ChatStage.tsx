@@ -313,8 +313,8 @@ export function ChatStage({
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
   const retryPlan = redispatchPlan(detail, config?.features);
   const verification = verificationResume(detail, config?.features);
-  const previousFailure = verification && detail
-    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked")?.blocked_reason : null;
+  const pendingQA = verification && detail
+    ? currentOrders(detail).find(order => order.role_id === "qa" && order.status === "blocked") : null;
   const waitingForAction = !!(retryPlan || verification);
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
@@ -757,7 +757,7 @@ export function ChatStage({
               const found = located?.seq === priorCount + index + 1;
               const round = human && rounds.get(msg.message_id);
               const isError = msg.kind === "error";
-              const launchError = isError && !found && msg.role === "system" && msg.content === previousFailure;
+              const launchError = isError && !found && msg.role === "system" && msg.content === pendingQA?.blocked_reason;
               const roleId = authorRoles.get(msg.actor) ?? msg.actor;
               const name = msg.actor === "pm" ? "PM 主助手" : msg.actor === "system" ? "系统" : memberLabel(roleId, msg.actor);
               const questions = Array.isArray(msg.metadata?.questions)
@@ -832,7 +832,8 @@ export function ChatStage({
                 <summary>查看改动文件和验收要求</summary>
                 <ul>{detail.deliverables.find(d => d.result_snapshot === detail.view.current_snapshot && d.changed_files.length &&
                   d.spec_version === detail.view.current_spec_version)?.changed_files.map(path => <li key={path}>{path}</li>)}</ul>
-                <ul>{detail.specs.at(-1)?.acceptance_criteria.map(c => <li key={c.id}>{c.id} · {c.description}</li>)}</ul>
+                <ul>{detail.specs.at(-1)?.acceptance_criteria.filter(c => pendingQA?.criteria_ids.includes(c.id))
+                  .map(c => <li key={c.id}>{c.id} · {c.description}</li>)}</ul>
               </details>
               <div className="delivery-note">如需返工，PM 会按原计划调度。{deliveryEnabled && "验收和自动测试通过后，将部署到生产环境并推送代码。"}</div>
               {recoveryHint && <p className="field-helper">{recoveryHint}</p>}

@@ -169,19 +169,24 @@ test("only an idle host-checked retry shows the original scope, QA, final model 
 
 test("a rejected QA launch has one candidate-bound action and preserves the current work", () => {
   const offer = {key: "d".repeat(64), changed_files: 10, passed_checks: 5, criteria_count: 15};
+  const criteria = [...preview.proposal.acceptance_criteria, ...Array.from({length: 14}, (_, index) =>
+    ({id: "item-" + index, description: "检查页面 " + index}))];
+  const qa = {role_id: "qa", status: "blocked", blocked_reason: "old selector failure", spec_version: 3,
+    criteria_ids: criteria.map(c => c.id)};
   const ready = {...detail, auto_delivery_enabled: true, workflow: {mode: "execute", plan},
-    view: {...detail.view, current_spec_version: 3, status: "blocked"}, resume_available: true, verification_resume: offer,
+    view: {...detail.view, current_spec_version: 3, status: "blocked", work_orders: [qa]},
+    resume_available: true, verification_resume: offer,
     deliverables: [{changed_files: ["<safe>.ts"], result_snapshot: "abc", spec_version: 3}],
-    specs: [{version: 3, status: "locked", acceptance_criteria: preview.proposal.acceptance_criteria}]};
+    specs: [{version: 3, status: "locked", acceptance_criteria: [...criteria, {id: "other", description: "其他成员负责"}]}]};
   const html = render(ready, "main");
   assert.match(html, /可继续验收.*开发改动已保留.*10 个文件.*开发自测通过.*5 项.*待验收.*15 项/s);
   assert.match(html, /&lt;safe&gt;.ts.*c · 标题为保存.*部署到生产环境并推送代码/s);
+  assert.equal(html.match(/ · 检查页面 /g)?.length, 14);
+  assert.doesNotMatch(html, /其他成员负责/);
   assert.equal(html.match(/>继续验收<\/button>/g)?.length, 1);
   const message = {role: "system", actor: "system", kind: "error", content: "old selector failure", metadata: {},
     message_id: "history", created_at: "2026-01-01T00:00:00Z"};
-  const qa = {role_id: "qa", status: "blocked", blocked_reason: message.content, spec_version: 3};
-  const history = render({...ready, messages: [message, {...message, message_id: "other", content: "new error"}],
-    view: {...ready.view, work_orders: [qa]}}, "main");
+  const history = render({...ready, messages: [message, {...message, message_id: "other", content: "new error"}]}, "main");
   assert.match(history, /上次验收未启动 · 查看原始错误.*old selector failure.*bubble--error.*new error/s);
   assert.equal(history.match(/bubble--error/g)?.length, 1);
   assert.doesNotMatch(html, /<safe>|重新规划|继续施工|确认并开工|重新派工|step-pill--bad/);
