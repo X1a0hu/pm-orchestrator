@@ -64,9 +64,12 @@ function hasReceipt(item: VerificationEvidence, criterion: string) {
         (command.criteria_ids?.length && !command.criteria_ids.includes(criterion))) continue;
     latest.set(JSON.stringify([command.command.trim(), command.environment]), command);
   }
-  return latest.size > 0 && Array.from(latest.values()).every(command => command.exit_code === 0 &&
-    (!command.snapshot_hash || command.snapshot_hash === item.snapshot_hash) &&
-    (!command.attempt_id || command.attempt_id === item.attempt_id));
+  // A successful diagnostic can precede an edit within the same attempt.
+  // It cannot satisfy the check by itself or cancel a failure. The host has
+  // already classified the actual checks when it signed the evidence.
+  const receipts = Array.from(latest.values());
+  return receipts.some(command => !command.snapshot_hash || command.snapshot_hash === item.snapshot_hash) &&
+    receipts.every(command => command.exit_code === 0 && (!command.attempt_id || command.attempt_id === item.attempt_id));
 }
 
 export function evidenceOverview(detail: ProjectDetailResponse) {

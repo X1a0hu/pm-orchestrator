@@ -47,6 +47,13 @@ test("streaming replies keep the last message in view unless the reader leaves t
   assert.ok(shouldFollowLatest(screen(869), 400, false));
 });
 
+test("a linked confirmation keeps its heading visible when it only just exceeds the chat pane", () => {
+  const pane = {scrollTop: 825, clientHeight: 420, scrollHeight: 1290};
+  assert.ok(shouldFollowLatest(pane, 825, false));
+  assert.equal(shouldFollowLatest(pane, 825, false, true), false);
+  assert.ok(shouldFollowLatest({...pane, scrollTop: 870}, 825, false, true));
+});
+
 test("planned assignees and previous consultants keep independent actions and model scopes", () => {
   const html = sidebar(detail);
   assert.match(html, /计划成员.*writer · 设置当前会话模型.*咨询成员.*界面设计师 · 查看成员记录/s);

@@ -60,8 +60,11 @@ function basename(path: string): string {
 // A streamed card can grow between pinLatest and its scroll event. A new
 // gap alone does not indicate that the reader scrolled up to older messages.
 export function shouldFollowLatest(el: Pick<HTMLElement, "scrollTop" | "scrollHeight" | "clientHeight">,
-                                   previousTop: number, following: boolean) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < 64 || (following && el.scrollTop >= previousTop);
+                                   previousTop: number, following: boolean, readingAction = false) {
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+  // A focused confirmation can be just a few pixels taller than the pane.
+  // Preserve its heading until the reader actually reaches the end.
+  return readingAction ? gap <= 1 : gap < 64 || (following && el.scrollTop >= previousTop);
 }
 
 function ReviewSummary({text, detail}: {text: string; detail: ProjectDetailResponse}) {
@@ -272,6 +275,7 @@ export function ChatStage({
     const card = scrollRef.current?.querySelector<HTMLElement>(".redispatch-card, .approval-card");
     if (!card) return;
     anchor.current = null;
+    followBottom.current = false;
     setUnread(false);
     card.focus({preventScroll: true});
     card.scrollIntoView({block: "start"});
@@ -765,7 +769,9 @@ export function ChatStage({
         <div className="chat-scroll" ref={scrollRef} onScroll={event => {
           const el = event.currentTarget;
           if (!el.clientHeight) return;
-          followBottom.current = shouldFollowLatest(el, pmScrollTop.current, followBottom.current);
+          const readingAction = document.activeElement?.matches(".redispatch-card, .approval-card") &&
+            el.contains(document.activeElement);
+          followBottom.current = shouldFollowLatest(el, pmScrollTop.current, followBottom.current, readingAction);
           pmScrollTop.current = el.scrollTop;
           if (anchor.current) anchor.current.top = anchor.current.row.getBoundingClientRect().top;
           if (followBottom.current) setUnread(false);

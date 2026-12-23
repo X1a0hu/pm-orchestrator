@@ -111,6 +111,16 @@ test("command verification needs an applicable receipt and respects an actual re
   assert.equal(evidenceOverview(detail).passed, 0);
   evidence.commands = [failed, receipt];
   assert.equal(evidenceOverview(detail).passed, 1);
+  const diagnostic = {...receipt, command: "ls", snapshot_hash: "before"};
+  evidence.commands = [diagnostic, receipt];
+  assert.equal(evidenceOverview(detail).passed, 1);
+  for (const change of [{exit_code: 1}, {attempt_id: "previous"}]) {
+    evidence.commands = [{...diagnostic, ...change}, receipt];
+    assert.equal(evidenceOverview(detail).passed, 0);
+  }
+  evidence.commands = [diagnostic, {...receipt, snapshot_hash: "before"}];
+  assert.equal(evidenceOverview(detail).passed, 0);
+  evidence.commands = [receipt];
   evidence.check_kind = "static_inspection";
   assert.equal(evidenceOverview(detail).passed, 0);
   evidence.commands = [];
