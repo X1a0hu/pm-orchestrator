@@ -568,18 +568,26 @@ class WorkspaceManager:
         return patch
 
     def build_changeset(self, base_files: dict[str, str], *, paths: list[str] | None = None,
-                        max_patch_chars: int = 12000, max_total_chars: int = 48000) -> ChangeSet:
+                        max_patch_chars: int = 12000, max_total_chars: int = 48000,
+                        preview_files: int | None = None) -> ChangeSet:
         current = self.capture_file_hashes()
         changes = ChangeSet(base_snapshot=self.snapshot_for(base_files), result_snapshot=self.snapshot_for(current))
         names = base_files.keys() | current.keys() if paths is None else {normalize_relative(p) for p in paths}
+        changed = sorted(name for name in names if base_files.get(name) != current.get(name))
+        if preview_files is not None:
+            # Give the evidence page a searchable preview of each visible file.
+            # Bound both the number of diffs and their combined text, without
+            # changing the model's existing patch budget or exposing hidden paths.
+            visible = [name for name in changed if not _sensitive(name) and not name.startswith('.pm-agent/')]
+            changes.truncated = len(visible) != len(changed) or len(visible) > preview_files
+            changed = visible[:max(0, preview_files)]
         remaining = max_total_chars
-        for name in sorted(names):
-            if base_files.get(name) == current.get(name):
-                continue
+        for index, name in enumerate(changed):
             if remaining <= 0:
                 changes.truncated = True
                 break
-            patch = self._patch(name, base_files.get(name), current.get(name), min(max_patch_chars, remaining))
+            budget = remaining if preview_files is None else max(1, remaining // (len(changed) - index))
+            patch = self._patch(name, base_files.get(name), current.get(name), min(max_patch_chars, budget))
             remaining -= len(patch.unified_diff)
             changes.patches.append(patch)
             changes.truncated |= patch.truncated

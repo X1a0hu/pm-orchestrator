@@ -110,6 +110,27 @@ def test_persistent_baseline_and_budgets(tmp_path):
         restored.diff_file("../host", base_files=base)
 
 
+def test_evidence_page_shares_the_existing_preview_budget_across_visible_changes(tmp_path):
+    ws = WorkspaceManager(tmp_path)
+    (tmp_path / "first").write_text("old")
+    (tmp_path / "removed").write_text("gone")
+    base = ws.capture_file_hashes()
+    (tmp_path / "removed").unlink()
+    (tmp_path / "first").write_text("changed" * 4000)
+    (tmp_path / ".env.local").write_text("secret-content")
+    for i in range(8):
+        (tmp_path / f"module-{i}.py").write_text("added" * 4000)
+    preview = ws.build_changeset(base, max_patch_chars=8000, max_total_chars=32000, preview_files=100)
+    assert preview.result_snapshot == ws.compute_snapshot() and preview.truncated
+    assert len(preview.patches) == 10 and preview.patches[-1].path == "removed"
+    assert {p.change_type for p in preview.patches} == {"modified", "deleted", "added"}
+    assert all(p.unified_diff for p in preview.patches) and all(p.truncated for p in preview.patches[:-1])
+    assert sum(len(p.unified_diff) for p in preview.patches) <= 32000
+    assert ".env.local" not in preview.model_dump_json() and "secret-content" not in preview.model_dump_json()
+    limited = ws.build_changeset(base, preview_files=3)
+    assert limited.truncated and len(limited.patches) == 3
+
+
 def test_same_root_compare_and_swap_and_alias_guards(tmp_path):
     a, b = WorkspaceManager(tmp_path), WorkspaceManager(tmp_path / ".")
     assert a.lock is b.lock

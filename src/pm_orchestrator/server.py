@@ -1208,7 +1208,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                         return _public_detail(detail)
                     if 'batch_base_files' in batch:
                         detail.latest_changeset = workspace.build_changeset(
-                            batch['batch_base_files'], max_patch_chars=8000, max_total_chars=32000)
+                            batch['batch_base_files'], max_patch_chars=8000, max_total_chars=32000, preview_files=100)
                         snapshot = detail.latest_changeset.result_snapshot
                     else:
                         snapshot = workspace.compute_snapshot()
