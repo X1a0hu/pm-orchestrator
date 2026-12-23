@@ -850,12 +850,23 @@ class HistoryWindow(StrictModel):
     event_offset: int = Field(default=0, ge=0)
 
 
+class RedispatchOffer(StrictModel):
+    """A preview bound to a failed batch. No grant exists until a new confirmation."""
+
+    key: str
+    writer_model: str
+    qa_model: str
+    reviewer_model: str
+    criteria_count: int
+
+
 class ProjectDetailResponse(StrictModel):
     history: HistoryWindow | None = Field(default=None, exclude_if=lambda value: value is None)
     created_at: str = ""
     pending_turns: list[QueuedTurn] = Field(default_factory=list)
     plan_warnings: list[str] = Field(default_factory=list)
     dispatch_issue: str = Field(default='', exclude_if=lambda v: not v)
+    redispatch: RedispatchOffer | None = Field(default=None, exclude_if=lambda v: v is None)
     candidate_changed: bool = False
     memory_counts: dict[str, int] = Field(default_factory=dict)
     help_exchanges: list[HelpExchange] = Field(default_factory=list)

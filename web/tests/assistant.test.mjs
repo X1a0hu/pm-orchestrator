@@ -139,8 +139,32 @@ test("an old read-only dispatch shows PM guidance without offering to replay the
     config: {...config, features: {work_orders_enabled: false, qa_enabled: false}}}));
   assert.match(html, /派工诊断.*上次分工没有编辑工具.*独立复核.*模块开关.*选择终审模型/s);
   assert.match(html, /重新规划/);
-  assert.doesNotMatch(html, /继续施工|继续派工|确认并开工/);
+  assert.doesNotMatch(html, /继续施工|继续派工|确认并开工|确认并重新派工/);
+  assert.equal(html.match(/>重新规划</g)?.length, 1);
   assert.doesNotMatch(render({...blocked, dispatch_issue: ""}, "main"), /派工诊断/);
+});
+
+test("only an idle host-checked retry shows the original scope, QA, final model and delivery impact", () => {
+  const oldPlan = {...plan, dispatch_preview: undefined, content: "<原计划>"};
+  const redispatch = {key: "a".repeat(64), writer_model: "writer", qa_model: "reader", reviewer_model: "final", criteria_count: 1};
+  const ready = {...detail, auto_delivery_enabled: true, view: {...detail.view, status: "blocked"},
+    workflow: {...detail.workflow, mode: "execute", plan: oldPlan}, brief: preview.proposal, redispatch,
+    dispatch_issue: "原工单只读"};
+  const html = render(ready, "main");
+  assert.match(html, /重新派工确认.*开发.*writer.*独立 QA.*reader.*终审.*final/s);
+  assert.match(html, /原计划 v1 · 1 个文件 · 1 项验收.*&lt;原计划&gt;.*ui.ts.*c · 标题为保存/s);
+  assert.match(html, /每单自动返工上限.*部署到生产环境并推送代码.*确认并重新派工/s);
+  assert.doesNotMatch(html, /派工诊断|继续施工|确认并开工|<原计划>|step-pill--bad/);
+  assert.equal(html.match(/>确认并重新派工</g)?.length, 1);
+  const shared = render({...ready, auto_delivery_enabled: false, redispatch: {...redispatch, qa_model: "final"}}, "main");
+  assert.match(shared, /独立 QA 与终审.*final/s);
+  assert.doesNotMatch(shared, /部署到生产环境并推送代码/);
+  for (const changed of [{running: true}, {candidate_changed: true}, {workspace_busy: true}, {redispatch: undefined},
+    {view: {...ready.view, status: "completed"}}, {view: {...ready.view, status: "waiting_approval"}}]) {
+    assert.doesNotMatch(render({...ready, ...changed}, "main"), /确认并重新派工/);
+  }
+  const busy = renderToStaticMarkup(createElement(ChatStage, {engines, config, detail: ready, activeBotId: "pm", busy: true}));
+  assert.match(busy, /<button[^>]*disabled=""[^>]*><svg[^]*?<\/svg>确认并重新派工<\/button>/);
 });
 
 test("pin, unpin, assistant messages and explicit confirmation use distinct request bodies", async t => {
@@ -156,12 +180,15 @@ test("pin, unpin, assistant messages and explicit confirmation use distinct requ
   const turn = {mode: "assistant", text: "修改标题", attachments: []};
   await sendDialog("main", turn, project.created_at);
   await sendDialog("main", {plan}, project.created_at);
+  const retry = {plan: {...plan, dispatch_preview: undefined}, redispatch_key: "a".repeat(64), rework_limit: 4};
+  await sendDialog("main", retry, project.created_at);
   assert.deepEqual(calls, [
     ...[true, false].map(primary => ["/api/workspace/primary-session", "PUT",
       {workspace: "/repo", project_id: "main", created_at: "today", primary}, undefined]),
     ["/api/projects", "POST", {...first, workflow: "assistant"}, "80"],
     ["/api/projects/main/turn", "POST", turn, "80"],
     ["/api/projects/main/execute", "POST", {plan}, "80"],
+    ["/api/projects/main/execute", "POST", JSON.parse(JSON.stringify(retry)), "80"],
   ]);
   assert.equal("auto_execute" in first, false);
 });

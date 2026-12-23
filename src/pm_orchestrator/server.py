@@ -35,7 +35,7 @@ from starlette.middleware.gzip import GZipMiddleware
 from starlette.staticfiles import StaticFiles
 
 from pm_orchestrator import __version__, models as m
-from pm_orchestrator import approvals, conversation, delivery, dispatch, memory, recovery, usage
+from pm_orchestrator import approvals, conversation, delivery, dispatch, memory, recovery, redispatch, usage
 from pm_orchestrator.cancellation import Stopped, checkpoint, stop_signal
 from pm_orchestrator.concurrency import ConcurrencyController, ConcurrencySettings
 from pm_orchestrator.features import FeatureController, FeatureSettings
@@ -1163,6 +1163,17 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             return '适用的团队决策已变化，请更新计划后核对派工预览'
         return ''
 
+    def retry_proposal(detail, workspace, snapshot, store):
+        flags = feature_controller.settings
+        if not flags.work_orders_enabled or not flags.qa_enabled:
+            return None
+        try:
+            registry = workspace_roles(Path(workspace.root_path))
+            return redispatch.prepare(detail, workspace, snapshot, flags, registry, store)
+        except (HTTPException, OSError, OrchestratorError):
+            # A preview must never make the original history unreadable.
+            return None
+
     def enrich(detail, root, store):
         meta = {'workspace_path': detail.workspace_path, 'mode': detail.mode}
         target = paths.project(root, detail.view.project_id, meta, allow_missing=True)
@@ -1196,6 +1207,8 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                     if not detail.resume_available and (issue := dispatch.blocked_assignment(detail)):
                         detail.dispatch_issue = issue
                         detail.plan_warnings = plan_warnings(detail, current_features)
+                        if proposal := retry_proposal(detail, workspace, snapshot, store):
+                            detail.redispatch = proposal.offer
                     detail.extra_rework_order_ids = recovery.available_rework(
                         detail, snapshot, features=current_features)
                 finally:
@@ -1205,7 +1218,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
         return _public_detail(detail)
 
     def mutate(pid, sync, response, validate, action, *, history_limit, lane='execution', follow_up=False, approval=False,
-               on_admit=None, auto_execute=False, created_at=None, consultants=None):
+               on_admit=None, auto_execute=False, created_at=None, consultants=None, discussion=None, queue=None):
         root, jobs, meta = lookup(pid, created_at)
         store = jobs.store
 
@@ -1217,7 +1230,14 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             if current['session_state'] != 'active' or current['created_at'] != meta['created_at']:
                 raise HTTPException(409, '会话已关闭，请先恢复会话')
             target = paths.project(root, pid, current)
-            review_backends = validate(store.get_project_view(pid), store)
+            view = store.get_project_view(pid)
+            review_backends = validate(view, store)
+            if (follow_up and lane == 'discussion' and discussion and conversation.is_continue_request(discussion)
+                    and view.status in {'blocked', 'stopped'} and not jobs.activity(pid)['executing']):
+                # A status lookup needs no engine, and can never enter the execution/delivery lane.
+                return lambda: conversation.explain_continuation(
+                    store, pid, discussion, lambda: enrich(store.get_project_detail(pid, history_limit=1), root, store),
+                    queued_id=queue.queued_id if queue else '', queue_automatic=bool(queue and queue.automatic))
             try:
                 scope = approval_scope(current, store.workflow(pid)) if approval else None
             except OrchestratorError as exc:
@@ -1311,7 +1331,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
                       lambda pm: conversation.discuss(pm, project_id, turn, follow_up=follow_up,
                                                       queued_id=item.queued_id, queue_automatic=body.automatic),
                       history_limit=history_limit, follow_up=follow_up, lane='discussion', consultants=item.consultants,
-                      created_at=body.created_at)
+                      created_at=body.created_at, discussion=turn, queue=body)
 
     @app.post('/api/projects/{project_id}/turn')
     def turn(project_id: str, body: conversation.Turn, response: Response,
@@ -1338,7 +1358,7 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
             return conversation.discuss(pm, project_id, body)
         return mutate(project_id, body.sync, response, validate, respond, history_limit=history_limit, follow_up=follow_up,
                       lane='execution' if body.auto_execute else 'discussion', auto_execute=body.auto_execute, created_at=created_at,
-                      consultants=body.consultants)
+                      consultants=body.consultants, discussion=body)
 
     @app.post('/api/projects/{project_id}/deliver', responses={202: {'model': m.ProjectDetailResponse}})
     def deliver_project(project_id: str, body: Deliver, response: Response,
@@ -1370,29 +1390,59 @@ def create_app(workspace_dir: Path | str, *, env_file: Path | str | None = None,
     @app.post('/api/projects/{project_id}/execute')
     def confirm(project_id: str, body: conversation.Confirmation, response: Response,
                 history_limit: HistoryLimit = None, created_at: SessionCreatedAt = None) -> m.ProjectDetailResponse:
+        plan = body.plan
+        proposal = None
+
+        def checked_retry(store, workspace):
+            detail = delivery.present(store.get_project_detail(project_id), delivery_config)
+            if detail.workflow.plan != body.plan or detail.created_at != created_at:
+                raise HTTPException(409, '原计划或会话已变化，请刷新后重试')
+            snapshot = workspace.compute_snapshot()
+            current = retry_proposal(detail, workspace, snapshot, store)
+            if not current or current.offer.key != body.redispatch_key:
+                raise HTTPException(409, '工作区、验收配置或原工单已变化，请刷新后核对重新派工条件')
+            return current
+
         def validate(view, store):
+            nonlocal proposal
             validate_conversation(view, store)
             flow = store.workflow(project_id)
             meta = store.get_project_meta(project_id)
             with _check_workspace(meta['workspace_path']) as workspace:
-                if (view.status != 'plan' or flow.mode != 'plan' or flow.plan != body.plan
+                if body.redispatch_key:
+                    proposal = checked_retry(store, workspace)
+                elif (view.status != 'plan' or flow.mode != 'plan' or flow.plan != body.plan
                         or workspace.compute_snapshot() != body.plan.snapshot):
                     raise HTTPException(409, '计划已失效或工作区已变更，请重新规划并确认')
             cfg = meta['harness_config']
             if issue := dispatch_issue(store, project_id, Path(meta['workspace_path']), cfg, flow):
                 raise HTTPException(409, issue)
-            if cfg.resolve('pm').backend == m.HarnessBackend.CODEX and codex_sandbox() is False:
+            required = proposal.backends if proposal else {cfg.resolve('pm').backend}
+            if m.HarnessBackend.CODEX in required and codex_sandbox() is False:
                 raise HTTPException(409, 'Codex 沙箱实测未通过，仅支持对话和规划。请先修复隔离环境或更换执行引擎。')
+            return required
 
         def admit(store):
+            nonlocal plan
             try:
-                conversation.confirm_plan(store, project_id, body.plan, body.rework_limit)
+                if proposal:
+                    # Recheck after engine probes. A failed probe leaves the old batch untouched.
+                    with _check_workspace(store.get_project_meta(project_id)['workspace_path']) as workspace:
+                        checked_retry(store, workspace)
+                        plan = body.plan.model_copy(update={'revision': body.plan.revision + 1, 'token': uuid4().hex})
+                        conversation.confirm_plan(store, project_id, plan, body.rework_limit, replacing=body.plan)
+                else:
+                    conversation.confirm_plan(store, project_id, plan, body.rework_limit)
             except OrchestratorError as exc:
                 raise HTTPException(409, str(exc)) from exc
 
+        def run(pm):
+            if proposal:
+                return conversation.execute(pm, project_id, plan, redispatched=proposal.brief)
+            return conversation.execute(pm, project_id, plan)
+
         return mutate(project_id, body.sync, response, validate,
-                      lambda pm: conversation.execute(pm, project_id, body.plan), history_limit=history_limit,
-                      on_admit=admit, created_at=created_at)
+                      run, history_limit=history_limit, on_admit=admit, created_at=created_at)
 
     @app.post('/api/projects/{project_id}/resume', responses={202: {'model': m.ProjectDetailResponse}})
     def resume_batch(project_id: str, body: Resume, response: Response,

@@ -345,11 +345,23 @@
 .dispatch-checks { margin-top: 12px; font-size: 13px; line-height: 1.6; color: var(--color-ink); }
 .dispatch-checks p { margin: 4px 0; }
 .dispatch-checks > div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.redispatch-card { overflow-wrap: anywhere; }
+.redispatch-card p { margin: 0; }
+.redispatch-team { display: flex; flex-wrap: wrap; gap: 5px 22px; margin: 10px 0; }
+.redispatch-team > div { display: flex; min-width: 0; align-items: baseline; gap: 8px; }
+.redispatch-team dt { flex: none; }
+.redispatch-team dd { margin: 0; font-weight: 550; color: var(--color-ink); }
+.redispatch-card details { border-block: 1px solid var(--color-edge); }
+.redispatch-card summary { padding-block: 9px; color: var(--color-accent-text); cursor: pointer; }
+.redispatch-card .redispatch-plan { white-space: pre-wrap; margin-bottom: 10px; }
+.redispatch-card ul { padding-left: 20px; margin: 4px 0 12px; }
+.redispatch-card .dialog-options { flex-wrap: wrap; }
 @container (max-width: 480px) {
   .execution-confirm, .ask-card[role="group"], .delivery-card { padding: 13px; }
   .confirmation-heading { flex-wrap: wrap; }
   .execution-confirm .dialog-options button { min-height: 40px; flex: 1; }
   .execution-confirm .rework-row .field-helper { width: 100%; }
+  .redispatch-card .dialog-options .btn { flex-basis: max-content; }
 }
 .dispatch-preview { margin-block: 10px; }
 .dispatch-preview h3, .dispatch-preview strong { font-size: 13px; font-weight: 600; color: var(--color-ink); }

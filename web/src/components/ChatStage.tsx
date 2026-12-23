@@ -311,6 +311,8 @@ export function ChatStage({
   const executionView = !planning && (detail?.workflow.mode === "execute" || scopeLocked);
   const hasConfirmedPlan = scopeLocked || detail?.events.some(e => e.event_type === "plan.confirmed");
   const replan = executionView && !scopeLocked && !resumePhase && ["blocked", "stopped"].includes(status);
+  const retryPlan = live && replan && workOrdersEnabled && qaEnabled && status === "blocked" && !detail?.running && !detail?.candidate_changed &&
+    !detail?.workspace_busy && detail?.dispatch_issue && detail.redispatch ? detail.workflow.plan : null;
   const planLabel = hasConfirmedPlan ? "下一版计划" : "计划";
   const plan = detail?.workflow.mode === "plan" && status === "plan" ? detail.workflow.plan : null;
   const confirmationRef = useRef<HTMLDivElement>(null);
@@ -358,6 +360,7 @@ export function ChatStage({
   const canManagePlan = !!detail && live && composerEnabled && !scopeLocked && !detail.running && !queuePending;
   const canEditPlan = canManagePlan && !!plan && !hasDraft && !editing && mode !== "auto" && !detail?.workspace_busy;
   const canExecute = canEditPlan && !detail?.dispatch_issue;
+  const canRedispatch = canManagePlan && !!retryPlan && !hasDraft && !consultants && !editing && mode !== "auto";
   const canDeliver = canManagePlan && !!delivery?.action && !detail?.workspace_busy && !discussing;
   const queueFollowUp = detail?.workflow.mode === "execute" &&
     (firstQueued?.mode === "chat" || (firstQueued?.mode === "assistant" && !canIterate));
@@ -407,15 +410,19 @@ export function ChatStage({
     catch (err) { setComposerError(String(err)); setStopping(false); }
   }
 
-  async function confirmPlan() {
-    if (!plan || !canExecute) return;
+  async function confirmPlan(retry = false) {
+    if (retry ? !canRedispatch : !canExecute) return;
     setSubmitting(true);
     setComposerError("");
     try {
-      await onDialog(workOrdersEnabled ? {plan, rework_limit: reworkLimit} : {plan});
+      if (retry && retryPlan && detail?.redispatch) {
+        await onDialog({plan: retryPlan, rework_limit: reworkLimit, redispatch_key: detail.redispatch.key});
+      } else if (!retry && plan) {
+        await onDialog(workOrdersEnabled ? {plan, rework_limit: reworkLimit} : {plan});
+      }
       setSelectedMode(primaryChannel ? null : "chat");
     }
-    catch (err) { setComposerError(String(err)); }
+    catch (err) { setComposerError(String(err)); if (retry) onRefresh(); }
     finally { setSubmitting(false); }
   }
 
@@ -446,6 +453,7 @@ export function ChatStage({
   const composerPlaceholder = detecting ? "可以先写下需求…" : needsSetup ? "输入需求，配置引擎后发送…" : !isPmChannel ? "回到 PM 继续对话" : !live ? "回复 PM…" :
     mode === "auto" ? "描述本次需求，发送后自动开工…" : consultants?.length ? "想请这些成员一起看什么？" :
     shouldQueue ? "补充消息，排队发送…" : plan && mode === "assistant" ? "继续追问，或选「规划」修改计划…" :
+    retryPlan && mode === "chat" ? "可以继续提问，开工请确认上方派工…" :
     mode === "assistant" ? "向 PM 提问，或输入 @ 点名成员…" : mode === "plan" ?
       plan ? "调整计划…" : hasConfirmedPlan ? "下一版想做什么？" : "用一句话描述你的想法…" :
     hasConfirmedPlan ? "和 PM 讨论下一版的改进…" : "和 PM 聊聊你的想法…";
@@ -525,7 +533,7 @@ export function ChatStage({
     ? "idle"
     : detail.running
     ? "working"
-    : status === "clarifying" ||
+    : retryPlan || status === "clarifying" ||
       status === "waiting_user" ||
       status === "waiting_approval"
     ? "waiting"
@@ -561,7 +569,7 @@ export function ChatStage({
     <span className="model-full">{modelPillText}</span><span className="model-short">{shortModel}</span><ChevronDown size={14}/>
   </button>;
   const modeLabel = mode === "auto" ? "自动交付" : mode === "plan" ? planLabel : mode === "assistant" ? "智能" : "对话";
-  const stageStatus = planning ? "PM 正在规划" : executionView ? delivery?.title ?? statusLabel(status) :
+  const stageStatus = planning ? "PM 正在规划" : retryPlan ? "重新派工待确认" : executionView ? delivery?.title ?? statusLabel(status) :
     plan && mode !== "auto" ? planLabel + " v" + plan.revision + " 待确认" : modeLabel;
   const starters = !detail && mode !== "auto" && <Starters
     scenarios={config?.demo_scenarios ?? []} offline={needsSetup} busy={busy}
@@ -586,6 +594,13 @@ export function ChatStage({
       <button type="button" className="btn" onClick={() => onOpenSettings("review")}>选择终审模型</button>
     </div>
   </div>;
+  const retryLimit = <label className="rework-row">每单自动返工上限
+    <select className="select" value={reworkLimit} disabled={submitting}
+      onChange={e => setReworkLimit(Number(e.target.value))}>
+      {Array.from({length: 20}, (_, i) => <option key={i} value={i+1}>{i+1} 次</option>)}
+    </select>
+    <span>连续两次验收无改善会提前暂停</span>
+  </label>;
 
   return (
     <section className={"main-stage chat-stage" + (isPmChannel ? "" : " is-member")} aria-label="主协作对话画布" style={hidden ? {display: "none"} : undefined}>
@@ -657,12 +672,12 @@ export function ChatStage({
               const current = !done && (index === 0 || item.step === detail.current_step || (release && status === "completed"));
               const warn =
                 current &&
-                (detail.view.status === "clarifying" ||
+                (retryPlan || detail.view.status === "clarifying" ||
                   detail.view.status === "waiting_user" ||
                   detail.view.status === "waiting_approval");
               const bad =
                 current &&
-                ((release && detail.delivery?.status === "failed") || detail.view.status === "blocked" ||
+                ((release && detail.delivery?.status === "failed") || (detail.view.status === "blocked" && !retryPlan) ||
                   detail.view.status === "reconciling_operation");
               const cls = bad
                 ? "step-pill step-pill--bad"
@@ -689,7 +704,7 @@ export function ChatStage({
                 detail.view.code_accepted ? "chip chip--ok" : "chip"
               }
             >
-              {executing ? "研发进行中" : verificationLabel(detail)}
+              {executing ? "研发进行中" : retryPlan ? "等待确认派工" : verificationLabel(detail)}
             </span>
             {(deliveryEnabled || devopsEnabled || detail.view.deployed_to_production || !live) && (
               <span
@@ -789,13 +804,47 @@ export function ChatStage({
             })}
 
             <TurnActivity detail={detail} connected={streamConnected} onExpand={() => { followBottom.current = false; }} />
-            {executionView && detail.view.work_orders.length > 0 && (
+            {executionView && !retryPlan && detail.view.work_orders.length > 0 && (
               <ActivitySummaryCard detail={detail} lightweight={lightweight} onSelectBot={onSelectBot} />
             )}
-            {replan && detail.dispatch_issue && !detail.running && <section className="execution-confirm" aria-label="派工诊断">
+            {retryPlan && detail.redispatch ? <section className="execution-confirm redispatch-card" aria-label="重新派工确认">
+              <div className="confirmation-heading"><RefreshCw size={16} aria-hidden/>
+                <h2>按原计划重新派工</h2><span>工作区未变化 · {shortHash(retryPlan.snapshot)}</span>
+              </div>
+              <p>上次开发成员仅有读取权限，未写入文件。PM 已修正分工，确认后再开工。</p>
+              <dl className="redispatch-team">
+                <div><dt>开发</dt><dd>{detail.redispatch.writer_model}</dd></div>
+                {detail.redispatch.qa_model === detail.redispatch.reviewer_model ?
+                  <div><dt>独立 QA 与终审</dt><dd>{detail.redispatch.reviewer_model}</dd></div> : <>
+                    <div><dt>独立 QA</dt><dd>{detail.redispatch.qa_model}</dd></div>
+                    <div><dt>终审</dt><dd>{detail.redispatch.reviewer_model}</dd></div>
+                  </>}
+              </dl>
+              <details onToggle={event => { if (event.currentTarget.open) followBottom.current = false; }}>
+                <summary>原计划 v{retryPlan.revision} · {retryPlan.write_scope.length} 个文件 · {detail.redispatch.criteria_count} 项验收</summary>
+                <p className="redispatch-plan">{retryPlan.content}</p>
+                <strong>仅可编辑以下现有文件</strong>
+                <ul>{retryPlan.write_scope.map(path => <li key={path}>{path}</li>)}</ul>
+                <strong>独立 QA 在完整隔离副本中核验</strong>
+                <ul>{detail.brief?.acceptance_criteria.map(c => <li key={c.id}>{c.id} · {c.description}</li>)}</ul>
+              </details>
+              {retryLimit}
+              {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
+              {hasDraft || consultants ? <p className="field-helper">请先处理输入框里的草稿或咨询对象。</p> :
+                mode === "auto" && <p className="field-helper">关闭自动交付模式后可按原计划重新派工。</p>}
+              <div className="dialog-options">
+                <button type="button" className="btn" onClick={() => onOpenSettings("review")}>选择终审模型</button>
+                <button type="button" className="btn btn--primary" disabled={!canRedispatch}
+                  onClick={() => void confirmPlan(true)}><Play size={14} aria-hidden/>确认并重新派工</button>
+              </div>
+            </section> : replan && detail.dispatch_issue && !detail.running && <section className="execution-confirm" aria-label="派工诊断">
               <div className="confirmation-heading"><ClipboardCheck size={17} aria-hidden/><h2>上次派工缺少写入权限</h2></div>
               <div className="field-helper">{detail.dispatch_issue}</div>
               {reviewSettings}
+              <div className="dialog-options">
+                <button type="button" className="btn btn--primary" disabled={!canManagePlan || hasDraft || !!detail.workspace_busy || mode === "auto"}
+                  onClick={() => void sendMessage(true)}>重新规划</button>
+              </div>
             </section>}
             {delivery && !planning && <section className="delivery-card" aria-label="自动交付状态"
               data-status={detail.delivery?.status ?? "pending"}>
@@ -824,15 +873,7 @@ export function ChatStage({
                 plan.dispatch_preview && <DispatchPreviewCard preview={plan.dispatch_preview} />}
               {reviewSettings}
               {deliveryEnabled && <div className="delivery-note">{deliveryHint}</div>}
-              {workOrdersEnabled ? (
-                <label className="rework-row">每单自动返工上限
-                  <select className="select" value={reworkLimit} disabled={submitting}
-                    onChange={e => setReworkLimit(Number(e.target.value))}>
-                    {Array.from({length: 20}, (_, i) => <option key={i} value={i+1}>{i+1} 次</option>)}
-                  </select>
-                  <span>连续两次验收无改善会提前暂停</span>
-                </label>
-              ) : (
+              {workOrdersEnabled ? retryLimit : (
                 <div className="field-helper">
                   轻量直接执行模式（已停用{disabledModuleNames.join("、")}，确认后直接写入允许范围）。执行后按项核对开发自测，本轮不派发独立 QA。
                 </div>
@@ -844,7 +885,7 @@ export function ChatStage({
                 <button type="button" className="btn" disabled={!canEditPlan} onClick={() => {
                   manualMode.current = selectedMode; setEditingPlan(true); setSelectedMode("plan"); fillComposer(plan.content);
                 }}>编辑计划</button>
-                <button type="button" className="btn btn--primary" disabled={!canExecute} onClick={confirmPlan}>确认并开工</button>
+                <button type="button" className="btn btn--primary" disabled={!canExecute} onClick={() => void confirmPlan()}>确认并开工</button>
               </div>
             </div>}
 
@@ -993,7 +1034,8 @@ export function ChatStage({
               onClick={() => confirmationRef.current?.scrollIntoView({block: "end"})}>
               <ClipboardCheck size={14}/>查看计划
             </button>}
-            {live && detail && !scopeLocked && mode !== "auto" && !plan && !hasDraft && !editing && (
+            {live && detail && !scopeLocked && mode !== "auto" && !plan && !hasDraft && !editing &&
+              !(replan && detail.dispatch_issue && !retryPlan) && (
               <button type="button" className="plan-action create-plan" disabled={!canManagePlan || !!detail.workspace_busy}
                 title="请 PM 根据已有讨论生成计划" onClick={() => void sendMessage(true)}>
                 <Send size={13}/>{replan ? "重新规划" : hasConfirmedPlan ? "规划下一版" : "生成计划"}

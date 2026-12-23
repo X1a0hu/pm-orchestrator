@@ -314,10 +314,10 @@ def spec_digest(spec: m.UnifiedSpec) -> str:
     return hashlib.sha256(spec.model_dump_json().encode()).hexdigest()
 
 
-def _verified_audit(detail, batch, order, delivery):
+def verified_audit(detail, batch, order, delivery, *, status=m.WorkOrderStatus.AWAITING_REVIEW):
     """Reconcile the persisted lease and the host's ordered attempt receipts."""
     grants = [g for g in detail.grants if g.attempt_id == order.attempt_id]
-    if (len(grants) != 1 or not grants[0].revoked_at or grants[0].reason != m.WorkOrderStatus.AWAITING_REVIEW
+    if (order.status != status or len(grants) != 1 or not grants[0].revoked_at or grants[0].reason != status
             or any(getattr(grants[0], k) != getattr(order, k)
                    for k in m.TaskGrant.model_fields.keys() & m.WorkOrder.model_fields.keys())):
         return None
@@ -340,7 +340,7 @@ def _verified_audit(detail, batch, order, delivery):
             or bound.payload.get("model_identity") != initial.model_dump(mode="json")
             or events[-3].payload.get("model_identity") != identity.model_dump(mode="json")
             or finish.payload.get("snapshot") != delivery.result_snapshot
-            or finish.payload.get("status") != m.WorkOrderStatus.AWAITING_REVIEW
+            or finish.payload.get("status") != status
             or audit.payload.get("first_base_snapshot") != delivery.base_snapshot
             or audit.payload.get("changed_files") != delivery.changed_files
             or not isinstance(audit.payload.get("attempt_files"), list)
@@ -403,7 +403,7 @@ def written_reviewers(detail: m.ProjectDetailResponse, snapshot: str, *, registr
                 or d.unresolved_issues or any(h.blocks_current_order for h in d.help_requests)
                 or command_result(d.self_check_commands, d.result_snapshot) == "failed"):
             return {}
-        audit = _verified_audit(detail, batch, order, d)
+        audit = verified_audit(detail, batch, order, d)
         if not audit:
             return {}
         if order.phase != m.Phase.VERIFICATION or not audit.payload["attempt_files"]:

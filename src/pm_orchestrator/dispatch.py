@@ -60,8 +60,8 @@ def blocked_assignment(detail: m.ProjectDetailResponse) -> str:
         return ''
     if any(a.instance_id == order.instance_id and a.role_id == order.role_id and not a.read_only
            and a.write_scope and 'apply_patch' in (a.allowed_tools or []) for a in brief.selected_members):
-        return ('上次派工用了无法识别的编辑工具名，开发成员只拿到只读权限。'
-                '本轮没有写回文件，也没有宿主自测结果。重新规划后，PM 会在开工前核对权限并自动纠正分工。')
+        return ('上次派工的编辑工具名不匹配，开发成员只拿到只读权限。'
+                '没有写回文件，也没有宿主自测结果。旧工单已停止，继续工作需要确认新的派工。')
     return ''
 
 
@@ -85,22 +85,33 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
                 or not qa.allowed_tools or set(qa.allowed_tools) - _READ - {'run_command'}
                 or qa.allowed_environments != ['isolated']):
             return None
-    member = members[index]
+    replacement = sandbox_writer(members[index], plan, files, pm.runner.harness_config, pm.registry,
+                                 pm.policy, pm.workspace)
+    if not replacement:
+        return None
+    members[index] = replacement
+    return brief.model_copy(update={'selected_members': members})
+
+
+def sandbox_writer(member: m.RoleAssignment, plan: m.DraftPlan, files: set[str],
+                   config: m.ProjectHarnessConfig, registry: RoleRegistry, policy, workspace) -> m.RoleAssignment | None:
+    """Check an edit-only assignment using the same rules for a preview and an actual dispatch."""
     tools = set(member.allowed_tools or [])
-    if (member.role_id not in {'implementer', 'ui'} or member.read_only
+    if (plan.dispatch_preview or member.role_id not in {'implementer', 'ui'} or member.read_only
+            or not registry.has(member.role_id)
             or 'read_file' not in tools or not {'apply_patch', 'edit_file'}.intersection(tools)
             or tools - _READ - {'apply_patch', 'edit_file', 'run_command'}
             or not member.write_scope or not set(member.write_scope) <= set(plan.write_scope) & files
             or any(char in p for p in member.write_scope for char in '*?[')
             or not _safe_scope(member.write_scope) or not _safe_scope(member.read_scope or [])):
         return None
-    route = pm.runner.harness_config.resolve(member.role_id, member.instance_id, member.routing_tier)
+    route = config.resolve(member.role_id, member.instance_id, member.routing_tier)
     if route.backend not in {m.HarnessBackend.CODEX, m.HarnessBackend.ANTIGRAVITY}:
         return None
     if member.read_scope is not None and not all(in_scope(p, member.read_scope) for p in member.write_scope):
         return None
-    role = pm.registry.get(member.role_id)
-    if not {'edit_file', 'read_file'} <= set(pm.policy.resolve_effective_tools(role, m.Phase.EXECUTION)):
+    role = registry.get(member.role_id)
+    if not {'edit_file', 'read_file'} <= set(policy.resolve_effective_tools(role, m.Phase.EXECUTION)):
         return None
 
     # Only literal, project-local tests may be proposed again in the isolated
@@ -113,7 +124,7 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
             return None
         for command in member.allowed_commands:
             match = _LOCAL_CHECK.fullmatch(command)
-            if not match or pm.policy.is_sensitive_command(command):
+            if not match or policy.is_sensitive_command(command):
                 return None
             target = match.group('js') or match.group('test')
             if target.startswith('-') or target not in member.write_scope:
@@ -122,19 +133,18 @@ def sandbox_assignment(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: 
                 # Plan the module check before issuing the exact command list.
                 # The target grammar above excludes shell syntax and whitespace.
                 try:
-                    text = pm.workspace.read_file(target, end_line=120)
+                    text = workspace.read_file(target, end_line=120)
                 except (OSError, OrchestratorError):
                     return None
                 if re.search(r'(?m)^\s*(?:import|export)\s', text):
                     command = f'node --input-type=module --check < {target}'
             checks.append(command)
-    members[index] = member.model_copy(update={
+    return member.model_copy(update={
         'allowed_tools': list(dict.fromkeys('edit_file' if name == 'apply_patch' else name
                                             for name in member.allowed_tools)),
         'allowed_environments': ['isolated'],
         'allowed_commands': checks,
     })
-    return brief.model_copy(update={'selected_members': members})
 
 
 def _candidate_targets(left: list[str], right: list[str] | None) -> list[str]:
@@ -173,19 +183,24 @@ def _scope_issue(scope, read_scope, approved, files, tools):
 
 def intake_issues(pm, brief: m.RequirementBrief, plan: m.DraftPlan, files: set[str]) -> list[str]:
     """Check an uncommitted PM proposal. Never change grants or run a worker to probe them."""
+    return assignment_issues(brief, plan, files, pm.registry, pm.policy, pm.features)
+
+
+def assignment_issues(brief: m.RequirementBrief, plan: m.DraftPlan, files: set[str], registry: RoleRegistry,
+                      policy, features: FeatureSettings) -> list[str]:
     issues = []
     for member in brief.selected_members:
-        role = pm.registry.get(member.role_id)
+        role = registry.get(member.role_id)
         scope = member.write_scope or role.default_write_scope
         if (member.read_only or m.Phase.EXECUTION not in role.phases or not scope
                 or (role.id == 'devops' and m.Phase.RELEASE in role.phases)):
             continue
-        tools = _assignment_tools(pm.policy, role, m.Phase.EXECUTION, member)
+        tools = _assignment_tools(policy, role, m.Phase.EXECUTION, member)
         if _WRITE_TOOLS.isdisjoint(tools):
             issues.append('tools')
         if member.allowed_commands and 'run_command' not in tools:
             issues.append('commands')
-        elif pm.features.lightweight_execution and 'run_command' not in tools:
+        elif features.lightweight_execution and 'run_command' not in tools:
             issues.append('self_check')
         if ('run_command' in tools and member.allowed_environments is not None
                 and 'isolated' not in member.allowed_environments):

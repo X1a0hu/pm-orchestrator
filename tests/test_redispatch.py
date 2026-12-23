@@ -1,0 +1,490 @@
+"""Exercise an old read-only dispatch through the authenticated session action contract."""
+
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+from test_sandbox_dispatch import FILES, SCRIPTS, TESTS, WITH_QA, proposal
+from test_sandbox_dispatch import sandbox as sandbox  # noqa: PLC0414
+
+from pm_orchestrator import conversation, cross_review, harnesses, redispatch, server
+from pm_orchestrator import models as m
+from pm_orchestrator.features import FeatureSettings
+from pm_orchestrator.registry import RoleRegistry
+
+URL = "/api/projects/p"
+
+
+def configured(reviewer="reader"):
+    return m.ProjectHarnessConfig(
+        default_backend="codex",
+        default_model="writer",
+        role_bindings={"review": {"backend": "codex", "model": reviewer}},
+    )
+
+
+@pytest.fixture
+def old(sandbox, monkeypatch):
+    pm, plan = sandbox
+    original = proposal()
+    original.change_intent = m.ChangeIntent.REFACTOR
+    original.risk_signals = [m.RiskCategory.UI_CHANGE, m.RiskCategory.CORE_FLOW]
+
+    def legacy(self, root, messages, schema, writable):
+        assert not writable and self.actor == "dev"
+        return schema(
+            summary="read only",
+            help_requests=[
+                {
+                    "request_id": "h",
+                    "from_instance_id": "dev",
+                    "work_order_id": "old",
+                    "discovered_dependency": "read only",
+                    "needed_capability": "edit",
+                    "blocks_current_order": True,
+                }
+            ],
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(conversation, "_intake", lambda *a, **kw: original)
+        patch.setattr(harnesses.CodexHarnessRunner, "_invoke", legacy)
+        conversation.execute(pm, "p", plan)
+    assert pm.get_status("p").status == "blocked"
+    pm.store.set_project_meta("p", harness_config=configured())
+    for mod in (server, harnesses):
+        monkeypatch.setattr(mod, "codex_sandbox", lambda: True)
+        monkeypatch.setattr(
+            mod,
+            "probe_codex",
+            lambda: SimpleNamespace(available=True, authenticated=True),
+        )
+        monkeypatch.setattr(
+            mod,
+            "probe_antigravity",
+            lambda: SimpleNamespace(available=True, authenticated=True),
+        )
+    monkeypatch.setattr(harnesses, "_binary", lambda backend: "/offline/executable")
+    monkeypatch.setattr(
+        harnesses.CodexHarnessRunner,
+        "_invoke",
+        lambda *a, **kw: pytest.fail("unexpected model call"),
+    )
+    monkeypatch.setattr(server.delivery, "deliver", lambda *a, **kw: pytest.fail("unexpected delivery"))
+    return pm, plan
+
+
+@pytest.fixture
+def client(old, tmp_path):
+    pm, _ = old
+    headers = {
+        "X-PM-Session-Created-At": pm.store.get_project_meta("p")["created_at"],
+        "X-PM-History-Limit": "1",
+    }
+    with TestClient(
+        server.create_app(tmp_path, features=WITH_QA, auth_token="", auto_token=False),
+        headers=headers,
+    ) as client:
+        yield client
+
+
+def confirmation(detail):
+    return {
+        "plan": detail["workflow"]["plan"],
+        "sync": True,
+        "redispatch_key": detail["redispatch"]["key"],
+        "rework_limit": 3,
+    }
+
+
+@pytest.mark.parametrize("text", ["继续", "请继续执行。", "继续派工", "resume", "重新派工"])
+def test_continue_shows_verified_action_without_running_anything(old, client, text):
+    pm, plan = old
+    before = client.get(URL).raise_for_status().json()
+    assert before["redispatch"]["criteria_count"] == 1
+    assert before["redispatch"]["writer_model"] == "writer" and before["redispatch"]["reviewer_model"] == "reader"
+    assert not before["resume_available"]
+    after = client.post(URL + "/turn", json={"text": text, "sync": True}).raise_for_status().json()
+    assert "确认并重新派工" in after["messages"][-1]["content"] and "没有启动" in after["messages"][-1]["content"]
+    assert after["redispatch"] == before["redispatch"] and after["workflow"] == before["workflow"]
+    assert after["view"] == before["view"] and after["grants"] == before["grants"]
+    assert not after["external_operations"] and pm.workspace.compute_snapshot() == plan.snapshot
+    assert client.post(URL + "/resume", json={"sync": True}).status_code == 409
+    assert client.post(URL + "/execute", json={"plan": before["workflow"]["plan"], "sync": True}).status_code == 409
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "继续？",
+        "别继续",
+        "继续评审",
+        "继续，顺便发布",
+        "为什么不能继续",
+        "请解释“继续”",
+    ],
+)
+def test_continuation_matching_is_narrow(text):
+    assert not conversation.is_continue_request(conversation.Turn(text=text))
+
+
+def test_other_modes_are_not_intercepted():
+    assert not conversation.is_continue_request(conversation.Turn(text="继续", mode="plan"))
+    assert not conversation.is_continue_request(conversation.Turn(text="继续", consultants=["qa"]))
+    assert not conversation.is_continue_request(
+        conversation.Turn(
+            text="继续",
+            attachments=[conversation.Attachment(name="notes.md", mime="text/plain", data="YQ==")],
+        )
+    )
+
+
+def test_status_works_offline_and_queue_acknowledgement_never_confirms(old, client, monkeypatch):
+    pm, plan = old
+    monkeypatch.setattr(server, "probe_codex", lambda: pytest.fail("should not require an engine"))
+    monkeypatch.setattr(server, "RoutingAgentRunner", lambda *a, **kw: pytest.fail("unexpected runner"))
+    before = client.get(URL).raise_for_status().json()
+    direct = (
+        client.post(URL + "/turn", json={"text": "继续", "mode": "assistant", "sync": True}).raise_for_status().json()
+    )
+    assert "确认并重新派工" in direct["messages"][-1]["content"]
+    item = {
+        "workspace": before["workspace_path"],
+        "created_at": before["created_at"],
+        "queued_id": "q" * 16,
+    }
+    queued = (
+        client.post(URL + "/queue", json=item | {"queue_action": "add", "text": "继续"}).raise_for_status().json()
+    )
+    assert queued["pending_turns"] and not queued.get("redispatch")
+    assert client.post(URL + "/execute", json=confirmation(before)).status_code == 409
+    for _ in range(2):
+        after = (
+            client.post(
+                URL + "/queue",
+                json=item | {"queue_action": "send", "automatic": True, "sync": True},
+            )
+            .raise_for_status()
+            .json()
+        )
+        assert after["grants"] == before["grants"] and after["workflow"] == before["workflow"]
+        assert not after["pending_turns"] and after["redispatch"] == before["redispatch"]
+    assert "确认并重新派工" in after["messages"][-1]["content"]
+    assert sum(m.metadata.get("queued_id") == item["queued_id"] for m in pm.store.list_messages("p")) == 1
+    assert pm.workspace.compute_snapshot() == plan.snapshot
+
+
+def test_failed_probe_or_drift_during_admission_preserves_the_old_batch(old, client, monkeypatch, tmp_path):
+    pm, plan = old
+    config = configured()
+    config.role_bindings["qa"] = m.RoleHarnessBinding(backend="antigravity", model="other", effort="max")
+    pm.store.set_project_meta("p", harness_config=config)
+    before = client.get(URL).raise_for_status().json()
+    assert before["redispatch"]["qa_model"] == "other" and before["redispatch"]["reviewer_model"] == "reader"
+    body = confirmation(before)
+    offline = SimpleNamespace(available=False, authenticated=False, display_name="QA", detail="offline")
+    monkeypatch.setattr(server, "probe_antigravity", lambda: offline)
+    failed = client.post(URL + "/execute", json=body)
+    assert failed.status_code == 400 and "offline" in failed.json()["detail"]
+    assert client.get(URL).json()["redispatch"] == before["redispatch"]
+
+    def drift():
+        (tmp_path / "other.txt").write_text("changed during probe")
+        return SimpleNamespace(available=True, authenticated=True)
+
+    monkeypatch.setattr(server, "probe_antigravity", drift)
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    after = client.get(URL).json()
+    assert not after.get("redispatch") and after["candidate_changed"]
+    assert after["grants"] == before["grants"] and after["workflow"] == before["workflow"]
+    assert pm.store.workflow("p").plan == plan and pm.get_status("p").status == "blocked"
+
+
+def test_features_and_delivery_are_bound_and_chat_never_publishes(old, client, monkeypatch):
+    before = client.get(URL).raise_for_status().json()
+    client.put("/api/features", json=FeatureSettings().model_dump()).raise_for_status()
+    assert client.post(URL + "/execute", json=confirmation(before)).status_code == 409
+    reply = client.post(URL + "/turn", json={"text": "继续", "sync": True}).raise_for_status().json()
+    assert not reply.get("redispatch") and "请开启工单和 QA" in reply["messages"][-1]["content"]
+    client.put("/api/features", json=WITH_QA.model_dump()).raise_for_status()
+    monkeypatch.setattr(server.delivery, "enabled", lambda *args: True)
+    assert not client.get(URL).json().get("redispatch")  # A delivery workspace accepts only its own path allowlist.
+    monkeypatch.setattr(server.delivery, "allowed", lambda p: p in FILES)
+    reply = client.post(URL + "/turn", json={"text": "继续", "sync": True}).raise_for_status().json()
+    assert reply["auto_delivery_enabled"] and reply["redispatch"]["key"] != before["redispatch"]["key"]
+    assert client.post(URL + "/execute", json=confirmation(before)).status_code == 409
+    assert (
+        reply["grants"] == before["grants"] and reply["workflow"] == before["workflow"] and not reply.get("delivery")
+    )
+
+
+def test_reject_changed_plan_settings_snapshot_or_missing_session(old, client, tmp_path):
+    pm, plan = old
+    detail = client.get(URL).raise_for_status().json()
+    body = confirmation(detail)
+    for fields in [
+        {"redispatch_key": "0" * 64},
+        {"plan": dict(body["plan"], write_scope=["."])},
+        {"plan": dict(body["plan"], content="different")},
+        {"plan": dict(body["plan"], token="fake")},
+    ]:
+        assert client.post(URL + "/execute", json=body | fields).status_code == 409
+    stamp = client.headers.pop("X-PM-Session-Created-At")
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    client.headers["X-PM-Session-Created-At"] = stamp
+    pm.store.set_project_meta("p", harness_config=configured("writer-high"))
+    assert not client.get(URL).json().get("redispatch")
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    pm.store.set_project_meta("p", harness_config=configured("another"))
+    assert client.get(URL).json()["redispatch"]["key"] != body["redispatch_key"]
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    pm.store.set_project_meta("p", harness_config=configured())
+    (tmp_path / "other.txt").write_text("changed")
+    assert not client.get(URL).json().get("redispatch")
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    reply = client.post(URL + "/turn", json={"sync": True, "text": "继续"}).json()
+    assert "工作区已变化" in reply["messages"][-1]["content"] and "重新规划" in reply["messages"][-1]["content"]
+    assert reply["grants"] == detail["grants"] and pm.store.workflow("p").plan == plan
+
+
+def test_async_double_confirmation_finds_one_admitted_revision(old, client, monkeypatch):
+    pm, original = old
+    before = client.get(URL).raise_for_status().json()
+    body = confirmation(before) | {"sync": False}
+    started, release, finished = Event(), Event(), Event()
+    attempts = []
+
+    def hold(pm, pid, plan, *, redispatched):
+        attempts.append((plan.revision, redispatched.project_id))
+        started.set()
+        release.wait(8)
+        finished.set()
+
+    monkeypatch.setattr(conversation, "execute", hold)
+    try:
+        accepted = client.post(URL + "/execute", json=body)
+        assert accepted.status_code == 202 and started.wait(5)
+        assert accepted.json()["executing"] and not accepted.json().get("redispatch")
+        assert accepted.json()["workflow"]["plan"]["revision"] == original.revision + 1
+        assert client.post(URL + "/execute", json=body).status_code == 409
+        assert attempts == [(original.revision + 1, "p")]
+        assert pm.store.get_project_view("p").status == "planning"
+    finally:
+        release.set()
+    assert finished.wait(5)
+
+
+def test_last_moment_queue_change_rolls_back_confirmation(old):
+    pm, original = old
+    item = m.QueuedTurn(queued_id="q" * 16, mode="chat", text="changed requirements")
+    pm.store.queue_turn("p", pm.store.get_project_meta("p")["created_at"], item.queued_id, item)
+    plan = original.model_copy(update={"revision": original.revision + 1, "token": "new"})
+    with pytest.raises(conversation.OrchestratorError, match="队列"):
+        conversation.confirm_plan(pm.store, "p", plan, replacing=original)
+    assert pm.store.workflow("p").plan == original and pm.get_status("p").status == "blocked"
+    assert pm.store.pending_turns("p") == [item]
+
+
+def test_empty_attempt_evidence_and_settings_must_match(old):
+    pm, plan = old
+    source = pm.store.get_project_detail("p")
+    registry = RoleRegistry.load_default(disabled_roles=WITH_QA.disabled_roles)
+
+    def preview(detail, flags=WITH_QA):
+        return redispatch.prepare(detail, pm.workspace, plan.snapshot, flags, registry, pm.store)
+
+    ready = preview(source)
+    assert ready and not preview(source, FeatureSettings())
+    writer, qa = ready.brief.selected_members
+    assert (
+        writer.write_scope == FILES
+        and "edit_file" in writer.allowed_tools
+        and "write_file" not in writer.allowed_tools
+    )
+    assert writer.read_scope == source.brief.selected_members[0].read_scope
+    assert len(writer.allowed_commands) == len(SCRIPTS) and not qa.write_scope
+    assert all(path in qa.task_guidance for path in TESTS) and "pytest" not in qa.task_guidance
+    assert not {"write_file", "edit_file", "move_file", "delete_file"}.intersection(qa.allowed_tools)
+    assert source.brief.acceptance_criteria[0].verifiable_by == "dev"
+    for change in [
+        lambda d: setattr(d, "running", True),
+        lambda d: setattr(d, "executing", True),
+        lambda d: setattr(d, "discussing", True),
+        lambda d: setattr(d, "session_state", "archived"),
+        lambda d: setattr(d, "candidate_changed", True),
+        lambda d: setattr(d, "resume_available", True),
+        lambda d: setattr(d.grants[0], "revoked_at", ""),
+        lambda d: d.grants[0].write_scope.append("x"),
+        lambda d: d.deliverables[0].changed_files.append("x"),
+        lambda d: d.view.latest_review.reviewed_attempts.clear(),
+        lambda d: d.events.clear(),
+        lambda d: d.workflow.plan.write_scope.append("extra"),
+        lambda d: d.specs[-1].user_decisions_needed.append("choose"),
+        lambda d: setattr(d.view.latest_review, "execution_complete", True),
+        lambda d: d.view.latest_review.criteria_statuses[0].evidence_ids.append("bad"),
+        lambda d: d.brief.risk_signals.append(m.RiskCategory.PRODUCTION_RELEASE),
+        lambda d: setattr(d.view.work_orders[0], "project_id", "other"),
+        lambda d: d.brief.selected_members[0].allowed_tools.append("search_files"),
+        lambda d: next(e for e in d.events if e.event_type == "batch.started").payload["batch_base_files"].clear(),
+        lambda d: next(e for e in d.events if e.event_type == "work.finished").payload.update(status="completed"),
+        lambda d: next(e for e in d.events if e.event_type == "project.reviewed").payload.update(review_id="bad"),
+        lambda d: d.brief.selected_members[0].allowed_commands.append("deploy"),
+        lambda d: d.pending_turns.append(m.QueuedTurn(queued_id="q" * 16, mode="chat", text="later")),
+        lambda d: next(e for e in d.events if e.event_type == "diff.audited").payload.update(attempt_files=["x"]),
+    ]:
+        changed = source.model_copy(deep=True)
+        change(changed)
+        assert preview(changed) is None
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="real Node syntax check")
+@pytest.mark.parametrize("reviewer", ["reader", "gemini-4-neon-xhigh"])
+def test_new_confirmation_issues_fresh_grants_and_runs_independent_checks_once(
+    old, client, monkeypatch, tmp_path, reviewer
+):
+    pm, original = old
+    monkeypatch.setenv("PATH", str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    additional = {"id": "B", "description": "regression", "verifiable_by": "qa", "mandatory": True}
+    if reviewer != "reader":
+        cfg = configured()
+        cfg.role_bindings["review"] = m.RoleHarnessBinding(backend="antigravity", model=reviewer, effort="max")
+        pm.store.set_project_meta("p", harness_config=cfg)
+    before = client.get(URL).raise_for_status().json()
+    assert before["redispatch"]["qa_model"] == before["redispatch"]["reviewer_model"] == reviewer
+    body = confirmation(before)
+    calls = []
+
+    def invoke(self, root, messages, schema, writable):
+        ctx = json.loads(messages[1]["content"])
+        calls.append((self.actor, self.model, schema.__name__))
+        cross_review.observe_model(self.model)
+        assert root != tmp_path
+        if schema is m.UnifiedSpec:
+            assert not writable and ctx["version"] == 2
+            assert ctx["brief"]["acceptance_criteria"][0]["verifiable_by"] == "qa"
+            return schema(
+                project_id="p",
+                version=2,
+                summary="new spec",
+                status="reviewing",
+                clauses=[
+                    {
+                        "clause_id": "S",
+                        "title": "edit",
+                        "owner_instance_id": "dev",
+                        "details": "update",
+                        "related_criteria_ids": ["A"],
+                    }
+                ],
+                preservation_contract={"preserved_behaviors": ["read"]},
+                acceptance_criteria=[
+                    {
+                        "id": "A",
+                        "description": "weaker",
+                        "verifiable_by": "dev",
+                        "mandatory": False,
+                    },
+                    additional,
+                ],
+            )
+        if schema is m.SpecReview:
+            return schema(
+                reviewer_instance_id=self.actor,
+                role_id="qa",
+                spec_version=2,
+                round_number=1,
+                clause_feedbacks=[
+                    {
+                        "clause_id": "S",
+                        "decision": "approve",
+                        "basis_or_conflict": "testable",
+                    }
+                ],
+            )
+        if schema is m.ReviewReport:
+            assert self.model == reviewer and not writable
+            if reviewer != "reader":
+                assert self.backend == "antigravity" and self.effort == "max"
+            return schema(
+                review_id="fake",
+                project_id="p",
+                spec_version=2,
+                snapshot_hash=ctx["current_snapshot"],
+                verdict="accepted",
+                summary="ok",
+                code_accepted=True,
+                criteria_statuses=[{"criterion_id": k, "status": "verified", "evidence_ids": []} for k in ("A", "B")],
+            )
+        order = ctx["work_order"]
+        if self.actor == "qa":
+            assert not writable and not order["write_scope"] and self.model == reviewer
+            assert (root / "other.txt").exists() and not (root / ".env").exists()
+            assert all(path in order["task_guidance"] for path in TESTS)
+            return schema(
+                summary="checked",
+                criteria_claimed=["A", "B"],
+                verification_passed=True,
+                proposed_verification_commands=["python -m pytest -q " + " ".join(TESTS)],
+            )
+        assert self.actor == "dev" and writable and self.model == "writer"
+        assert set(order["allowed_tools"]) == {
+            "read_file",
+            "edit_file",
+            "run_command",
+            "diff_file",
+        }
+        (root / FILES[0]).write_text("new")
+        assert not (root / "other.txt").exists()
+        for test in TESTS:
+            (root / test).write_text(
+                "from pathlib import Path\ndef test_candidate():\n"
+                '    assert Path("src/web/index.html").read_text() == "new"\n'
+                '    assert Path("other.txt").read_text() == "unchanged"\n'
+                '    assert not Path(".env").exists()\n'
+            )
+        return schema(
+            summary="edited",
+            criteria_claimed=["A"],
+            requested_operations=[
+                {
+                    "tool_name": "run_command",
+                    "operation": operation,
+                    "target_environment": "isolated",
+                    "criteria_ids": ["A"],
+                    "diff_summary": "updated",
+                    "impact": "test",
+                    "rollback_plan": "discard",
+                }
+                for operation in order["allowed_commands"]
+            ],
+        )
+
+    monkeypatch.setattr(harnesses.CodexHarnessRunner, "_invoke", invoke)
+    monkeypatch.setattr(harnesses.AntigravityHarnessRunner, "_invoke", invoke)
+    result = client.post(URL + "/execute", json=body).raise_for_status().json()
+    assert result["view"]["code_accepted"], (calls, result["view"]["latest_review"])
+    assert result["view"]["status"] == "completed" and not result.get("redispatch")
+    assert result["workflow"]["plan"]["revision"] == 2 and result["workflow"]["plan"]["token"] != original.token
+    assert result["workflow"]["plan"]["write_scope"] == original.write_scope
+    assert result["view"]["work_orders"][0] == before["view"]["work_orders"][0]
+    assert result["grants"][0] == before["grants"][0] and len(result["grants"]) == 3
+    assert all(g["revoked_at"] for g in result["grants"])
+    assert result["specs"][-1]["acceptance_criteria"] == [
+        {"id": "A", "description": "label", "verifiable_by": "qa", "mandatory": True},
+        additional,
+    ]
+    assert all(row["assurance"] == "independent" for row in result["view"]["latest_review"]["criteria_statuses"])
+    assert len(result["deliverables"][-2]["self_check_commands"]) == len(SCRIPTS)
+    (check,) = result["evidence"][-1]["commands"]
+    assert check["exit_code"] == 0 and check["sandboxed"] and all(path in check["command"] for path in TESTS)
+    assert result["view"]["latest_review"]["model_identity"]["model"] == reviewer
+    assert sum(e["event_type"] == "plan.confirmed" for e in result["events"]) == 2
+    assert (tmp_path / FILES[0]).read_text() == "new" and (tmp_path / "other.txt").read_text() == "unchanged"
+    assert client.post(URL + "/execute", json=body).status_code == 409
+    assert client.get(URL).json()["grants"] == result["grants"]

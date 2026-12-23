@@ -296,8 +296,13 @@ class PMOrchestrator:
         self.store.update_project_status(pid, status="planning")
         self._event(pid, 'project.planning')
         proposals = resume_review.proposals if resume_review else []
-        plans = [e.payload["plan"] for e in self.store.list_events(pid) if e.event_type == "iteration.planned"]
+        events = self.store.list_events(pid)
+        plans = [e.payload["plan"] for e in events if e.event_type == "iteration.planned"]
         iteration = 1 + len(plans)
+        boundary = next((e for e in reversed(events) if e.event_type in {'plan.confirmed', 'iteration.planned'}), None)
+        # A new dispatch keeps the original checks, now assigned to independent QA.
+        # A generated spec must not silently restore the old author as verifier.
+        redispatched = boundary and boundary.event_type == 'plan.confirmed' and 'redispatch_from' in boundary.payload
         sync_criteria = plans and any(plans[-1].get(key) for key in (
             "added_criteria", "updated_criteria", "deprecated_criteria_ids"))
         # The confirmed draft already contains the design. Only request the PM's
@@ -365,7 +370,11 @@ class PMOrchestrator:
                     prior_spec=prior, prior_reviews=previous_reviews, version=version)
             if spec.project_id != pid or spec.version != version:
                 raise OrchestratorError("方案的项目或版本不匹配")
-            if sync_criteria:
+            if redispatched:
+                original = {c.id: c.model_copy() for c in brief.acceptance_criteria}
+                additions = [c for c in spec.acceptance_criteria if c.id not in original]
+                spec.acceptance_criteria = [*original.values(), *additions]
+            elif sync_criteria:
                 spec.acceptance_criteria = [c.model_copy() for c in brief.acceptance_criteria]
             current = ReviewRound.prepare(brief, spec, turn)
             spec.status = m.SpecStatus.REVIEWING

@@ -661,7 +661,7 @@ export type QueueAction = {workspace: string; created_at: string; queued_id: str
   ({queue_action: "add"; mode: DialogMode; text: string} & Consultation) | {queue_action: "send"; automatic: boolean} |
   {queue_action: "cancel" | "pause"}
 );
-export type DialogAction = Turn | QueueAction | { plan: DraftPlan; rework_limit?: number } |
+export type DialogAction = Turn | QueueAction | { plan: DraftPlan; rework_limit?: number; redispatch_key?: string } |
   { resume: true; extra_rework?: ExtraRework } | { deliver: true };
 
 export interface Delivery {
@@ -692,6 +692,7 @@ export interface ProjectDetailResponse {
   candidate_changed?: boolean;
   plan_warnings?: string[];
   dispatch_issue?: string;
+  redispatch?: {key: string; writer_model: string; qa_model: string; reviewer_model: string; criteria_count: number};
   grants?: TaskGrant[];
   memory_counts?: Record<string, number>;
   help_exchanges?: HelpExchange[];
