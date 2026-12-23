@@ -120,8 +120,9 @@ export function WorkOrderDetail({detail, order, historical, status, onInspectBot
         <UserRound size={15} aria-hidden/>查看成员记录
       </button>
     </header>
-    {order.blocked_reason && (status === "ready" ? <details className="order-previous-error">
-      <summary>上次验收未启动 · 查看原始错误</summary>{order.blocked_reason}
+    {order.blocked_reason && (status === "ready" || status === "redispatch" ? <details className="order-previous-error">
+      <summary>{status === "ready" ? "上次验收未启动 · 查看原始错误" : "原工单只读 · 查看上次受阻原因"}</summary>
+      {order.blocked_reason}
     </details> : <div className="order-issue">
       <strong><CircleAlert size={15} aria-hidden/>{historical ? "历史阻断说明" : "阻断说明"}</strong>
       <OrderText label="阻断说明" text={order.blocked_reason}/>

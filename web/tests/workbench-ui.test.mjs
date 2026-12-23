@@ -369,3 +369,15 @@ test("long numeric assignee IDs stay available in permissions without an invalid
   assert.doesNotMatch(html, /Infinity号/);
   assert.ok(html.includes(instance_id + " · 开发工程师"));
 });
+
+test("a prepared redispatch keeps the previous failure available without a new blocking alert", () => {
+  const retry = {...batch, running: false, executing: false, current_order_ids: [previous.order_id],
+    redispatch: {key: "hidden-redispatch-key"}, dispatch_issue: "缺少写入范围",
+    view: {...batch.view, status: "blocked", work_orders: [previous]}};
+  const html = render(WorkOrdersView, {detail: retry});
+  assert.match(html, /去对话确认派工.*上次受阻（1）.*原工单只读.*旧错误/s);
+  assert.doesNotMatch(html, /已阻断|hidden-redispatch-key/);
+  const changed = render(WorkOrdersView, {detail: {...retry, candidate_changed: true}});
+  assert.match(changed, /已阻断.*阻断说明.*旧错误/s);
+  assert.doesNotMatch(changed, /上次受阻|去对话确认派工/);
+});

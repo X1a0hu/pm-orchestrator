@@ -126,7 +126,7 @@
   --order-bg: var(--color-accent-soft); --order-fg: var(--color-accent-text);
 }
 .order-ticket[aria-pressed=true] .ticket-state:is([data-state=in_progress], [data-state=verifying]) { --order-bg: var(--color-card); }
-.orders-page :is([data-state=awaiting_review], [data-state=waiting], [data-state=ready], [data-state=rework]) {
+.orders-page :is([data-state=awaiting_review], [data-state=waiting], [data-state=ready], [data-state=redispatch], [data-state=rework]) {
   --order-bg: var(--color-warning-soft); --order-fg: var(--color-warning);
 }
 .orders-page :is([data-state=accepted], [data-state=completed]) {

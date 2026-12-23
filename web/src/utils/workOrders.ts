@@ -2,17 +2,21 @@ import type { FeatureSettings, ProjectDetailResponse, WorkOrder, WorkOrderStatus
 import { memberLabel, roleLabel, statusLabel } from "./format";
 import { currentOrders, redispatchPlan, verificationResume } from "./progress";
 
-export type TicketStatus = WorkOrderStatus | "verifying" | "ready";
+export type TicketStatus = WorkOrderStatus | "verifying" | "ready" | "redispatch";
 
 // Prioritize active work without reordering rows as status updates arrive.
-const priority: TicketStatus[] = ["verifying", "in_progress", "ready", "rework", "blocked", "pending", "awaiting_review", "accepted"];
+const priority: TicketStatus[] = ["verifying", "in_progress", "ready", "redispatch", "rework", "blocked", "pending", "awaiting_review", "accepted"];
 
 export function ticketLabel(status: string) {
+  if (status === "redispatch") return "上次受阻";
   return status === "verifying" ? "验收中" : status === "ready" ? "待验收" : statusLabel(status);
 }
 
-export function ticketStatus(order: WorkOrder, ready: boolean): TicketStatus {
-  if (ready && order.role_id === "qa" && order.status === "blocked") return "ready";
+export function ticketStatus(order: WorkOrder, recovery?: "verification" | "redispatch"): TicketStatus {
+  if (order.status === "blocked") {
+    if (recovery === "verification" && order.role_id === "qa") return "ready";
+    if (recovery === "redispatch") return "redispatch";
+  }
   return order.phase === "verification" && order.status === "in_progress" ? "verifying" : order.status;
 }
 
@@ -51,9 +55,10 @@ export function workOrderList(detail: ProjectDetailResponse | null, filters: Ord
   const scope = historical ? history : current;
   const resume = verificationResume(detail, features);
   const ready = resume && current.find(o => o.role_id === "qa" && o.status === "blocked");
+  const retry = redispatchPlan(detail, features);
   const term = query?.trim().toLowerCase();
   const results = scope.map(order => ({
-    order, status: ticketStatus(order, order === ready),
+    order, status: ticketStatus(order, order === ready ? "verification" : !historical && retry ? "redispatch" : undefined),
     match: term && detail ? searchOrder(order, term, detail) : undefined,
   })).filter(item => !term || item.match);
   const options = priority.map(status => ({status, count: results.filter(item => item.status === status).length}))
@@ -65,7 +70,7 @@ export function workOrderList(detail: ProjectDetailResponse | null, filters: Ord
     !detail.verification_resume && !detail.running && !detail.executing && !detail.workspace_busy && !detail.candidate_changed &&
     !detail.queueSyncing && !detail.pending_turns?.length && detail.delivery?.status !== "running" &&
     !["waiting_approval", "reconciling_operation"].includes(detail.view.status);
-  const next = ready ? "继续验收" : redispatchPlan(detail, features) ? "确认派工" :
+  const next = ready ? "继续验收" : retry ? "确认派工" :
     detail?.view.pending_approvals.length ? "查看审批" : canResume ? "继续任务" : "";
   return {current, history, historical, scope, results, visible, active, options, next};
 }

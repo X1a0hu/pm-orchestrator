@@ -83,10 +83,10 @@ function participants(detail: ProjectDetailResponse | null, awaitingRedispatch: 
   // Support orders can introduce a member after the brief has been accepted.
   for (const order of currentOrders(detail)) {
     const id = order.instance_id;
-    const state = ticketStatus(order, awaitingQA);
+    const state = ticketStatus(order, awaitingQA ? "verification" : awaitingRedispatch ? "redispatch" : undefined);
     const retry = state === "ready";
-    team.set(id, {instanceId: id, roleId: order.role_id, status: retry ? "waiting" : order.status,
-      statusText: awaitingRedispatch && order.status === "blocked" ? "上次受阻" : ticketLabel(state),
+    team.set(id, {instanceId: id, roleId: order.role_id, status: retry || state === "redispatch" ? "waiting" : order.status,
+      statusText: ticketLabel(state),
       subtitle: retry ? "模型参数已修正，可继续验收" : order.blocked_reason || team.get(id)?.subtitle || order.goal});
   }
   return [...team.values()];
